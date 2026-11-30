@@ -1,7 +1,10 @@
 import { Heart, ListMusic, Play, Plus, User } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { showToast } from '../components/AzuriToast'
 import { CreatePlaylistModal } from '../components/CreatePlaylistModal'
+import { PlaylistCover } from '../components/PlaylistCover'
+import { useAuth } from '../contexts/AuthContext'
 import {
   LIBRARY_UPDATED_EVENT,
   getFollowingArtists,
@@ -18,6 +21,8 @@ const ICON_STROKE = 1.5
 
 export function Library() {
   const navigate = useNavigate()
+  const { profile, isAuthenticated } = useAuth()
+  const userId = isAuthenticated && profile.userId ? profile.userId : null
   const playTrack = usePlayerStore((state) => state.playTrack)
   const [playlists, setPlaylists] = useState<UserPlaylist[]>(() => getPlaylists())
   const [likedTracks, setLikedTracks] = useState<LikedTrackEntry[]>(() =>
@@ -46,7 +51,7 @@ export function Library() {
       window.removeEventListener('storage', reloadLibrary)
       unsubscribe()
     }
-  }, [])
+  }, [userId])
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-32">
@@ -75,41 +80,63 @@ export function Library() {
             <ListMusic className="h-5 w-5 text-cyan-400" strokeWidth={ICON_STROKE} />
             <h2 className="text-xl font-bold text-white">Playlists</h2>
           </div>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-            {playlists.map((playlist) => (
-              <Link
-                key={playlist.id}
-                to={`/playlist/${playlist.id}`}
-                className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10"
+          {playlists.length === 0 ? (
+            <div className="mx-auto max-w-md rounded-xl border border-white/10 bg-white/[0.03] p-6 text-center sm:p-8">
+              <ListMusic
+                className="mx-auto mb-3 size-8 text-cyan-400/80"
+                strokeWidth={ICON_STROKE}
+              />
+              <p className="text-base font-semibold text-[#F8FAFC]">
+                Você ainda não criou playlists
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
+                Crie sua primeira playlist para organizar suas faixas — ela
+                ficará salva aqui.
+              </p>
+              <button
+                type="button"
+                onClick={() => setIsCreating(true)}
+                className="mt-4 text-xs font-medium text-cyan-400 transition-colors hover:text-cyan-300"
               >
-                <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
-                  <img
-                    src={playlist.coverUrl}
+                + Criar playlist
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {playlists.map((playlist) => (
+                <Link
+                  key={playlist.id}
+                  to={`/playlist/${playlist.id}`}
+                  className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10"
+                >
+                  <PlaylistCover
+                    coverUrl={playlist.coverUrl}
                     alt={playlist.name}
-                    className="aspect-square h-full w-full rounded-xl object-cover transition-transform duration-300 group-hover:scale-105"
+                    className="relative mb-3 aspect-square rounded-xl"
+                    imgClassName="aspect-square h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                   />
-                </div>
-                <h3 className="truncate text-sm font-semibold text-white">
-                  {playlist.name}
-                </h3>
-                <p className="mt-1 text-xs text-[#94A3B8]">
-                  {playlist.tracks.length}{' '}
-                  {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
-                </p>
-              </Link>
-            ))}
+                  <h3 className="truncate text-sm font-semibold text-white">
+                    {playlist.name}
+                  </h3>
+                  <p className="mt-1 text-xs text-[#94A3B8]">
+                    {playlist.tracks.length}{' '}
+                    {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
+                  </p>
+                </Link>
+              ))}
 
-            <button
-              type="button"
-              onClick={() => setIsCreating(true)}
-              className="flex aspect-square cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-white/15 bg-white/[0.02] text-gray-400 transition-all hover:border-cyan-400/60 hover:bg-cyan-500/5 hover:text-cyan-300"
-            >
-              <Plus className="h-8 w-8" strokeWidth={ICON_STROKE} />
-              <span className="px-2 text-center text-sm font-medium">
-                Criar nova playlist
-              </span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => setIsCreating(true)}
+                className="flex aspect-square cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-white/15 bg-white/[0.02] text-gray-400 transition-all hover:border-cyan-400/60 hover:bg-cyan-500/5 hover:text-cyan-300"
+              >
+                <Plus className="h-8 w-8" strokeWidth={ICON_STROKE} />
+                <span className="px-2 text-center text-sm font-medium">
+                  Criar nova playlist
+                </span>
+              </button>
+            </div>
+          )}
         </section>
 
         <section>
@@ -223,8 +250,13 @@ export function Library() {
       <CreatePlaylistModal
         open={isCreating}
         onClose={() => setIsCreating(false)}
-        onCreated={() => {
+        onCreated={(playlist) => {
           setPlaylists(getPlaylists())
+          showToast({
+            title: 'Playlist criada e salva na sua biblioteca!',
+            subtitle: `"${playlist.name}" • 0 faixas`,
+            variant: 'success',
+          })
         }}
       />
     </div>

@@ -1,13 +1,22 @@
-import { Plus, X } from 'lucide-react'
-import { useEffect, useState, type FormEvent } from 'react'
+import { ImagePlus, Plus, X } from 'lucide-react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react'
 import { createPortal } from 'react-dom'
 import {
   PLAYLIST_COVER_THEMES,
   createPlaylist,
   type UserPlaylist,
 } from '../services/libraryStorage'
+import { PlaylistCover } from './PlaylistCover'
 
 const ICON_STROKE = 1.5
+const CUSTOM_COVER_ID = 'custom-upload'
+const MAX_CUSTOM_COVER_BYTES = 2.5 * 1024 * 1024
 
 type CreatePlaylistModalProps = {
   open: boolean
@@ -24,11 +33,15 @@ export function CreatePlaylistModal({
   const [selectedThemeId, setSelectedThemeId] = useState<string>(
     PLAYLIST_COVER_THEMES[0].id,
   )
+  const [customCoverUrl, setCustomCoverUrl] = useState<string | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (!open) return
     setName('')
     setSelectedThemeId(PLAYLIST_COVER_THEMES[0].id)
+    setCustomCoverUrl(null)
+    if (fileInputRef.current) fileInputRef.current.value = ''
   }, [open])
 
   useEffect(() => {
@@ -54,13 +67,40 @@ export function CreatePlaylistModal({
     PLAYLIST_COVER_THEMES.find((theme) => theme.id === selectedThemeId) ??
     PLAYLIST_COVER_THEMES[0]
 
+  const isCustomSelected = selectedThemeId === CUSTOM_COVER_ID && !!customCoverUrl
+  const previewCoverUrl = isCustomSelected
+    ? customCoverUrl!
+    : selectedTheme.coverUrl
+  const selectedLabel = isCustomSelected
+    ? 'Foto personalizada'
+    : selectedTheme.label
+
+  function selectTheme(themeId: string) {
+    setSelectedThemeId(themeId)
+  }
+
+  function handleCustomCoverChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file || !file.type.startsWith('image/')) return
+    if (file.size > MAX_CUSTOM_COVER_BYTES) return
+
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : null
+      if (!result) return
+      setCustomCoverUrl(result)
+      setSelectedThemeId(CUSTOM_COVER_ID)
+    }
+    reader.readAsDataURL(file)
+  }
+
   function handleSubmit(event: FormEvent) {
     event.preventDefault()
     const trimmed = name.trim()
     if (!trimmed) return
 
     const playlist = createPlaylist(trimmed, {
-      coverUrl: selectedTheme.coverUrl,
+      coverUrl: previewCoverUrl,
     })
     onCreated?.(playlist)
     onClose()
@@ -97,11 +137,22 @@ export function CreatePlaylistModal({
 
         <form onSubmit={handleSubmit} className="space-y-5">
           <div className="flex items-center gap-4">
-            <img
-              src={selectedTheme.coverUrl}
-              alt=""
-              className="size-20 shrink-0 rounded-xl object-cover ring-1 ring-white/10"
-            />
+            <div className="relative size-20 shrink-0">
+              <PlaylistCover
+                coverUrl={previewCoverUrl}
+                alt={selectedLabel}
+                className="size-20 rounded-xl ring-1 ring-white/10"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 rounded-b-xl bg-black/65 py-1 text-[10px] font-medium text-cyan-300 backdrop-blur-sm transition-colors hover:bg-black/80 hover:text-cyan-200"
+                aria-label="Enviar foto de capa"
+              >
+                <ImagePlus className="h-3 w-3" strokeWidth={ICON_STROKE} />
+                Foto
+              </button>
+            </div>
             <div className="min-w-0 flex-1">
               <label
                 htmlFor="azuri-playlist-name"
@@ -115,7 +166,7 @@ export function CreatePlaylistModal({
                 type="text"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                placeholder="Ex: Mix Neon, Focus Flow..."
+                placeholder="Ex: Treino, Sexta à noite..."
                 className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2.5 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
               />
             </div>
@@ -125,33 +176,79 @@ export function CreatePlaylistModal({
             <p className="mb-2 text-xs font-medium text-gray-400">
               Capa / tema
             </p>
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+            <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
               {PLAYLIST_COVER_THEMES.map((theme) => {
-                const isSelected = theme.id === selectedThemeId
+                const isSelected =
+                  !isCustomSelected && theme.id === selectedThemeId
                 return (
                   <button
                     key={theme.id}
                     type="button"
-                    onClick={() => setSelectedThemeId(theme.id)}
+                    onClick={() => selectTheme(theme.id)}
                     aria-pressed={isSelected}
                     aria-label={theme.label}
-                    className={`overflow-hidden rounded-xl ring-2 transition-all ${
+                    title={theme.label}
+                    className={`overflow-hidden rounded-xl border transition-all ${
                       isSelected
-                        ? 'ring-cyan-400 shadow-[0_0_16px_rgba(34,211,238,0.35)]'
-                        : 'ring-transparent hover:ring-white/20'
+                        ? 'border-cyan-400 ring-2 ring-cyan-400/30'
+                        : 'border-transparent hover:border-white/20'
                     }`}
                   >
-                    <img
-                      src={theme.coverUrl}
+                    <PlaylistCover
+                      coverUrl={theme.coverUrl}
                       alt={theme.label}
-                      className="aspect-square w-full object-cover"
+                      className="aspect-square w-full"
                     />
                   </button>
                 )
               })}
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (customCoverUrl) {
+                    setSelectedThemeId(CUSTOM_COVER_ID)
+                    return
+                  }
+                  fileInputRef.current?.click()
+                }}
+                aria-pressed={isCustomSelected}
+                aria-label="Enviar foto personalizada"
+                title="Foto personalizada"
+                className={`flex aspect-square flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border transition-all ${
+                  isCustomSelected
+                    ? 'border-cyan-400 ring-2 ring-cyan-400/30'
+                    : 'border-dashed border-white/20 hover:border-cyan-400/50 hover:bg-white/5'
+                }`}
+              >
+                {customCoverUrl ? (
+                  <PlaylistCover
+                    coverUrl={customCoverUrl}
+                    alt="Foto personalizada"
+                    className={`aspect-square w-full ${isCustomSelected ? '' : 'opacity-70'}`}
+                  />
+                ) : (
+                  <>
+                    <ImagePlus
+                      className="h-4 w-4 text-cyan-400"
+                      strokeWidth={ICON_STROKE}
+                    />
+                    <span className="text-[10px] font-medium text-gray-400">
+                      + Foto
+                    </span>
+                  </>
+                )}
+              </button>
             </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleCustomCoverChange}
+            />
             <p className="mt-2 truncate text-xs text-gray-500">
-              {selectedTheme.label}
+              {selectedLabel}
             </p>
           </div>
 

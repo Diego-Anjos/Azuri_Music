@@ -15,14 +15,18 @@ import {
   APPWRITE_PROFILES_TABLE_ID,
   cleanUsername,
   findProfileByUserId,
+  findProfileByUsername,
   ID,
+  MIN_AGE_ERROR_MESSAGE,
   Permission,
   Role,
   tablesDB,
   uploadProfileImage,
+  validateMinimumAge,
   type AppwriteAccountType,
   type ProfileRow,
 } from '../lib/appwrite'
+import { syncListeningHistoryFromRemote } from '../services/listeningHistory'
 import {
   accountIntentToType,
   applyRemoteProfile,
@@ -130,9 +134,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return
       }
 
+      const localProfile = mapRowToLocal(row, current.email)
       setUser(current)
       setHasRemoteProfile(true)
-      setProfile(mapRowToLocal(row, current.email))
+      setProfile(localProfile)
+
+      // Cache local instantâneo + sync Appwrite listening_history (últimas 30)
+      void syncListeningHistoryFromRemote(current.$id)
     } catch {
       setUser(null)
       setHasRemoteProfile(false)
@@ -176,6 +184,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(current)
       setHasRemoteProfile(true)
       setProfile(mapRowToLocal(row, current.email))
+      void syncListeningHistoryFromRemote(current.$id)
       navigate('/home', { replace: true })
     },
     [navigate],
@@ -200,6 +209,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       input.accountIntent,
     )
     const fullName = `${firstName} ${lastName}`.trim()
+
+    // Trava server-side no cliente: impede account.create / profiles abaixo da idade mínima.
+    const ageCheck = validateMinimumAge(input.birthDate)
+    if (!ageCheck.valid) {
+      throw new Error(MIN_AGE_ERROR_MESSAGE)
+    }
 
     await clearCurrentSessionQuietly()
 
@@ -271,6 +286,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(created)
     setHasRemoteProfile(true)
     setProfile(mapRowToLocal(row, email))
+    void syncListeningHistoryFromRemote(created.$id)
     navigate('/home', { replace: true })
   }, [navigate])
 
@@ -290,7 +306,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           : '') ||
         current.lastName
       const nextHandle = input.handle ?? current.handle
-      const username = cleanUsername(nextHandle)
+      const username = cleanUsername(nextHandle).toLowerCase()
+      const currentUsername = cleanUsername(current.handle).toLowerCase()
+
+      if (!username || username.length < 3) {
+        throw new Error('O @username precisa ter pelo menos 3 caracteres')
+      }
+
+      // Valida disponibilidade do handle se foi alterado
+      if (username !== currentUsername) {
+        const existing = await findProfileByUsername(username)
+        if (
+          existing &&
+          existing.user_id !== currentUser.$id &&
+          existing.$id !== currentUser.$id
+        ) {
+          throw new Error('Este @username já está em uso. Escolha outro.')
+        }
+      }
 
       let avatarUrl = input.avatarUrl ?? current.avatarUrl
       let bannerUrl = input.bannerUrl ?? current.bannerUrl
@@ -339,9 +372,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         },
       })
 
-      if (input.name || input.firstName || input.lastName) {
-        const fullName = `${nextFirstName} ${nextLastName}`.trim()
-        if (fullName && fullName !== currentUser.name) {
+      const fullName = `${nextFirstName} ${nextLastName}`.trim()
+      if (
+        (input.name || input.firstName || input.lastName) &&
+        fullName &&
+        fullName !== currentUser.name
+      ) {
+        try {
+          await account.updateName(fullName)
+        } catch {
           try {
             await account.updateName({ name: fullName })
           } catch {
@@ -372,7 +411,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         prev
           ? {
               ...prev,
-              name: `${nextFirstName} ${nextLastName}`.trim() || prev.name,
+              name: fullName || prev.name,
             }
           : prev,
       )

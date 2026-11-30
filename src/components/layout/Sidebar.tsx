@@ -7,7 +7,10 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { useAuth } from '../../contexts/AuthContext'
+import { showToast } from '../AzuriToast'
 import { CreatePlaylistModal } from '../CreatePlaylistModal'
+import { PlaylistCover } from '../PlaylistCover'
 import {
   getPlaylists,
   subscribeLibraryUpdates,
@@ -25,6 +28,8 @@ const ICON_STROKE = 1.5
 export function Sidebar() {
   const location = useLocation()
   const navigate = useNavigate()
+  const { profile, isAuthenticated } = useAuth()
+  const userId = isAuthenticated && profile.userId ? profile.userId : null
   const [playlists, setPlaylists] = useState<UserPlaylist[]>(() => getPlaylists())
   const [isCreating, setIsCreating] = useState(false)
 
@@ -33,7 +38,7 @@ export function Sidebar() {
     return subscribeLibraryUpdates(() => {
       setPlaylists(getPlaylists())
     })
-  }, [])
+  }, [userId])
 
   return (
     <aside className="hidden h-full shrink-0 flex-col bg-[#0B0F19] md:flex md:w-60 lg:w-64">
@@ -103,40 +108,63 @@ export function Sidebar() {
         </div>
 
         <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-1">
-          {playlists.map((playlist) => {
-            const isActive = location.pathname === `/playlist/${playlist.id}`
-
-            return (
-              <Link
-                key={playlist.id}
-                to={`/playlist/${playlist.id}`}
-                className={`flex w-full items-center gap-3 rounded-md px-2 py-2 text-left transition-colors hover:bg-white/5 ${
-                  isActive ? 'bg-white/5' : ''
-                }`}
+          {playlists.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 text-center">
+              <ListMusic
+                className="mx-auto mb-2 size-5 text-cyan-400/80"
+                strokeWidth={ICON_STROKE}
+              />
+              <p className="text-sm font-medium text-[#F8FAFC]">
+                Você ainda não criou playlists
+              </p>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[#94A3B8]">
+                Crie sua primeira playlist para organizar suas faixas — ela
+                ficará salva aqui.
+              </p>
+              <button
+                type="button"
+                onClick={() => setIsCreating(true)}
+                className="mt-3 text-xs font-medium text-cyan-400 transition-colors hover:text-cyan-300"
               >
-                {playlist.coverUrl ? (
-                  <img
-                    src={playlist.coverUrl}
-                    alt={playlist.name}
-                    className="size-10 shrink-0 rounded-md object-cover ring-1 ring-white/10"
-                  />
-                ) : (
-                  <div className="flex size-10 shrink-0 items-center justify-center rounded-md bg-white/5 text-cyan-400 ring-1 ring-white/10">
-                    <ListMusic className="size-4" strokeWidth={ICON_STROKE} />
+                + Criar playlist
+              </button>
+            </div>
+          ) : (
+            playlists.map((playlist) => {
+              const isActive = location.pathname === `/playlist/${playlist.id}`
+
+              return (
+                <Link
+                  key={playlist.id}
+                  to={`/playlist/${playlist.id}`}
+                  className={`flex w-full items-center gap-3 rounded-md px-2 py-2 text-left transition-colors hover:bg-white/5 ${
+                    isActive ? 'bg-white/5' : ''
+                  }`}
+                >
+                  {playlist.coverUrl ? (
+                    <PlaylistCover
+                      coverUrl={playlist.coverUrl}
+                      alt={playlist.name}
+                      className="size-10 shrink-0 rounded-md ring-1 ring-white/10"
+                    />
+                  ) : (
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-md bg-white/5 text-cyan-400 ring-1 ring-white/10">
+                      <ListMusic className="size-4" strokeWidth={ICON_STROKE} />
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-[#F8FAFC]">
+                      {playlist.name}
+                    </p>
+                    <p className="truncate text-xs text-[#94A3B8]">
+                      Playlist • {playlist.tracks.length}{' '}
+                      {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
+                    </p>
                   </div>
-                )}
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-[#F8FAFC]">
-                    {playlist.name}
-                  </p>
-                  <p className="truncate text-xs text-[#94A3B8]">
-                    Playlist • {playlist.tracks.length}{' '}
-                    {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
-                  </p>
-                </div>
-              </Link>
-            )
-          })}
+                </Link>
+              )
+            })
+          )}
         </div>
       </div>
 
@@ -145,6 +173,11 @@ export function Sidebar() {
         onClose={() => setIsCreating(false)}
         onCreated={(playlist) => {
           setPlaylists(getPlaylists())
+          showToast({
+            title: 'Playlist criada e salva na sua biblioteca!',
+            subtitle: `"${playlist.name}" • 0 faixas`,
+            variant: 'success',
+          })
           navigate(`/playlist/${playlist.id}`)
         }}
       />

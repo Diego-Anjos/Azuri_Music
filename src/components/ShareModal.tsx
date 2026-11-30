@@ -1,6 +1,7 @@
 import { Mail, X } from 'lucide-react'
 import { useEffect, useState, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
+import { showToast } from './AzuriToast'
 
 const ICON_STROKE = 1.5
 
@@ -71,7 +72,6 @@ export function ShareModal({
   shareUrl,
 }: ShareModalProps) {
   const [linkCopied, setLinkCopied] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
 
   const message = `Confira "${title}" de ${artist} no Azuri Music! ${shareUrl}`
   const encodedText = encodeURIComponent(message)
@@ -79,7 +79,6 @@ export function ShareModal({
   useEffect(() => {
     if (!open) {
       setLinkCopied(false)
-      setToast(null)
       return
     }
 
@@ -97,12 +96,6 @@ export function ShareModal({
     }
   }, [open, onClose])
 
-  useEffect(() => {
-    if (!toast) return
-    const timer = setTimeout(() => setToast(null), 2500)
-    return () => clearTimeout(timer)
-  }, [toast])
-
   if (!open || typeof document === 'undefined') return null
 
   function stopCardClick(event: MouseEvent) {
@@ -115,20 +108,33 @@ export function ShareModal({
     if (ok) {
       setLinkCopied(true)
       setTimeout(() => setLinkCopied(false), 2000)
+      showToast({
+        title: 'Link copiado',
+        subtitle: 'Pronto para compartilhar no Azuri Music',
+        variant: 'success',
+      })
     }
   }
 
   async function handleDiscord(event: MouseEvent) {
     event.stopPropagation()
     await copyText(message)
-    setToast('Copiado para colar no Discord!')
+    showToast({
+      title: 'Copiado para o Discord',
+      subtitle: 'Cole a mensagem no chat do Discord',
+      variant: 'success',
+    })
     window.open('https://discord.com/channels/@me', '_blank', 'noopener,noreferrer')
   }
 
   async function handleInstagram(event: MouseEvent) {
     event.stopPropagation()
     await copyText(shareUrl)
-    setToast('Link copiado para o Instagram!')
+    showToast({
+      title: 'Link copiado',
+      subtitle: 'Pronto para colar no Instagram',
+      variant: 'success',
+    })
     window.open('https://www.instagram.com/', '_blank', 'noopener,noreferrer')
   }
 
@@ -287,11 +293,6 @@ export function ShareModal({
           </button>
         </div>
 
-        {toast && (
-          <p className="mt-3 text-center text-xs font-medium text-cyan-400">
-            {toast}
-          </p>
-        )}
       </div>
     </div>,
     document.body,

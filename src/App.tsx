@@ -7,6 +7,7 @@ import {
   Routes,
   useLocation,
 } from 'react-router-dom'
+import { AzuriToastHost } from './components/AzuriToast'
 import { LyricsView } from './components/LyricsView'
 import { VideoStageView } from './components/VideoStageView'
 import { AppLayout } from './components/layout/AppLayout'
@@ -145,6 +146,7 @@ function App() {
       <AuthProvider>
         <AppRoutes />
         <AuthenticatedOverlays />
+        <AzuriToastHost />
       </AuthProvider>
     </BrowserRouter>
   )

@@ -5,6 +5,7 @@ import {
   FileText,
   Image as ImageIcon,
   ImagePlus,
+  Loader2,
   MapPin,
   Play,
   Shuffle,
@@ -17,6 +18,7 @@ import {
 import {
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -24,6 +26,7 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { PlaylistCover } from '../components/PlaylistCover'
 import {
   getUserReleases,
   incrementTrackPlays,
@@ -42,6 +45,7 @@ import {
   type UserProfileStats,
 } from '../services/userProfileService'
 import { usePlayerStore, type PlayerTrack } from '../store/usePlayerStore'
+import { showToast } from '../components/AzuriToast'
 
 const ICON_STROKE = 1.5
 
@@ -342,13 +346,12 @@ export function Profile() {
                     to={`/playlist/${playlist.id}`}
                     className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10"
                   >
-                    <div className="relative mb-3 aspect-square overflow-hidden rounded-lg bg-[#111827]">
-                      <img
-                        src={playlist.coverUrl}
-                        alt={playlist.name}
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      />
-                    </div>
+                    <PlaylistCover
+                      coverUrl={playlist.coverUrl}
+                      alt={playlist.name}
+                      className="relative mb-3 aspect-square rounded-lg"
+                      imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    />
                     <h3 className="truncate text-sm font-semibold text-white">
                       {playlist.name}
                     </h3>
@@ -505,6 +508,21 @@ export function Profile() {
         open={editOpen}
         profile={profile}
         onClose={closeEdit}
+        onSaved={() => {
+          closeEdit()
+          showToast({
+            title: 'Dados alterados com sucesso!',
+            subtitle: 'As informações do seu perfil Azuri foram atualizadas.',
+            variant: 'success',
+          })
+        }}
+        onSaveError={(message) => {
+          showToast({
+            title: 'Não foi possível salvar as alterações',
+            subtitle: message,
+            variant: 'error',
+          })
+        }}
       />
     </div>
   )
@@ -651,10 +669,14 @@ function EditProfileModal({
   open,
   profile,
   onClose,
+  onSaved,
+  onSaveError,
 }: {
   open: boolean
   profile: UserProfile
   onClose: () => void
+  onSaved: () => void
+  onSaveError: (message: string) => void
 }) {
   const titleId = useId()
   const { updateProfile } = useAuth()
@@ -674,6 +696,7 @@ function EditProfileModal({
   const [bannerDirty, setBannerDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const [noChangesHint, setNoChangesHint] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -691,6 +714,7 @@ function EditProfileModal({
     setBannerDirty(false)
     setSaving(false)
     setSaveError('')
+    setNoChangesHint(false)
   }, [open, profile])
 
   useEffect(() => {
@@ -704,15 +728,49 @@ function EditProfileModal({
   useEffect(() => {
     if (!open) return
     function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose()
+      if (event.key === 'Escape' && !saving) onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  }, [open, onClose, saving])
+
+  const nextHandle = formatHandleInput(handle)
+  const hasChanges = useMemo(() => {
+    const nameChanged = name.trim() !== profile.name.trim()
+    const handleChanged = nextHandle !== profile.handle
+    const bioChanged = bio.slice(0, BIO_MAX) !== (profile.bio ?? '')
+    const locationChanged = location.trim() !== (profile.location ?? '').trim()
+    const avatarChanged =
+      avatarDirty || avatarUrl.trim() !== (profile.avatarUrl ?? '').trim()
+    const bannerChanged =
+      bannerDirty || bannerUrl.trim() !== (profile.bannerUrl ?? '').trim()
+    return (
+      nameChanged ||
+      handleChanged ||
+      bioChanged ||
+      locationChanged ||
+      avatarChanged ||
+      bannerChanged
+    )
+  }, [
+    name,
+    nextHandle,
+    bio,
+    location,
+    avatarUrl,
+    bannerUrl,
+    avatarDirty,
+    bannerDirty,
+    profile,
+  ])
+
+  useEffect(() => {
+    if (hasChanges) setNoChangesHint(false)
+  }, [hasChanges])
 
   if (!open) return null
 
-  const previewHandle = formatHandleInput(handle) || '@handle'
+  const previewHandle = nextHandle || '@handle'
   const showAvatarImage = Boolean(avatarUrl.trim()) && !avatarBroken
   const showBannerImage = Boolean(bannerUrl.trim()) && !bannerBroken
   const bioLength = bio.length
@@ -766,8 +824,23 @@ function EditProfileModal({
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
+    if (busy) return
+
+    if (!hasChanges) {
+      setNoChangesHint(true)
+      setSaveError('')
+      return
+    }
+
+    const cleanedHandle = formatHandleInput(handle)
+    if (!cleanedHandle || cleanedHandle.replace(/^@/, '').length < 3) {
+      setSaveError('O @username precisa ter pelo menos 3 caracteres')
+      return
+    }
+
     setSaving(true)
     setSaveError('')
+    setNoChangesHint(false)
     try {
       const avatarFile =
         avatarDirty && isDataImage(avatarUrl)
@@ -779,23 +852,23 @@ function EditProfileModal({
           : null
 
       await updateProfile({
-        name,
-        handle: formatHandleInput(handle),
+        name: name.trim(),
+        handle: cleanedHandle,
         bio: bio.slice(0, BIO_MAX),
-        location,
-        avatarUrl: avatarDirty ? undefined : avatarUrl,
-        bannerUrl: bannerDirty ? undefined : bannerUrl,
+        location: location.trim().slice(0, 100),
+        avatarUrl: avatarDirty ? undefined : avatarUrl.trim(),
+        bannerUrl: bannerDirty ? undefined : bannerUrl.trim(),
         avatarFile,
         bannerFile,
       })
-      onClose()
+      onSaved()
     } catch (error) {
-      setSaveError(
-        getAppwriteErrorMessage(
-          error,
-          'Não foi possível salvar o perfil. Tente novamente.',
-        ),
+      const friendly = getAppwriteErrorMessage(
+        error,
+        'Não foi possível salvar as alterações. Tente novamente.',
       )
+      setSaveError(friendly)
+      onSaveError(friendly)
     } finally {
       setSaving(false)
     }
@@ -1128,6 +1201,9 @@ function EditProfileModal({
               </div>
             </div>
 
+            {noChangesHint ? (
+              <p className="text-xs text-slate-500">Nenhuma alteração foi feita.</p>
+            ) : null}
             {saveError ? (
               <p className="text-xs text-rose-400">{saveError}</p>
             ) : null}
@@ -1138,17 +1214,22 @@ function EditProfileModal({
             <button
               type="button"
               onClick={onClose}
-              className="cursor-pointer rounded-xl px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/5 hover:text-white"
+              disabled={saving}
+              className="cursor-pointer rounded-xl px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
             >
               Cancelar
             </button>
             <button
               type="submit"
-              disabled={busy}
-              className="flex cursor-pointer items-center gap-2 rounded-xl bg-cyan-400 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-all hover:bg-cyan-300 active:scale-95 disabled:cursor-wait disabled:opacity-60"
+              disabled={busy || !hasChanges}
+              className="flex cursor-pointer items-center gap-2 rounded-xl bg-cyan-400 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-all hover:bg-cyan-300 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Check className="h-4 w-4" strokeWidth={ICON_STROKE} />
-              {saving ? 'Salvando…' : 'Salvar Alterações'}
+              {saving ? (
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={ICON_STROKE} />
+              ) : (
+                <Check className="h-4 w-4" strokeWidth={ICON_STROKE} />
+              )}
+              {saving ? 'Salvando alterações...' : 'Salvar Alterações'}
             </button>
           </div>
         </form>

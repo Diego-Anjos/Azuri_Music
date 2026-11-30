@@ -20,6 +20,7 @@ import {
   type MouseEvent,
   type RefObject,
 } from 'react'
+import { createPortal } from 'react-dom'
 import ReactPlayer from 'react-player/youtube'
 import { Link, useNavigate } from 'react-router-dom'
 import {
@@ -39,6 +40,7 @@ import {
   toggleLikedTrack,
 } from '../../services/libraryStorage'
 import { usePlayerStore } from '../../store/usePlayerStore'
+import { showToast } from '../AzuriToast'
 import { TrackWaveform } from '../TrackWaveform'
 
 const ARTIST_LINK_CLASS =
@@ -135,12 +137,40 @@ function MusicPlayerInner({
   }, [refreshStreamQuality])
 
   const [isExpanded, setIsExpanded] = useState(false)
+  const trackInfoRef = useRef<HTMLDivElement>(null)
+  const expandButtonRef = useRef<HTMLButtonElement>(null)
   const [showReactions, setShowReactions] = useState(false)
-  const [reactionToast, setReactionToast] = useState<string | null>(null)
   const [floatingEmojis, setFloatingEmojis] = useState<
     { id: number; emoji: string }[]
   >([])
   const [shuffle, setShuffle] = useState(false)
+
+  useEffect(() => {
+    if (!isExpanded) return
+
+    function handlePointer(event: globalThis.MouseEvent) {
+      const target = event.target as Node | null
+      if (!target) return
+      if (trackInfoRef.current?.contains(target)) return
+      if (expandButtonRef.current?.contains(target)) return
+      setIsExpanded(false)
+    }
+
+    function handleKey(event: KeyboardEvent) {
+      if (event.key === 'Escape') setIsExpanded(false)
+    }
+
+    document.addEventListener('mousedown', handlePointer)
+    document.addEventListener('keydown', handleKey)
+    return () => {
+      document.removeEventListener('mousedown', handlePointer)
+      document.removeEventListener('keydown', handleKey)
+    }
+  }, [isExpanded])
+
+  useEffect(() => {
+    setIsExpanded(false)
+  }, [currentTrack?.id])
 
   const title = currentTrack?.name ?? 'Nenhuma música'
   const artists = currentTrack?.artists ?? []
@@ -254,14 +284,12 @@ function MusicPlayerInner({
     ))
   }
 
-  useEffect(() => {
-    if (!reactionToast) return
-    const timer = window.setTimeout(() => setReactionToast(null), 2000)
-    return () => window.clearTimeout(timer)
-  }, [reactionToast])
-
   function handleReaction(emoji: string) {
-    setReactionToast(`Você reagiu com ${emoji}`)
+    showToast({
+      title: 'Reação enviada',
+      subtitle: `Você reagiu com ${emoji}`,
+      variant: 'success',
+    })
     setShowReactions(false)
 
     const id = Date.now()
@@ -273,7 +301,13 @@ function MusicPlayerInner({
 
   function handleToggleLike() {
     if (!currentTrack) return
-    setLiked(toggleLikedTrack(currentTrack))
+    const next = toggleLikedTrack(currentTrack)
+    setLiked(next)
+    showToast({
+      title: next ? 'Adicionada aos favoritos' : 'Removida dos favoritos',
+      subtitle: currentTrack.name,
+      variant: 'success',
+    })
   }
 
   function handleProgressBarClick(event: MouseEvent<HTMLDivElement>) {
@@ -484,43 +518,50 @@ function MusicPlayerInner({
       {/* ——— Desktop layout ——— */}
       <div className="hidden h-full items-center justify-between gap-4 md:flex">
         <div className="relative flex min-w-0 flex-1 items-center gap-3">
-          <div
-            className={`absolute bottom-full left-0 z-40 mb-2 w-80 origin-bottom transform rounded-xl border border-gray-800 bg-[#0B0F19]/95 p-4 shadow-2xl backdrop-blur-xl transition-all duration-300 ${
-              isExpanded
-                ? 'pointer-events-auto scale-y-100 opacity-100'
-                : 'pointer-events-none scale-y-0 opacity-0'
-            }`}
-          >
-            {coverUrl ? (
-              <img
-                src={coverUrl}
-                alt={title}
-                className="mb-4 aspect-square w-full rounded-lg object-cover shadow-lg"
-              />
-            ) : (
-              <div className="mb-4 flex aspect-square w-full items-center justify-center rounded-lg bg-white/10 text-sm text-[#94A3B8] shadow-lg">
-                Sem capa
-              </div>
+          {isExpanded &&
+            createPortal(
+              <div
+                ref={trackInfoRef}
+                role="dialog"
+                aria-label="Detalhes da faixa"
+                className="fixed bottom-24 left-4 z-[80] w-[320px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-8rem)] overflow-y-auto rounded-2xl border border-cyan-500/25 bg-[#0b1326]/95 p-4 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-2xl"
+              >
+                {coverUrl ? (
+                  <img
+                    src={coverUrl}
+                    alt={title}
+                    className="mb-4 aspect-square w-full rounded-xl object-cover shadow-lg"
+                  />
+                ) : (
+                  <div className="mb-4 flex aspect-square w-full items-center justify-center rounded-xl bg-white/10 text-sm text-[#94A3B8] shadow-lg">
+                    Sem capa
+                  </div>
+                )}
+                <h3 className="break-words text-lg font-bold text-[#F8FAFC]">
+                  {title}
+                </h3>
+                <p className="mb-4 break-words">
+                  {renderArtistLinks({
+                    onNavigate: () => setIsExpanded(false),
+                  })}
+                </p>
+                <div className="space-y-2 border-t border-white/10 pt-3 text-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="shrink-0 text-[#94A3B8]">Álbum</span>
+                    <span className="min-w-0 break-words text-right text-[#F8FAFC]">
+                      {albumName ?? '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="shrink-0 text-[#94A3B8]">Lançamento</span>
+                    <span className="min-w-0 break-words text-right text-[#F8FAFC]">
+                      {releaseDate ?? '—'}
+                    </span>
+                  </div>
+                </div>
+              </div>,
+              document.body,
             )}
-            <h3 className="truncate text-lg font-bold text-white">{title}</h3>
-            <p className="mb-4 truncate">
-              {renderArtistLinks({ onNavigate: () => setIsExpanded(false) })}
-            </p>
-            <div className="space-y-2 border-t border-white/10 pt-3 text-xs">
-              <div className="flex items-start justify-between gap-3">
-                <span className="shrink-0 text-[#94A3B8]">Álbum</span>
-                <span className="truncate text-right text-[#F8FAFC]">
-                  {albumName ?? '—'}
-                </span>
-              </div>
-              <div className="flex items-start justify-between gap-3">
-                <span className="shrink-0 text-[#94A3B8]">Lançamento</span>
-                <span className="truncate text-right text-[#F8FAFC]">
-                  {releaseDate ?? '—'}
-                </span>
-              </div>
-            </div>
-          </div>
 
           {coverUrl ? (
             <img
@@ -552,8 +593,9 @@ function MusicPlayerInner({
             />
           </button>
           <button
+            ref={expandButtonRef}
             type="button"
-            onClick={() => setIsExpanded(!isExpanded)}
+            onClick={() => setIsExpanded((open) => !open)}
             aria-label={
               isExpanded ? 'Recolher Now Playing' : 'Expandir Now Playing'
             }
@@ -697,11 +739,6 @@ function MusicPlayerInner({
             </div>
           </div>
 
-          {reactionToast && (
-            <p className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 rounded-full border border-cyan-400/30 bg-[#0B0F19]/95 px-3 py-1 text-xs text-[#F8FAFC] shadow-lg backdrop-blur-md">
-              {reactionToast}
-            </p>
-          )}
         </div>
 
         <div className="flex flex-1 items-center justify-end gap-3">

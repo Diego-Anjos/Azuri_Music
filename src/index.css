@@ -74,6 +74,22 @@ body {
   animation: floatUp 1s ease-out forwards;
 }
 
+/* AzuriToast — barra regressiva (scaleX 1 → 0) */
+@keyframes toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.toast-progress-bar {
+  transform: scaleX(1);
+  transform-origin: left center;
+  will-change: transform;
+}
+
 /* Hide scrollbars while keeping scroll (carousels / filter pills) */
 .no-scrollbar {
   -ms-overflow-style: none;

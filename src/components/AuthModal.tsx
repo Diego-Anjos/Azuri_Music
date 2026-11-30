@@ -24,12 +24,17 @@ import {
   cleanUsername,
   findProfileByUsername,
   getAppwriteErrorMessage,
+  MIN_AGE_ERROR_MESSAGE,
+  MIN_BIRTH_YEAR,
+  validateMinimumAge,
 } from '../lib/appwrite'
 import {
   getAccountIntentLabel,
   maskCpf,
   type AccountIntent,
 } from '../services/userProfileService'
+import { AzuriDatePicker } from './AzuriDatePicker'
+import { AzuriLocationSelect } from './AzuriLocationSelect'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -327,13 +332,6 @@ export function AuthModal({
     state: 'checking',
   })
 
-  // Max birth date = 13 years ago (computed at render; stable within session)
-  const maxBirthDate = (() => {
-    const d = new Date()
-    d.setFullYear(d.getFullYear() - 13)
-    return d.toISOString().split('T')[0]
-  })()
-
   // ── Effects ──────────────────────────────────────────────────────────────
 
   useEffect(() => {
@@ -445,19 +443,16 @@ export function AuthModal({
     if (!birthDate) {
       errors.birthDate = 'Informe sua data de nascimento'
     } else {
-      const birth = new Date(birthDate)
-      const today = new Date()
-      const age =
-        today.getFullYear() -
-        birth.getFullYear() -
-        (today <
-        new Date(today.getFullYear(), birth.getMonth(), birth.getDate())
-          ? 1
-          : 0)
-      if (birth.getFullYear() < 1920 || isNaN(age))
-        errors.birthDate = 'Data de nascimento inválida'
-      else if (age < 13)
-        errors.birthDate = 'Você precisa ter pelo menos 13 anos'
+      const ageCheck = validateMinimumAge(birthDate)
+      if (!ageCheck.valid) {
+        const year = Number(birthDate.slice(0, 4))
+        errors.birthDate =
+          Number.isNaN(ageCheck.age) ||
+          Number.isNaN(year) ||
+          year < MIN_BIRTH_YEAR
+            ? 'Data de nascimento inválida'
+            : MIN_AGE_ERROR_MESSAGE
+      }
     }
     const cpfDigits = cpf.replace(/\D/g, '')
     if (!cpfDigits) {
@@ -844,16 +839,31 @@ export function AuthModal({
                   <div>
                     <label className="block">
                       <RequiredLabel>Data de nascimento</RequiredLabel>
-                      <input
-                        type="date"
+                      <AzuriDatePicker
                         value={birthDate}
-                        min="1920-01-01"
-                        max={maxBirthDate}
-                        onChange={(e) => {
-                          setBirthDate(e.target.value)
+                        hasError={!!fieldErrors.birthDate}
+                        onChange={(iso) => {
+                          setBirthDate(iso)
+                          if (!iso) {
+                            clearError('birthDate')
+                            return
+                          }
+                          const ageCheck = validateMinimumAge(iso)
+                          if (!ageCheck.valid) {
+                            const year = Number(iso.slice(0, 4))
+                            setFieldErrors((prev) => ({
+                              ...prev,
+                              birthDate:
+                                Number.isNaN(ageCheck.age) ||
+                                Number.isNaN(year) ||
+                                year < MIN_BIRTH_YEAR
+                                  ? 'Data de nascimento inválida'
+                                  : MIN_AGE_ERROR_MESSAGE,
+                            }))
+                            return
+                          }
                           clearError('birthDate')
                         }}
-                        className={`${inputCls('birthDate', fieldErrors)} [color-scheme:dark]`}
                       />
                     </label>
                     <FieldError field="birthDate" errors={fieldErrors} />
@@ -1294,24 +1304,18 @@ export function AuthModal({
                   </div>
 
                   <div className="sm:col-span-2">
-                    <label className="block">
+                    <div className="block">
                       <span className="mb-1.5 block text-xs font-medium text-gray-400">
                         Localização{' '}
                         <span className="font-normal text-gray-600">
                           (opcional)
                         </span>
                       </span>
-                      <input
-                        type="text"
+                      <AzuriLocationSelect
                         value={location}
-                        onChange={(e) =>
-                          setLocation(e.target.value.slice(0, 100))
-                        }
-                        className={`${INPUT_BASE} border border-white/10`}
-                        placeholder="Cidade, UF"
-                        maxLength={100}
+                        onChange={setLocation}
                       />
-                    </label>
+                    </div>
                   </div>
                 </div>
 

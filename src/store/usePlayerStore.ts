@@ -4,7 +4,9 @@ import {
   getAudioSettings,
   isStreamProxyUrl,
 } from '../services/audioSettingsService'
+import { noteSessionArtistPlay } from '../services/artistAffinity'
 import { pushRecentPlay } from '../services/libraryStorage'
+import { recordListeningPlay } from '../services/listeningHistory'
 import { recordTrackPlay } from '../services/recommendationService'
 import { searchTracksByQuery } from '../services/spotify'
 import { resolveYoutubeVideoId } from '../services/youtubeResolveService'
@@ -485,6 +487,24 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       // ignore recommendation history failures
     }
 
+    try {
+      const artistNames =
+        track.artists?.map((a) => a.name).filter(Boolean).join(', ') || ''
+      recordListeningPlay({
+        id: track.id,
+        type: 'track',
+        title: track.name,
+        subtitle: artistNames,
+        coverUrl: track.album?.images?.[0]?.url ?? '',
+        artists: track.artists,
+        album: track.album,
+        duration_ms: track.duration_ms,
+      })
+      noteSessionArtistPlay(artistNames)
+    } catch {
+      // ignore per-user listening history failures
+    }
+
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(track, requestId)
 
@@ -704,6 +724,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         duration_ms: nextTrack.duration_ms,
       })
       recordTrackPlay(nextTrack)
+      const artistNames =
+        nextTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') || ''
+      recordListeningPlay({
+        id: nextTrack.id,
+        type: 'track',
+        title: nextTrack.name,
+        subtitle: artistNames,
+        coverUrl: nextTrack.album?.images?.[0]?.url ?? '',
+        artists: nextTrack.artists,
+        album: nextTrack.album,
+        duration_ms: nextTrack.duration_ms,
+      })
+      noteSessionArtistPlay(artistNames)
     } catch {
       // ignore storage failures
     }

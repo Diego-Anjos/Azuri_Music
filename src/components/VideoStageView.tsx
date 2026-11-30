@@ -232,10 +232,10 @@ function StageChrome({
     <header
       onPointerDown={compact ? onDragPointerDown : undefined}
       onDoubleClick={compact ? onHeaderDoubleClick : undefined}
-      className={`relative z-20 flex flex-wrap items-center gap-3 border-b border-cyan-400/15 ${
+      className={`relative z-20 flex shrink-0 flex-wrap items-center gap-3 border-b border-cyan-400/15 ${
         compact
-          ? 'cursor-grab select-none px-3 py-2 active:cursor-grabbing'
-          : 'px-4 py-3 sm:px-6'
+          ? 'cursor-grab select-none px-3 py-2 pr-4 active:cursor-grabbing'
+          : 'py-3 pr-4 pl-4 sm:pr-6 sm:pl-6'
       }`}
       title={compact ? 'Arraste para mover · duplo clique para resetar' : undefined}
     >
@@ -311,7 +311,10 @@ function StageChrome({
         </div>
       )}
 
-      <div className="relative flex shrink-0 items-center gap-2" ref={swapRef}>
+      <div
+        className="relative flex shrink-0 items-center gap-2 pr-1"
+        ref={swapRef}
+      >
         {!compact && currentVideoId && (
           <>
             <button

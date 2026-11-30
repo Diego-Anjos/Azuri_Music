@@ -17,6 +17,7 @@ import {
   type FormEvent,
 } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { showToast } from '../components/AzuriToast'
 import {
   fileToDataUrl,
   prepareAudioFile,
@@ -258,13 +259,23 @@ export function StudioUpload() {
       })
 
       setFeedback('Lançamento publicado! Redirecionando…')
+      showToast({
+        title: 'Lançamento publicado!',
+        subtitle: 'Redirecionando para o seu perfil…',
+        variant: 'success',
+      })
       window.setTimeout(() => navigate('/profile'), 900)
     } catch (err) {
-      setError(
+      const friendly =
         err instanceof Error
           ? err.message
-          : 'Falha ao publicar. O ficheiro pode ser grande demais para o armazenamento local.',
-      )
+          : 'Não foi possível publicar o lançamento. Tente novamente.'
+      setError(friendly)
+      showToast({
+        title: 'Falha ao publicar',
+        subtitle: friendly,
+        variant: 'error',
+      })
     } finally {
       setIsPublishing(false)
     }

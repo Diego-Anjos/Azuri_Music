@@ -27,6 +27,10 @@ import {
   registerPlaybackAudioElement,
   resetNativeAudioElement,
 } from '../services/playbackGuard'
+import {
+  resolveListeningUserId,
+  syncListeningHistoryFromRemote,
+} from '../services/listeningHistory'
 import { appendListeningSeconds } from '../services/listeningStats'
 
 type FilterBank = {
@@ -228,6 +232,13 @@ export function PlayerProvider({
   useEffect(() => {
     playRequestIdRef.current = storePlayRequestId || getPlayRequestId()
   }, [storePlayRequestId])
+
+  // Garante sync do listening_history quando o player monta com sessão ativa
+  useEffect(() => {
+    const userId = resolveListeningUserId()
+    if (!userId) return
+    void syncListeningHistoryFromRemote(userId)
+  }, [])
 
   const syncEqFlag = useCallback(
     (active: boolean) => {

@@ -1,10 +1,27 @@
 import type { PlayerTrack } from '../store/usePlayerStore'
+import {
+  DEFAULT_PLAYLIST_COVER_URL,
+  PLAYLIST_COVER_THEMES,
+} from '../utils/playlistCovers'
 
+export { DEFAULT_PLAYLIST_COVER_URL, PLAYLIST_COVER_THEMES }
+
+/** @deprecated Prefer `azuri_playlists_${userId}` — mantido só para limpeza de mocks legados. */
 export const LIBRARY_STORAGE_KEY = 'azuri_user_playlists'
+export const PLAYLISTS_KEY_PREFIX = 'azuri_playlists_'
 export const LIBRARY_UPDATED_EVENT = 'azuri-library-updated'
 export const LIKED_TRACKS_KEY = 'azuri_liked_tracks'
 export const FOLLOWING_ARTISTS_KEY = 'azuri_following_artists'
 export const RECENT_PLAYS_KEY = 'azuri_recent_plays'
+
+/** Mesma chave de `userProfileService` — leitura local evita import circular. */
+const USER_PROFILE_STORAGE_KEY = 'azuri_user_profile'
+
+/** IDs das playlists fictícias antigas (Mix Neon / Focus Flow). */
+const LEGACY_MOCK_PLAYLIST_IDS = new Set([
+  'local-mix-neon',
+  'local-focus-flow',
+])
 
 export type LibraryTrack = PlayerTrack
 
@@ -42,25 +59,77 @@ export type UserPlaylist = {
   tracks: LibraryTrack[]
 }
 
-const DEFAULT_PLAYLISTS: UserPlaylist[] = [
-  {
-    id: 'local-mix-neon',
-    name: 'Mix Neon',
-    coverUrl: 'https://picsum.photos/seed/lib-1/300/300',
-    tracks: [],
-  },
-  {
-    id: 'local-focus-flow',
-    name: 'Focus Flow',
-    coverUrl: 'https://picsum.photos/seed/lib-4/300/300',
-    tracks: [],
-  },
-]
+/** Resolve o dono das playlists (user.$id); visitante → `guest`. */
+export function resolvePlaylistUserId(): string {
+  try {
+    const raw = localStorage.getItem(USER_PROFILE_STORAGE_KEY)
+    if (!raw) return 'guest'
+    const parsed = JSON.parse(raw) as {
+      isAuthenticated?: boolean
+      userId?: string
+    }
+    if (
+      parsed?.isAuthenticated &&
+      typeof parsed.userId === 'string' &&
+      parsed.userId.trim()
+    ) {
+      return parsed.userId.trim()
+    }
+  } catch {
+    // ignore
+  }
+  return 'guest'
+}
+
+function playlistsStorageKey(userId?: string | null): string {
+  const id = (userId?.trim() || resolvePlaylistUserId()).trim() || 'guest'
+  return `${PLAYLISTS_KEY_PREFIX}${id}`
+}
 
 function emitLibraryUpdated() {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(LIBRARY_UPDATED_EVENT))
   }
+}
+
+/** Remove Mix Neon / Focus Flow da chave legada para não serem reaproveitadas. */
+function scrubLegacyMockPlaylists(): void {
+  try {
+    const raw = localStorage.getItem(LIBRARY_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) {
+      localStorage.removeItem(LIBRARY_STORAGE_KEY)
+      return
+    }
+    const cleaned = parsed.filter(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        typeof (item as UserPlaylist).id === 'string' &&
+        !LEGACY_MOCK_PLAYLIST_IDS.has((item as UserPlaylist).id) &&
+        (item as UserPlaylist).name !== 'Mix Neon' &&
+        (item as UserPlaylist).name !== 'Focus Flow',
+    )
+    if (cleaned.length === 0) {
+      localStorage.removeItem(LIBRARY_STORAGE_KEY)
+    } else {
+      localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(cleaned))
+    }
+  } catch {
+    try {
+      localStorage.removeItem(LIBRARY_STORAGE_KEY)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+let didScrubLegacy = false
+function ensureLegacyScrubbed() {
+  if (didScrubLegacy) return
+  didScrubLegacy = true
+  scrubLegacyMockPlaylists()
 }
 
 function isValidPlaylist(value: unknown): value is UserPlaylist {
@@ -95,39 +164,51 @@ function normalizeTrack(track: LibraryTrack | Record<string, unknown>): LibraryT
   }
 }
 
-function readPlaylistsRaw(): UserPlaylist[] | null {
+function readPlaylistsRaw(userId?: string | null): UserPlaylist[] {
+  ensureLegacyScrubbed()
   try {
-    const raw = localStorage.getItem(LIBRARY_STORAGE_KEY)
-    if (!raw) return null
+    const raw = localStorage.getItem(playlistsStorageKey(userId))
+    if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return null
-    const playlists = parsed.filter(isValidPlaylist).map((playlist) => ({
-      ...playlist,
-      tracks: playlist.tracks.map((track) => normalizeTrack(track)),
-    }))
-    return playlists.length > 0 ? playlists : null
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter(isValidPlaylist)
+      .filter(
+        (playlist) =>
+          !LEGACY_MOCK_PLAYLIST_IDS.has(playlist.id) &&
+          playlist.name !== 'Mix Neon' &&
+          playlist.name !== 'Focus Flow',
+      )
+      .map((playlist) => ({
+        ...playlist,
+        tracks: playlist.tracks.map((track) => normalizeTrack(track)),
+      }))
   } catch {
-    return null
+    return []
   }
 }
 
-function writePlaylists(playlists: UserPlaylist[]) {
-  localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(playlists))
+function writePlaylists(playlists: UserPlaylist[], userId?: string | null) {
+  const cleaned = playlists.filter(
+    (playlist) =>
+      !LEGACY_MOCK_PLAYLIST_IDS.has(playlist.id) &&
+      playlist.name !== 'Mix Neon' &&
+      playlist.name !== 'Focus Flow',
+  )
+  localStorage.setItem(
+    playlistsStorageKey(userId),
+    JSON.stringify(cleaned),
+  )
   emitLibraryUpdated()
 }
 
-function ensureInitialized(): UserPlaylist[] {
-  const existing = readPlaylistsRaw()
-  if (existing) return existing
-  writePlaylists(DEFAULT_PLAYLISTS)
-  return DEFAULT_PLAYLISTS.map((playlist) => ({
-    ...playlist,
-    tracks: [...playlist.tracks],
-  }))
+/** Contas novas começam com `[]` — nunca reinjeta mocks. */
+function readUserPlaylists(userId?: string | null): UserPlaylist[] {
+  return readPlaylistsRaw(userId)
 }
 
-export function getPlaylists(): UserPlaylist[] {
-  return ensureInitialized().map((playlist) => ({
+export function getPlaylists(userId?: string | null): UserPlaylist[] {
+  return readUserPlaylists(userId).map((playlist) => ({
     ...playlist,
     tracks: [...playlist.tracks],
   }))
@@ -141,39 +222,6 @@ export type CreatePlaylistOptions = {
   coverUrl?: string
 }
 
-export const PLAYLIST_COVER_THEMES = [
-  {
-    id: 'cyan',
-    label: 'Neon Cyan',
-    coverUrl: 'https://picsum.photos/seed/azuri-theme-cyan/400/400',
-  },
-  {
-    id: 'violet',
-    label: 'Violet Pulse',
-    coverUrl: 'https://picsum.photos/seed/azuri-theme-violet/400/400',
-  },
-  {
-    id: 'ember',
-    label: 'Ember Night',
-    coverUrl: 'https://picsum.photos/seed/azuri-theme-ember/400/400',
-  },
-  {
-    id: 'mint',
-    label: 'Mint Wave',
-    coverUrl: 'https://picsum.photos/seed/azuri-theme-mint/400/400',
-  },
-  {
-    id: 'noir',
-    label: 'Noir',
-    coverUrl: 'https://picsum.photos/seed/azuri-theme-noir/400/400',
-  },
-  {
-    id: 'aurora',
-    label: 'Aurora',
-    coverUrl: 'https://picsum.photos/seed/azuri-theme-aurora/400/400',
-  },
-] as const
-
 export function createPlaylist(
   name: string,
   options?: CreatePlaylistOptions,
@@ -183,10 +231,9 @@ export function createPlaylist(
     throw new Error('Nome da playlist é obrigatório')
   }
 
-  const playlists = ensureInitialized()
+  const playlists = readUserPlaylists()
   const coverUrl =
-    options?.coverUrl?.trim() ||
-    `https://picsum.photos/seed/${encodeURIComponent(trimmed)}/300/300`
+    options?.coverUrl?.trim() || DEFAULT_PLAYLIST_COVER_URL
 
   const playlist: UserPlaylist = {
     id: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
@@ -196,7 +243,7 @@ export function createPlaylist(
   }
 
   writePlaylists([playlist, ...playlists])
-  return playlist
+  return { ...playlist, tracks: [] }
 }
 
 export function renamePlaylist(
@@ -206,7 +253,7 @@ export function renamePlaylist(
   const trimmed = name.trim()
   if (!trimmed) return null
 
-  const playlists = ensureInitialized()
+  const playlists = readUserPlaylists()
   const index = playlists.findIndex((playlist) => playlist.id === playlistId)
   if (index < 0) return null
 
@@ -221,7 +268,7 @@ export function renamePlaylist(
 }
 
 export function deletePlaylist(playlistId: string): boolean {
-  const playlists = ensureInitialized()
+  const playlists = readUserPlaylists()
   const next = playlists.filter((playlist) => playlist.id !== playlistId)
   if (next.length === playlists.length) return false
   writePlaylists(next)
@@ -232,7 +279,7 @@ export function addTrackToPlaylist(
   playlistId: string,
   track: LibraryTrack | Record<string, unknown>,
 ): boolean {
-  const playlists = ensureInitialized()
+  const playlists = readUserPlaylists()
   const index = playlists.findIndex((playlist) => playlist.id === playlistId)
   if (index < 0) return false
 
@@ -261,7 +308,7 @@ export function removeTrackFromPlaylist(
   playlistId: string,
   trackId: string,
 ): boolean {
-  const playlists = ensureInitialized()
+  const playlists = readUserPlaylists()
   const index = playlists.findIndex((playlist) => playlist.id === playlistId)
   if (index < 0) return false
 
@@ -447,6 +494,48 @@ export function pushRecentPlay(item: Omit<RecentPlayItem, 'at'> & { at?: number 
     RECENT_PLAYS_KEY,
     JSON.stringify([entry, ...existing].slice(0, 40)),
   )
+  emitLibraryUpdated()
+}
+
+/**
+ * Hidrata "Recém reproduzido" a partir do histórico de listening (Appwrite → local).
+ * Mantém artistas já presentes no cache local.
+ */
+export function hydrateRecentPlaysFromTracks(
+  tracks: Array<{
+    id: string
+    name: string
+    imageUrl?: string
+    artists?: LibraryTrack['artists']
+    album?: LibraryTrack['album']
+    duration_ms?: number
+    at?: number
+  }>,
+): void {
+  const existingArtists = getRecentPlays(40).filter((play) => play.kind === 'artist')
+  const trackItems: RecentPlayItem[] = tracks
+    .filter((track) => track?.id && track.name)
+    .map((track) => ({
+      kind: 'track' as const,
+      id: track.id,
+      name: track.name,
+      imageUrl: track.imageUrl ?? track.album?.images?.[0]?.url ?? '',
+      artists: track.artists ?? [{ name: 'Artista' }],
+      album: track.album,
+      duration_ms: track.duration_ms,
+      at: track.at ?? Date.now(),
+    }))
+
+  const merged: RecentPlayItem[] = []
+  const seen = new Set<string>()
+  for (const item of [...trackItems, ...existingArtists]) {
+    const key = `${item.kind}:${item.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(item)
+  }
+
+  localStorage.setItem(RECENT_PLAYS_KEY, JSON.stringify(merged.slice(0, 40)))
   emitLibraryUpdated()
 }
 

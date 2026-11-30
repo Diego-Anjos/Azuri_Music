@@ -20,7 +20,7 @@ import {
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AddToPlaylistModal } from './AddToPlaylistModal'
-import { AzuriToast } from './AzuriToast'
+import { showToast } from './AzuriToast'
 import { ShareModal } from './ShareModal'
 import { TrackWaveform } from './TrackWaveform'
 import {
@@ -117,7 +117,6 @@ export function TrackRow({
   const [shareOpen, setShareOpen] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [playlistModalOpen, setPlaylistModalOpen] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
 
   const menuRef = useRef<HTMLDivElement>(null)
 
@@ -179,7 +178,13 @@ export function TrackRow({
 
   function toggleLike(event: MouseEvent) {
     event.stopPropagation()
-    setLiked(toggleLikedTrack(track))
+    const next = toggleLikedTrack(track)
+    setLiked(next)
+    showToast({
+      title: next ? 'Adicionada aos favoritos' : 'Removida dos favoritos',
+      subtitle: track.name,
+      variant: 'success',
+    })
   }
 
   function toggleComments(event: MouseEvent) {
@@ -219,7 +224,11 @@ export function TrackRow({
     event.stopPropagation()
     void playNext(track)
     setMenuOpen(false)
-    setToast('Adicionada para tocar a seguir')
+    showToast({
+      title: 'Fila atualizada',
+      subtitle: 'Adicionada para tocar a seguir',
+      variant: 'success',
+    })
   }
 
   function handleAddToPlaylist(event: MouseEvent) {
@@ -238,7 +247,10 @@ export function TrackRow({
   function handleTrackStation(event: MouseEvent) {
     event.stopPropagation()
     setMenuOpen(false)
-    setToast(`Iniciando estação de ${track.name}...`)
+    showToast({
+      title: 'Estação Azuri',
+      subtitle: `Iniciando estação de ${track.name}...`,
+    })
     void startTrackStation(track)
   }
 
@@ -532,11 +544,13 @@ export function TrackRow({
         track={track}
         onClose={() => setPlaylistModalOpen(false)}
         onAdded={(playlistName) =>
-          setToast(`Adicionada a "${playlistName}"`)
+          showToast({
+            title: 'Playlist atualizada',
+            subtitle: `Adicionada a "${playlistName}"`,
+            variant: 'success',
+          })
         }
       />
-
-      <AzuriToast message={toast} onClose={() => setToast(null)} />
     </div>
   )
 }

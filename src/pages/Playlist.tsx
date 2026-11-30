@@ -1,10 +1,12 @@
 import { Clock3, Play } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
+import { PlaylistCover } from '../components/PlaylistCover'
 import {
   getPlaylistById,
   subscribeLibraryUpdates,
 } from '../services/libraryStorage'
+import { recordListeningPlay } from '../services/listeningHistory'
 import {
   getPlaylistDetails,
   type SpotifyPlaylistDetails,
@@ -162,6 +164,22 @@ export function Playlist() {
     .map((item) => item.track)
     .filter((track): track is NonNullable<typeof track> => track != null)
 
+  function playFromPlaylist(
+    track: (typeof playlistQueue)[number],
+    queue = playlistQueue,
+  ) {
+    if (playlist) {
+      recordListeningPlay({
+        id: playlist.id,
+        type: 'playlist',
+        title: playlist.name,
+        subtitle: playlist.ownerName || 'Playlist',
+        coverUrl: playlist.imageUrl,
+      })
+    }
+    void playTrack(track, queue)
+  }
+
   return (
     <main className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-gradient-to-b from-[#1E293B] to-[#0B0F19]">
       {isLoading && <PlaylistSkeleton />}
@@ -174,10 +192,10 @@ export function Playlist() {
         <>
           <header className="flex flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
             {playlist.imageUrl ? (
-              <img
-                src={playlist.imageUrl}
+              <PlaylistCover
+                coverUrl={playlist.imageUrl}
                 alt={playlist.name}
-                className="size-48 shrink-0 rounded-md object-cover shadow-2xl shadow-black/50 sm:size-56"
+                className="size-48 shrink-0 rounded-md shadow-2xl shadow-black/50 sm:size-56"
               />
             ) : (
               <div className="size-48 shrink-0 rounded-md bg-[#111827] sm:size-56" />
@@ -228,12 +246,12 @@ export function Playlist() {
                     role="button"
                     tabIndex={0}
                     onClick={() => {
-                      void playTrack(track, playlistQueue)
+                      playFromPlaylist(track)
                     }}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault()
-                        void playTrack(track, playlistQueue)
+                        playFromPlaylist(track)
                       }
                     }}
                     className="group grid cursor-pointer grid-cols-[32px_minmax(0,1fr)_72px] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"

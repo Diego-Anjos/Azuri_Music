@@ -34,6 +34,28 @@ export const APPWRITE_AVATARS_BUCKET_ID = envOr(
   import.meta.env.VITE_APPWRITE_AVATARS_BUCKET_ID,
   '6b09a94a0025a34cf773',
 )
+/**
+ * Tabela listening_history (azuri_db).
+ * Override: VITE_APPWRITE_LISTENING_HISTORY_TABLE_ID
+ */
+export const LISTENING_HISTORY_TABLE_ID =
+  import.meta.env.VITE_APPWRITE_LISTENING_HISTORY_TABLE_ID ||
+  '6b0d9984003012a50a03'
+
+/** Alias legado / explícito Appwrite. */
+export const APPWRITE_LISTENING_HISTORY_TABLE_ID = LISTENING_HISTORY_TABLE_ID
+
+export type ListeningHistoryRow = {
+  $id: string
+  user_id: string
+  track_id: string
+  title?: string
+  artist?: string
+  cover_url?: string
+  genre?: string
+  play_count?: number
+  last_played_at?: string | number
+}
 
 const client = new Client()
   .setEndpoint(APPWRITE_ENDPOINT)
@@ -46,6 +68,95 @@ export const storage = new Storage(client)
 export { client, ID, Permission, Query, Role }
 
 export type AppwriteAccountType = 'listener' | 'artist'
+
+/** Idade mínima obrigatória para criar conta no Azuri Music. */
+export const MIN_USER_AGE = 13
+
+/** Ano mínimo aceito para data de nascimento. */
+export const MIN_BIRTH_YEAR = 1920
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+/** Interpreta YYYY-MM-DD como data local (evita shift de fuso com `new Date(iso)`). */
+function parseLocalISODate(iso: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null
+  const [ys, ms, ds] = iso.split('-')
+  const y = Number(ys)
+  const m = Number(ms) - 1
+  const d = Number(ds)
+  const date = new Date(y, m, d)
+  if (
+    date.getFullYear() !== y ||
+    date.getMonth() !== m ||
+    date.getDate() !== d
+  ) {
+    return null
+  }
+  date.setHours(0, 0, 0, 0)
+  return date
+}
+
+function formatLocalISODate(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+}
+
+/** Última data de nascimento permitida (hoje − minAge), em YYYY-MM-DD local. */
+export function getMaxAllowedBirthDateISO(minAge = MIN_USER_AGE): string {
+  const max = new Date()
+  max.setHours(0, 0, 0, 0)
+  max.setFullYear(max.getFullYear() - minAge)
+  return formatLocalISODate(max)
+}
+
+/**
+ * Idade exata em anos completos (aniversário ainda não ocorrido no ano corrente
+ * conta como idade anterior — ex.: nascido em dez/2013 ainda tem 12 em nov/2026).
+ */
+export function getExactAge(birthDateISO: string, onDate = new Date()): number {
+  const birth = parseLocalISODate(birthDateISO)
+  if (!birth) return NaN
+  const today = new Date(onDate)
+  today.setHours(0, 0, 0, 0)
+  let age = today.getFullYear() - birth.getFullYear()
+  const monthDiff = today.getMonth() - birth.getMonth()
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birth.getDate())) {
+    age -= 1
+  }
+  return age
+}
+
+export type MinimumAgeValidation = {
+  valid: boolean
+  age: number
+  maxAllowedDateISO: string
+}
+
+/**
+ * Valida idade mínima a partir de birthDate em YYYY-MM-DD.
+ * `valid` exige data real, ano ≥ 1920 e idade completa ≥ minAge.
+ */
+export function validateMinimumAge(
+  birthDateISO: string,
+  minAge = MIN_USER_AGE,
+): MinimumAgeValidation {
+  const maxAllowedDateISO = getMaxAllowedBirthDateISO(minAge)
+  const birth = parseLocalISODate(birthDateISO.trim())
+  if (!birth) {
+    return { valid: false, age: NaN, maxAllowedDateISO }
+  }
+  const age = getExactAge(birthDateISO.trim())
+  if (Number.isNaN(age) || birth.getFullYear() < MIN_BIRTH_YEAR) {
+    return { valid: false, age, maxAllowedDateISO }
+  }
+  // Comparação por ISO local garante bloqueio no dia exato (hoje − minAge).
+  const valid = birthDateISO.trim() <= maxAllowedDateISO && age >= minAge
+  return { valid, age, maxAllowedDateISO }
+}
+
+export const MIN_AGE_ERROR_MESSAGE =
+  'É necessário ter pelo menos 13 anos para criar uma conta no Azuri Music.'
 
 export type ProfileRow = {
   $id: string

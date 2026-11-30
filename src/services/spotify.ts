@@ -143,6 +143,37 @@ const SPOTIFY_COOLDOWN_MAX_MS = 60_000
 const BACKEND_SEARCH_URL = 'http://localhost:3001/api/search'
 const LISTENING_HISTORY_KEY = 'azuri_listening_history'
 
+function readListeningHistoryRaw(): unknown[] {
+  try {
+    const keys: string[] = [LISTENING_HISTORY_KEY]
+    try {
+      const profileRaw = localStorage.getItem('azuri_user_profile')
+      if (profileRaw) {
+        const profile = JSON.parse(profileRaw) as {
+          userId?: string
+          isAuthenticated?: boolean
+        }
+        if (profile.isAuthenticated && profile.userId) {
+          keys.unshift(`${LISTENING_HISTORY_KEY}_${profile.userId}`)
+          keys.unshift(`azuri_listening_history_${profile.userId}`)
+        }
+      }
+    } catch {
+      // ignore profile parse
+    }
+
+    for (const key of keys) {
+      const raw = localStorage.getItem(key)
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as unknown
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+  } catch {
+    // ignore
+  }
+  return []
+}
+
 /** Token único em memória (espelhado em sessionStorage). */
 let cachedAccessToken: string | null = null
 let cachedExpiresAt = 0
@@ -1426,35 +1457,41 @@ async function collectLocalArtistTracks(
   }
 
   try {
-    const raw = localStorage.getItem(LISTENING_HISTORY_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw) as Array<{
-        trackId?: string
-        name?: string
-        artistId?: string
-        artistName?: string
-        albumCoverUrl?: string
-      }>
-      if (Array.isArray(parsed)) {
-        for (const entry of parsed) {
-          if (!entry?.trackId || !entry.name) continue
-          push({
-            id: entry.trackId,
-            name: entry.name,
-            artists: [
+    const parsed = readListeningHistoryRaw() as Array<{
+      trackId?: string
+      id?: string
+      type?: string
+      name?: string
+      title?: string
+      artistId?: string
+      artistName?: string
+      subtitle?: string
+      albumCoverUrl?: string
+      coverUrl?: string
+      artists?: Array<{ id?: string; name: string }>
+    }>
+    for (const entry of parsed) {
+      const trackId = entry.trackId || (entry.type !== 'playlist' ? entry.id : undefined)
+      const name = entry.name || entry.title
+      if (!trackId || !name) continue
+      push({
+        id: trackId,
+        name,
+        artists: entry.artists?.length
+          ? entry.artists
+          : [
               {
                 id: entry.artistId,
-                name: entry.artistName || artistName,
+                name: entry.artistName || entry.subtitle || artistName,
               },
             ],
-            album: {
-              images: entry.albumCoverUrl
-                ? [{ url: entry.albumCoverUrl }]
-                : null,
-            },
-          })
-        }
-      }
+        album: {
+          images:
+            entry.albumCoverUrl || entry.coverUrl
+              ? [{ url: entry.albumCoverUrl || entry.coverUrl || '' }]
+              : null,
+        },
+      })
     }
   } catch {
     // ignore
@@ -1538,15 +1575,21 @@ async function resolveLocalArtistName(
   }
 
   try {
-    const raw = localStorage.getItem(LISTENING_HISTORY_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw) as Array<{
-        artistId?: string
-        artistName?: string
-      }>
-      const hit = parsed.find((entry) => entry.artistId === id)
-      if (hit?.artistName) return hit.artistName
-    }
+    const parsed = readListeningHistoryRaw() as Array<{
+      artistId?: string
+      artistName?: string
+      subtitle?: string
+      artists?: Array<{ id?: string; name: string }>
+      type?: string
+    }>
+    const hit = parsed.find((entry) => {
+      if (entry.artistId === id) return true
+      return entry.artists?.some((artist) => artist.id === id)
+    })
+    if (hit?.artistName) return hit.artistName
+    const fromArtists = hit?.artists?.find((artist) => artist.id === id)?.name
+    if (fromArtists) return fromArtists
+    if (hit?.subtitle) return hit.subtitle
   } catch {
     // ignore
   }

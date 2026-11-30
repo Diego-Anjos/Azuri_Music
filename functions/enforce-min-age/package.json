@@ -1,0 +1,10 @@
+{
+  "name": "enforce-min-age",
+  "version": "1.0.0",
+  "description": "Remove profiles e usuários com idade inferior a 13 anos no create de profiles.",
+  "main": "src/main.js",
+  "type": "module",
+  "dependencies": {
+    "node-appwrite": "^14.1.0"
+  }
+}

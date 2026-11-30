@@ -9,6 +9,7 @@ import {
   type LibraryTrack,
   type UserPlaylist,
 } from '../services/libraryStorage'
+import { PlaylistCover } from './PlaylistCover'
 
 const ICON_STROKE = 1.5
 
@@ -147,10 +148,10 @@ export function AddToPlaylistModal({
                 className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/5"
               >
                 {playlist.coverUrl ? (
-                  <img
-                    src={playlist.coverUrl}
+                  <PlaylistCover
+                    coverUrl={playlist.coverUrl}
                     alt=""
-                    className="h-10 w-10 shrink-0 rounded-md object-cover"
+                    className="h-10 w-10 shrink-0 rounded-md"
                   />
                 ) : (
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-white/5 text-cyan-400">

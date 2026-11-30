@@ -1,5 +1,6 @@
 import { Play, Plus, User } from 'lucide-react'
 import {
+  useEffect,
   useMemo,
   useState,
   type KeyboardEvent,
@@ -7,23 +8,35 @@ import {
   type ReactNode,
 } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { usePersonalizedShortcuts } from '../../hooks/usePersonalizedShortcuts'
 import {
+  getPlaylistById,
   pushRecentPlay,
   toggleLikedTrack,
   type RecentPlayItem,
   type UserPlaylist,
 } from '../../services/libraryStorage'
+import { recordListeningPlay } from '../../services/listeningHistory'
 import type {
   BecauseYouListened,
   FeaturedRelease,
+  GenreShelf,
   PersonalizedMix,
   SuggestedArtist,
 } from '../../services/recommendationService'
+import { matchesUserGenres } from '../../utils/genreMatch'
+import {
+  tracksToCatalogSeeds,
+  type CatalogShortcutSeed,
+  type PersonalizedShortcut,
+} from '../../utils/personalizedShortcuts'
 import type { SpotifyTrack } from '../../services/spotify'
 import {
   usePlayerStore,
   type PlayerTrack,
 } from '../../store/usePlayerStore'
+import { showToast } from '../AzuriToast'
+import { PlaylistCover } from '../PlaylistCover'
 import { RightSidebar } from './RightSidebar'
 
 const ICON_STROKE = 1.5
@@ -38,6 +51,7 @@ type ShortcutItem = {
   href?: string
   track?: PlayerTrack
   artistName?: string
+  subtitle?: string
 }
 
 interface MainContentProps {
@@ -46,8 +60,12 @@ interface MainContentProps {
   featuredRelease: FeaturedRelease | null
   personalizedMixes: PersonalizedMix[]
   becauseYouListened: BecauseYouListened | null
+  /** Prateleiras dinâmicas (top 1–2 artistas ouvidos). */
+  becauseYouShelves?: BecauseYouListened[]
   suggestedArtists: SuggestedArtist[]
   newTracks: SpotifyTrack[]
+  genreShelves?: GenreShelf[]
+  favoriteGenres?: string[]
   isLoading: boolean
   error: string | null
   userHandle?: string
@@ -172,8 +190,11 @@ export function MainContent({
   featuredRelease,
   personalizedMixes,
   becauseYouListened,
+  becauseYouShelves,
   suggestedArtists,
   newTracks,
+  genreShelves = [],
+  favoriteGenres = [],
   isLoading,
   error,
   userHandle,
@@ -182,46 +203,154 @@ export function MainContent({
   const navigate = useNavigate()
   const playTrack = usePlayerStore((state) => state.playTrack)
   const [activeFilter, setActiveFilter] = useState<HomeFilter>('tudo')
-  const [libraryToast, setLibraryToast] = useState<string | null>(null)
+  /** null = todos os estilos favoritos */
+  const [activeGenre, setActiveGenre] = useState<string | null>(null)
+
+  // Se o gênero ativo sumiu do perfil, volta para "todos"
+  useEffect(() => {
+    if (
+      activeGenre &&
+      !favoriteGenres.some((g) => matchesUserGenres(g, [activeGenre]))
+    ) {
+      setActiveGenre(null)
+    }
+  }, [favoriteGenres, activeGenre])
 
   const spotlightTrack = featuredRelease?.track ?? null
   const artists = suggestedArtists
 
+  const filteredMixes = useMemo(() => {
+    if (!activeGenre) return personalizedMixes
+    return personalizedMixes.filter(
+      (mix) =>
+        matchesUserGenres(mix.seedLabel, [activeGenre]) ||
+        mix.seedLabel === activeGenre,
+    )
+  }, [personalizedMixes, activeGenre])
+
+  const filteredShelves = useMemo(() => {
+    if (!activeGenre) return genreShelves
+    return genreShelves.filter(
+      (shelf) =>
+        shelf.genre === activeGenre ||
+        matchesUserGenres(shelf.genre, [activeGenre]),
+    )
+  }, [genreShelves, activeGenre])
+
+  const filteredNewTracks = useMemo(() => {
+    if (!activeGenre) return newTracks
+    // Mantém a lista; o filtro fino fica nas prateleiras/mixes
+    return newTracks
+  }, [newTracks, activeGenre])
+
+  const catalogSeeds = useMemo(() => {
+    const seeds: CatalogShortcutSeed[] = []
+    const seen = new Set<string>()
+
+    const pushSeed = (seed: CatalogShortcutSeed) => {
+      const key = `${seed.type}:${seed.id}`
+      if (seen.has(key)) return
+      seen.add(key)
+      seeds.push(seed)
+    }
+
+    for (const shelf of genreShelves) {
+      for (const seed of tracksToCatalogSeeds(shelf.tracks, shelf.genre)) {
+        pushSeed(seed)
+      }
+    }
+
+    for (const seed of tracksToCatalogSeeds(newTracks)) {
+      pushSeed(seed)
+    }
+
+    for (const mix of personalizedMixes) {
+      pushSeed({
+        id: mix.id,
+        type: 'playlist',
+        title: mix.name,
+        subtitle: mix.seedLabel || 'Mix Azuri',
+        coverUrl: mix.imageUrl,
+        genre: mix.seedLabel,
+        href: undefined,
+        track:
+          mix.tracks.length > 0
+            ? toPlayerTrack(mix.tracks[0])
+            : undefined,
+      })
+      for (const seed of tracksToCatalogSeeds(mix.tracks, mix.seedLabel)) {
+        pushSeed(seed)
+      }
+    }
+
+    return seeds
+  }, [genreShelves, newTracks, personalizedMixes])
+
+  const personalizedShortcuts = usePersonalizedShortcuts({
+    selectedGenre: activeGenre,
+    catalogSeeds,
+    limit: 6,
+  })
+
   const shortcuts = useMemo(
     () =>
-      buildShortcuts({
+      mapPersonalizedToShortcutItems({
+        personalized: personalizedShortcuts,
         libraryPlaylists,
-        recentTracks: newTracks,
         artists,
         recentPlays,
         activeFilter,
+        catalogSeeds,
       }),
-    [libraryPlaylists, newTracks, artists, recentPlays, activeFilter],
+    [
+      personalizedShortcuts,
+      libraryPlaylists,
+      artists,
+      recentPlays,
+      activeFilter,
+      catalogSeeds,
+    ],
   )
 
   const hybridRecent = useMemo(
     () =>
       buildHybridRecent({
         recentPlays,
-        recentTracks: newTracks,
+        recentTracks: filteredNewTracks,
         artists,
       }),
-    [recentPlays, newTracks, artists],
+    [recentPlays, filteredNewTracks, artists],
   )
 
   const showFeatured =
-    (activeFilter === 'tudo' || activeFilter === 'musicas') && spotlightTrack
+    (activeFilter === 'tudo' || activeFilter === 'musicas') &&
+    spotlightTrack &&
+    !activeGenre
   const showMix =
     (activeFilter === 'tudo' || activeFilter === 'playlists') &&
-    personalizedMixes.length > 0
+    filteredMixes.length > 0
+  const resolvedBecauseShelves = useMemo(() => {
+    if (becauseYouShelves && becauseYouShelves.length > 0) {
+      return becauseYouShelves.filter((shelf) => shelf.tracks.length > 0)
+    }
+    return becauseYouListened && becauseYouListened.tracks.length > 0
+      ? [becauseYouListened]
+      : []
+  }, [becauseYouShelves, becauseYouListened])
+
   const showBecauseYouListened =
     (activeFilter === 'tudo' || activeFilter === 'musicas') &&
-    becauseYouListened != null &&
-    becauseYouListened.tracks.length > 0
+    resolvedBecauseShelves.length > 0 &&
+    !activeGenre
   const showRecent =
-    activeFilter === 'tudo' ||
-    activeFilter === 'musicas' ||
-    activeFilter === 'artistas'
+    (activeFilter === 'tudo' ||
+      activeFilter === 'musicas' ||
+      activeFilter === 'artistas') &&
+    !activeGenre
+  const showGenreShelves =
+    (activeFilter === 'tudo' || activeFilter === 'musicas') &&
+    filteredShelves.length > 0
+  const hasFavoriteGenres = favoriteGenres.length > 0
 
   async function handlePlayTrack(track: PlayerTrack, queue?: PlayerTrack[]) {
     await playTrack(track, queue)
@@ -229,6 +358,14 @@ export function MainContent({
 
   function handlePlayMix(mix: PersonalizedMix) {
     if (mix.tracks.length === 0) return
+    recordListeningPlay({
+      id: mix.id,
+      type: 'playlist',
+      title: mix.name,
+      subtitle: mix.seedLabel || 'Mix Azuri',
+      coverUrl: mix.imageUrl,
+      genre: mix.seedLabel,
+    })
     const queue = mix.tracks.map(toPlayerTrack)
     void handlePlayTrack(queue[0], queue)
   }
@@ -236,6 +373,35 @@ export function MainContent({
   function handleShortcutActivate(item: ShortcutItem) {
     if (item.kind === 'track' && item.track) {
       void handlePlayTrack(item.track, [item.track])
+      return
+    }
+    if (item.kind === 'playlist') {
+      if (item.id.startsWith('placeholder-')) {
+        if (item.href) navigate(item.href)
+        return
+      }
+
+      recordListeningPlay({
+        id: item.id,
+        type: 'playlist',
+        title: item.title,
+        subtitle: item.subtitle || 'Playlist',
+        coverUrl: item.imageUrl,
+      })
+
+      const local = getPlaylistById(item.id)
+      if (local && local.tracks.length > 0) {
+        void handlePlayTrack(local.tracks[0], local.tracks)
+        return
+      }
+      if (item.track) {
+        void handlePlayTrack(item.track, [item.track])
+        return
+      }
+      if (item.href) {
+        navigate(item.href)
+        return
+      }
       return
     }
     if (item.kind === 'artist' && item.href) {
@@ -255,8 +421,11 @@ export function MainContent({
   function handleAddSpotlightToLibrary() {
     if (!spotlightTrack) return
     const liked = toggleLikedTrack(toPlayerTrack(spotlightTrack))
-    setLibraryToast(liked ? 'Adicionada à biblioteca' : 'Removida da biblioteca')
-    window.setTimeout(() => setLibraryToast(null), 1800)
+    showToast({
+      title: liked ? 'Adicionada à biblioteca' : 'Removida da biblioteca',
+      subtitle: spotlightTrack.name,
+      variant: 'success',
+    })
   }
 
   return (
@@ -300,6 +469,46 @@ export function MainContent({
             )
           })}
         </div>
+
+        {hasFavoriteGenres && (
+          <div className="mt-3">
+            <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-cyan-400/80">
+              Feito para você
+            </p>
+            <div className="no-scrollbar flex flex-nowrap gap-2 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => setActiveGenre(null)}
+                className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm transition-colors ${
+                  activeGenre === null
+                    ? 'bg-cyan-400/20 font-semibold text-cyan-300 ring-1 ring-cyan-400/50'
+                    : 'border border-white/10 bg-white/5 text-gray-300 hover:bg-white/10'
+                }`}
+              >
+                Todos os seus estilos
+              </button>
+              {favoriteGenres.map((genre) => {
+                const isActive = activeGenre === genre
+                return (
+                  <button
+                    key={genre}
+                    type="button"
+                    onClick={() =>
+                      setActiveGenre((prev) => (prev === genre ? null : genre))
+                    }
+                    className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm transition-colors ${
+                      isActive
+                        ? 'bg-cyan-400 font-bold text-[#0B0F19]'
+                        : 'border border-cyan-400/25 bg-cyan-400/5 text-cyan-100/90 hover:border-cyan-400/50 hover:bg-cyan-400/10'
+                    }`}
+                  >
+                    {genre}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
       </header>
 
       <div className="relative z-10 space-y-8 px-4 py-4 md:px-8">
@@ -317,10 +526,10 @@ export function MainContent({
               <h3 className="mb-3 text-lg font-semibold text-[#F8FAFC]">
                 Atalhos rápidos
               </h3>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3 md:gap-3 lg:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
                 {shortcuts.map((item) => (
                   <div
-                    key={item.id}
+                    key={`${item.kind}-${item.id}`}
                     role="button"
                     tabIndex={0}
                     onClick={() => handleShortcutActivate(item)}
@@ -332,10 +541,10 @@ export function MainContent({
                     className="group flex h-16 cursor-pointer items-center gap-3 overflow-hidden rounded-xl border border-white/5 bg-white/5 pr-4 transition-all hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                   >
                     {item.imageUrl ? (
-                      <img
-                        src={item.imageUrl}
+                      <PlaylistCover
+                        coverUrl={item.imageUrl}
                         alt=""
-                        className={`h-full w-16 shrink-0 object-cover ${
+                        className={`h-full w-16 shrink-0 ${
                           item.kind === 'artist' ? 'rounded-none' : ''
                         }`}
                       />
@@ -344,9 +553,16 @@ export function MainContent({
                         <User className="size-5 text-[#94A3B8]" strokeWidth={ICON_STROKE} />
                       </div>
                     )}
-                    <span className="min-w-0 flex-1 truncate text-left text-sm font-semibold text-[#F8FAFC]">
-                      {item.title}
-                    </span>
+                    <div className="min-w-0 flex-1">
+                      <span className="block truncate text-left text-sm font-semibold text-[#F8FAFC]">
+                        {item.title}
+                      </span>
+                      {item.subtitle ? (
+                        <span className="block truncate text-left text-xs text-[#94A3B8]">
+                          {item.subtitle}
+                        </span>
+                      ) : null}
+                    </div>
                     <PlayPillButton
                       label={`Reproduzir ${item.title}`}
                       onClick={() => handleShortcutActivate(item)}
@@ -424,9 +640,6 @@ export function MainContent({
                         <Plus className="size-5" strokeWidth={ICON_STROKE} />
                       </button>
                     </div>
-                    {libraryToast && (
-                      <p className="text-xs text-cyan-300">{libraryToast}</p>
-                    )}
                   </div>
                 </article>
               </section>
@@ -436,11 +649,13 @@ export function MainContent({
               <section>
                 <div className="mb-3 flex items-end justify-between gap-4">
                   <h3 className="text-xl font-bold text-[#F8FAFC]">
-                    Mixado para você
+                    {activeGenre
+                      ? `Recomendados · ${activeGenre}`
+                      : 'Recomendados para você'}
                   </h3>
                 </div>
                 <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
-                  {personalizedMixes.slice(0, 5).map((mix, index) => {
+                  {filteredMixes.slice(0, 5).map((mix, index) => {
                     const badge = MIX_BADGES[index] ?? MIX_BADGES[0]
                     return (
                       <button
@@ -485,52 +700,107 @@ export function MainContent({
               </section>
             )}
 
-            {showBecauseYouListened && becauseYouListened && (
-              <section>
-                <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
-                  Porque você ouviu {becauseYouListened.seedArtistName}
-                </h3>
-                <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
-                  {becauseYouListened.tracks.slice(0, 8).map((track) => {
-                    const playerTrack = toPlayerTrack(track)
-                    const queue = becauseYouListened.tracks.map(toPlayerTrack)
-                    return (
-                      <button
-                        key={`because-${track.id}`}
-                        type="button"
-                        onClick={() => void handlePlayTrack(playerTrack, queue)}
-                        className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
-                      >
-                        <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
-                          {track.albumCoverUrl ? (
-                            <img
-                              src={track.albumCoverUrl}
-                              alt={track.name}
-                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                            />
-                          ) : (
-                            <div className="h-full w-full bg-[#111827]" />
-                          )}
-                          <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
-                            <Play
-                              className="size-4 translate-x-px"
-                              strokeWidth={ICON_STROKE}
-                              fill="currentColor"
-                            />
-                          </span>
-                        </div>
-                        <h4 className="truncate text-sm font-semibold text-[#F8FAFC]">
-                          {track.name}
-                        </h4>
-                        <p className="mt-0.5 truncate text-xs text-[#94A3B8]">
-                          {track.artistName}
-                        </p>
-                      </button>
-                    )
-                  })}
-                </div>
-              </section>
-            )}
+            {showGenreShelves &&
+              filteredShelves.map((shelf) => (
+                <section key={shelf.id}>
+                  <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
+                    {shelf.title}
+                  </h3>
+                  <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
+                    {shelf.tracks.slice(0, 8).map((track) => {
+                      const playerTrack = toPlayerTrack(track)
+                      const queue = shelf.tracks.map(toPlayerTrack)
+                      return (
+                        <button
+                          key={`${shelf.id}-${track.id}`}
+                          type="button"
+                          onClick={() => void handlePlayTrack(playerTrack, queue)}
+                          className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                        >
+                          <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
+                            {track.albumCoverUrl ? (
+                              <img
+                                src={track.albumCoverUrl}
+                                alt={track.name}
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="h-full w-full bg-[#111827]" />
+                            )}
+                            <span className="absolute bottom-2 left-2 rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19]">
+                              {shelf.genre}
+                            </span>
+                            <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                              <Play
+                                className="size-4 translate-x-px"
+                                strokeWidth={ICON_STROKE}
+                                fill="currentColor"
+                              />
+                            </span>
+                          </div>
+                          <h4 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                            {track.name}
+                          </h4>
+                          <p className="mt-0.5 truncate text-xs text-[#94A3B8]">
+                            {track.artistName}
+                          </p>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </section>
+              ))}
+
+            {showBecauseYouListened &&
+              resolvedBecauseShelves.map((shelf) => (
+                <section key={`because-shelf-${shelf.seedArtistName}`}>
+                  <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
+                    {shelf.title ??
+                      `Porque você ouviu ${shelf.seedArtistName}`}
+                  </h3>
+                  <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
+                    {shelf.tracks.slice(0, 8).map((track) => {
+                      const playerTrack = toPlayerTrack(track)
+                      const queue = shelf.tracks.map(toPlayerTrack)
+                      return (
+                        <button
+                          key={`because-${shelf.seedArtistName}-${track.id}`}
+                          type="button"
+                          onClick={() =>
+                            void handlePlayTrack(playerTrack, queue)
+                          }
+                          className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                        >
+                          <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
+                            {track.albumCoverUrl ? (
+                              <img
+                                src={track.albumCoverUrl}
+                                alt={track.name}
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                              />
+                            ) : (
+                              <div className="h-full w-full bg-[#111827]" />
+                            )}
+                            <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                              <Play
+                                className="size-4 translate-x-px"
+                                strokeWidth={ICON_STROKE}
+                                fill="currentColor"
+                              />
+                            </span>
+                          </div>
+                          <h4 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                            {track.name}
+                          </h4>
+                          <p className="mt-0.5 truncate text-xs text-[#94A3B8]">
+                            {track.artistName}
+                          </p>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </section>
+              ))}
 
             {showRecent && hybridRecent.length > 0 && (
               <section>
@@ -636,140 +906,116 @@ export function MainContent({
   )
 }
 
-function buildShortcuts({
+function personalizedToShortcutItem(
+  item: PersonalizedShortcut,
+): ShortcutItem {
+  return {
+    id: item.id,
+    title: item.title,
+    imageUrl: item.coverUrl,
+    kind: item.type,
+    href: item.href,
+    track: item.track,
+    artistName: item.type === 'track' ? item.subtitle : undefined,
+    subtitle: item.subtitle,
+  }
+}
+
+function mapPersonalizedToShortcutItems({
+  personalized,
   libraryPlaylists,
-  recentTracks,
   artists,
   recentPlays,
   activeFilter,
+  catalogSeeds,
 }: {
+  personalized: PersonalizedShortcut[]
   libraryPlaylists: UserPlaylist[]
-  recentTracks: SpotifyTrack[]
   artists: SuggestedArtist[]
   recentPlays: RecentPlayItem[]
   activeFilter: HomeFilter
+  catalogSeeds: CatalogShortcutSeed[]
 }): ShortcutItem[] {
   const items: ShortcutItem[] = []
   const seen = new Set<string>()
 
   const pushUnique = (item: ShortcutItem) => {
-    if (seen.has(item.id) || items.length >= 6) return
-    seen.add(item.id)
+    if (items.length >= 6) return
+    const key = `${item.kind}:${item.id}`
+    if (seen.has(key)) return
+    seen.add(key)
     items.push(item)
   }
 
-  const allowPlaylist =
-    activeFilter === 'tudo' || activeFilter === 'playlists'
-  const allowTrack = activeFilter === 'tudo' || activeFilter === 'musicas'
-  const allowArtist = activeFilter === 'tudo' || activeFilter === 'artistas'
-
-  if (allowPlaylist) {
-    for (const playlist of libraryPlaylists) {
-      pushUnique({
-        id: `lib-${playlist.id}`,
-        title: playlist.name,
-        imageUrl: playlist.coverUrl,
-        kind: 'playlist',
-        href: `/playlist/${playlist.id}`,
-      })
-    }
-  }
-
-  if (allowTrack) {
-    for (const play of recentPlays) {
-      if (play.kind !== 'track') continue
-      pushUnique({
-        id: `recent-track-${play.id}`,
-        title: play.name,
-        imageUrl: play.imageUrl,
-        kind: 'track',
-        track: {
-          id: play.id,
-          name: play.name,
-          artists: play.artists,
-          album: play.album,
-          duration_ms: play.duration_ms,
-        },
-      })
-    }
-
-    for (const track of recentTracks) {
-      pushUnique({
-        id: `track-${track.id}`,
-        title: track.name,
-        imageUrl: track.albumCoverUrl,
-        kind: 'track',
-        track: toPlayerTrack(track),
-        artistName: track.artistName,
-      })
-    }
-  }
-
-  if (allowArtist) {
+  if (activeFilter === 'artistas') {
     for (const play of recentPlays) {
       if (play.kind !== 'artist') continue
       pushUnique({
-        id: `artist-${play.id}`,
+        id: play.id,
         title: play.name,
         imageUrl: play.imageUrl,
         kind: 'artist',
         href: `/artist/${play.id}`,
+        subtitle: 'Artista',
       })
     }
-
     for (const artist of artists) {
       pushUnique({
-        id: `artist-${artist.id}`,
+        id: artist.id,
         title: artist.name,
         imageUrl: artist.imageUrl,
         kind: 'artist',
         href: `/artist/${artist.id}`,
+        subtitle: artist.genreTag || 'Artista',
       })
     }
-  }
+  } else {
+    const filteredPersonalized =
+      activeFilter === 'musicas'
+        ? personalized.filter((item) => item.type === 'track')
+        : activeFilter === 'playlists'
+          ? personalized.filter((item) => item.type === 'playlist')
+          : personalized
 
-  // Preenche até 6 para grade simétrica (sem buracos), respeitando o filtro
-  const fillers: ShortcutItem[] = []
-
-  if (allowPlaylist) {
-    for (const playlist of libraryPlaylists) {
-      fillers.push({
-        id: `fill-lib-${playlist.id}`,
-        title: playlist.name,
-        imageUrl: playlist.coverUrl,
-        kind: 'playlist',
-        href: `/playlist/${playlist.id}`,
-      })
+    for (const item of filteredPersonalized) {
+      pushUnique(personalizedToShortcutItem(item))
     }
-  }
 
-  if (allowTrack) {
-    for (const track of recentTracks) {
-      fillers.push({
-        id: `fill-track-${track.id}`,
-        title: track.name,
-        imageUrl: track.albumCoverUrl,
-        kind: 'track',
-        track: toPlayerTrack(track),
-      })
+    if (activeFilter === 'playlists' && items.length < 6) {
+      for (const playlist of libraryPlaylists) {
+        pushUnique({
+          id: playlist.id,
+          title: playlist.name,
+          imageUrl: playlist.coverUrl,
+          kind: 'playlist',
+          href: `/playlist/${playlist.id}`,
+          subtitle: 'Playlist',
+        })
+      }
     }
-  }
 
-  if (allowArtist) {
-    for (const artist of artists) {
-      fillers.push({
-        id: `fill-artist-${artist.id}`,
-        title: artist.name,
-        imageUrl: artist.imageUrl,
-        kind: 'artist',
-        href: `/artist/${artist.id}`,
-      })
+    if (items.length < 6) {
+      for (const seed of catalogSeeds) {
+        if (activeFilter === 'musicas' && seed.type !== 'track') continue
+        if (activeFilter === 'playlists') {
+          // Só playlists reais da conta (com href /playlist/...)
+          if (
+            seed.type !== 'playlist' ||
+            !seed.href?.startsWith('/playlist/')
+          ) {
+            continue
+          }
+        }
+        // Mixes dinâmicos do catálogo não contam como playlist da conta
+        if (
+          seed.type === 'playlist' &&
+          !seed.href?.startsWith('/playlist/')
+        ) {
+          continue
+        }
+        pushUnique(personalizedToShortcutItem(seed))
+      }
     }
-  }
-
-  for (const filler of fillers) {
-    if (items.length >= 6) break
-    pushUnique({ ...filler, id: `pad-${filler.id}` })
   }
 
   while (items.length < 6) {
@@ -779,6 +1025,7 @@ function buildShortcuts({
       imageUrl: '',
       kind: 'playlist',
       href: '/search',
+      subtitle: 'Descubra novas faixas',
     })
   }
 
