@@ -24,9 +24,9 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Spotify_Web_API-1DB954?style=for-the-badge&logo=spotify&logoColor=fff" alt="Spotify Web API" />
   <img src="https://img.shields.io/badge/Google_Gemini-4285F4?style=for-the-badge&logo=googlegemini&logoColor=fff" alt="Google Gemini AI" />
-  <img src="https://img.shields.io/badge/gemini--2.5--flash-00E5FF?style=for-the-badge&logo=google&logoColor=000" alt="gemini-2.5-flash" />
+  <img src="https://img.shields.io/badge/GEMINI_2.5_FLASH-06B6D4?style=for-the-badge&logo=googlegemini&logoColor=white" alt="gemini-2.5-flash" />
   <img src="https://img.shields.io/badge/LRCLIB-94A3B8?style=for-the-badge" alt="LRCLIB" />
-  <img src="https://img.shields.io/badge/Genius-FFFF64?style=for-the-badge&logo=genius&logoColor=000" alt="Genius" />
+  <img src="https://img.shields.io/badge/GENIUS-FFFF64?style=for-the-badge&logo=genius&logoColor=black" alt="Genius" />
 </p>
 
 ---
