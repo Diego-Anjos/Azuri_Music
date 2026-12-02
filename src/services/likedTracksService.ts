@@ -1,0 +1,277 @@
+import {
+  APPWRITE_DATABASE_ID,
+  LIKED_TRACKS_TABLE_ID,
+  ID,
+  Permission,
+  Query,
+  Role,
+  tablesDB,
+  type LikedTrackRow,
+} from '../lib/appwrite'
+import {
+  getLikedTracks,
+  replaceLikedTracks,
+  toggleLikedTrack,
+  type LikedTrackEntry,
+  type LibraryTrack,
+} from './libraryStorage'
+import { inferListeningGenre, resolveListeningUserId } from './listeningHistory'
+import { getUserProfile } from './userProfileService'
+
+export const LIKED_TRACKS_REMOTE_LIMIT = 100
+
+const REMOTE_LIMITS = {
+  title: 200,
+  artist: 200,
+  cover_url: 500,
+  genre: 60,
+} as const
+
+/** Evita create/delete concorrentes duplicados para o mesmo user+track. */
+const syncInFlight = new Map<string, Promise<void>>()
+
+/** Evita spam de warn 401 enquanto a sessão/banco sincroniza. */
+let likedAuthFailureSilenced = false
+
+function isUnauthorizedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const err = error as {
+    code?: number | string
+    status?: number | string
+    type?: string
+    message?: string
+  }
+  const code = Number(err.code ?? err.status)
+  if (code === 401) return true
+  const type = String(err.type ?? '').toLowerCase()
+  if (type.includes('unauthorized') || type.includes('general_unauthorized')) {
+    return true
+  }
+  const message = String(err.message ?? '')
+  return /401|unauthorized|not authorized|missing scopes|invalid session/i.test(
+    message,
+  )
+}
+
+function clampField(value: string | undefined, max: number): string {
+  const trimmed = value?.trim() ?? ''
+  if (trimmed.length <= max) return trimmed
+  return trimmed.slice(0, max)
+}
+
+function parseLikedAt(value: string | number | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value)
+    if (Number.isFinite(ms)) return ms
+  }
+  return Date.now()
+}
+
+function rowToLikedEntry(row: LikedTrackRow): LikedTrackEntry | null {
+  const trackId = row.track_id?.trim()
+  if (!trackId) return null
+
+  const coverUrl = row.cover_url?.trim() || ''
+  const title = row.title?.trim() || 'Faixa curtida'
+  const artist = row.artist?.trim() || 'Artista'
+  const duration =
+    typeof row.duration === 'number' && Number.isFinite(row.duration)
+      ? row.duration
+      : undefined
+
+  return {
+    id: trackId,
+    name: title,
+    artists: [{ name: artist }],
+    album: coverUrl ? { images: [{ url: coverUrl }] } : null,
+    duration_ms: duration,
+    likedAt: parseLikedAt(row.liked_at),
+  }
+}
+
+function buildRemotePayload(track: LibraryTrack | LikedTrackEntry) {
+  const artist =
+    track.artists?.map((a) => a.name).filter(Boolean).join(', ') || 'Artista'
+  const coverUrl = track.album?.images?.[0]?.url ?? ''
+  const genre = inferListeningGenre(track.name, artist)
+
+  return {
+    title: clampField(track.name, REMOTE_LIMITS.title),
+    artist: clampField(artist, REMOTE_LIMITS.artist),
+    cover_url: clampField(coverUrl, REMOTE_LIMITS.cover_url),
+    genre: clampField(genre, REMOTE_LIMITS.genre),
+    duration:
+      typeof track.duration_ms === 'number' && Number.isFinite(track.duration_ms)
+        ? Math.max(0, Math.round(track.duration_ms))
+        : 0,
+  }
+}
+
+async function findLikedRow(
+  userId: string,
+  trackId: string,
+): Promise<LikedTrackRow | null> {
+  const result = await tablesDB.listRows({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: LIKED_TRACKS_TABLE_ID,
+    queries: [
+      Query.equal('user_id', userId),
+      Query.equal('track_id', trackId),
+      Query.limit(1),
+    ],
+  })
+  const row = result.rows[0] as unknown as LikedTrackRow | undefined
+  return row ?? null
+}
+
+/**
+ * Busca curtidas remotas e sincroniza localStorage + UI (perfil / biblioteca).
+ */
+export async function syncLikedTracksFromRemote(
+  userId?: string | null,
+): Promise<LikedTrackEntry[]> {
+  const id = userId?.trim() || resolveListeningUserId()
+  if (!id) return getLikedTracks()
+
+  try {
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LIKED_TRACKS_TABLE_ID,
+      queries: [
+        Query.equal('user_id', id),
+        Query.orderDesc('liked_at'),
+        Query.limit(LIKED_TRACKS_REMOTE_LIMIT),
+      ],
+    })
+
+    const remote = (result.rows as unknown as LikedTrackRow[])
+      .map(rowToLikedEntry)
+      .filter((item): item is LikedTrackEntry => item != null)
+
+    likedAuthFailureSilenced = false
+    replaceLikedTracks(remote)
+    return getLikedTracks()
+  } catch (error) {
+    // 401: fallback silencioso para localStorage (sessão ainda hidratando)
+    if (isUnauthorizedError(error)) {
+      if (!likedAuthFailureSilenced) {
+        likedAuthFailureSilenced = true
+        console.info(
+          '[Azuri] liked_tracks remoto indisponível (401) — usando localStorage',
+        )
+      }
+      return getLikedTracks()
+    }
+    console.warn('[Azuri] Falha ao sincronizar liked_tracks:', error)
+    return getLikedTracks()
+  }
+}
+
+async function createLikedTrackRemote(
+  userId: string,
+  track: LibraryTrack | LikedTrackEntry,
+  likedAtIso: string,
+): Promise<void> {
+  const existing = await findLikedRow(userId, track.id)
+  if (existing) return
+
+  const meta = buildRemotePayload(track)
+  await tablesDB.createRow({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: LIKED_TRACKS_TABLE_ID,
+    rowId: ID.unique(),
+    data: {
+      user_id: userId,
+      track_id: track.id,
+      ...meta,
+      liked_at: likedAtIso,
+    },
+    permissions: [
+      Permission.read(Role.user(userId)),
+      Permission.update(Role.user(userId)),
+      Permission.delete(Role.user(userId)),
+    ],
+  })
+}
+
+async function deleteLikedTrackRemote(
+  userId: string,
+  trackId: string,
+): Promise<void> {
+  const existing = await findLikedRow(userId, trackId)
+  if (!existing?.$id) return
+
+  await tablesDB.deleteRow({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: LIKED_TRACKS_TABLE_ID,
+    rowId: existing.$id,
+  })
+}
+
+/**
+ * Persistência remota em background após toggle local otimista.
+ */
+export async function persistLikedTrackChange(
+  track: LibraryTrack | LikedTrackEntry,
+  liked: boolean,
+): Promise<void> {
+  const userId = resolveListeningUserId()
+  if (!userId || !track?.id) return
+
+  // Visitante / sessão inválida — só local.
+  try {
+    const profile = getUserProfile()
+    if (!profile.isAuthenticated) return
+  } catch {
+    return
+  }
+
+  const key = `${userId}:${track.id}`
+  const previous = syncInFlight.get(key)
+  const run = (async () => {
+    if (previous) {
+      try {
+        await previous
+      } catch {
+        // continua com a ação mais recente
+      }
+    }
+
+    if (liked) {
+      const likedAt =
+        'likedAt' in track && typeof track.likedAt === 'number'
+          ? new Date(track.likedAt).toISOString()
+          : new Date().toISOString()
+      await createLikedTrackRemote(userId, track, likedAt)
+    } else {
+      await deleteLikedTrackRemote(userId, track.id)
+    }
+  })()
+
+  syncInFlight.set(key, run)
+  try {
+    await run
+    likedAuthFailureSilenced = false
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      if (!likedAuthFailureSilenced) {
+        likedAuthFailureSilenced = true
+        console.info(
+          '[Azuri] Persistência remota de curtida ignorada (401) — mantido no localStorage',
+        )
+      }
+      return
+    }
+    console.warn('[Azuri] Falha ao persistir curtida remota:', error)
+  } finally {
+    if (syncInFlight.get(key) === run) syncInFlight.delete(key)
+  }
+}
+
+/** Alias explícito — toggle local otimista + sync Appwrite em background. */
+export function toggleLike(
+  trackOrId: string | LibraryTrack | Record<string, unknown>,
+): boolean {
+  return toggleLikedTrack(trackOrId)
+}

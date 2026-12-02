@@ -5,6 +5,7 @@ import {
 } from './artistAffinity'
 import {
   getFollowingArtistIds,
+  getFollowingArtists,
   getLikedTracks,
   type LikedTrackEntry,
 } from './libraryStorage'
@@ -383,10 +384,12 @@ type PersonalizeOptions = {
   liked: LikedTrackEntry[]
   userId: string | null
   rotationSeed?: number
+  /** Nomes (normalizados) e IDs de artistas seguidos — boost extra na Home. */
+  followedArtistKeys?: Set<string>
 }
 
 /**
- * Ordena candidatos priorizando artistas do histórico/curtidas do user.$id
+ * Ordena candidatos priorizando artistas do histórico/curtidas/seguidos do user.$id
  * e reduzindo peso de faixas com play_count alto (descoberta renovada).
  * Com rotationSeed > 0, embaralha o topo dos candidatos de forma estável.
  */
@@ -398,6 +401,7 @@ export function personalizeTracksForUser(
 
   const affinityArtists = new Set<string>()
   const playCounts = new Map<string, number>()
+  const followedKeys = options.followedArtistKeys ?? new Set<string>()
 
   for (const item of options.history) {
     if (item.type !== 'track') continue
@@ -424,9 +428,12 @@ export function personalizeTracksForUser(
     let score = 0
     const artistKey = normalizeArtistNameKey(track.artistName)
     if (artistKey && affinityArtists.has(artistKey)) score += 12
+    if (artistKey && followedKeys.has(artistKey)) score += 18
     for (const artist of track.artists) {
       const key = normalizeArtistNameKey(artist.name)
       if (key && affinityArtists.has(key)) score += 8
+      if (key && followedKeys.has(key)) score += 14
+      if (artist.id && followedKeys.has(artist.id)) score += 16
     }
 
     const plays = playCounts.get(track.id) ?? 0
@@ -761,13 +768,21 @@ export async function getPersonalizedHomeData(options?: {
   const history = getListeningHistory()
   const userHistory = getListeningHistoryForUser(userId)
   const liked = getLikedTracks()
+  const following = getFollowingArtists()
   const followingIds = new Set(getFollowingArtistIds())
+  const followedArtistKeys = new Set<string>()
+  for (const artist of following) {
+    if (artist.id) followedArtistKeys.add(artist.id)
+    const nameKey = normalizeArtistNameKey(artist.name)
+    if (nameKey) followedArtistKeys.add(nameKey)
+  }
   const affinityArtists = getTopListenedArtists(userId, 8)
   const personalizeOpts: PersonalizeOptions = {
     history: userHistory,
     liked,
     userId,
     rotationSeed,
+    followedArtistKeys,
   }
   /** Controle global: nenhuma música se repete entre seções da mesma Home. */
   const usedTrackKeys = new Set<string>()
@@ -793,9 +808,36 @@ export async function getPersonalizedHomeData(options?: {
       })
   }
 
+  // Prioridade extra: artistas seguidos entram como seeds fortes
+  const followedArtistBoost = new Map<
+    string,
+    { artistId: string; artistName: string; score: number }
+  >()
+  for (const artist of following.slice(0, 12)) {
+    if (!artist.name?.trim()) continue
+    const key = artist.id || artist.name.toLowerCase()
+    followedArtistBoost.set(key, {
+      artistId: artist.id || `name:${artist.name.toLowerCase()}`,
+      artistName: artist.name,
+      score: 40,
+    })
+  }
+
   const seedArtists = [...topArtists]
   for (const boost of likedArtistBoost.values()) {
     if (seedArtists.some((a) => a.artistName.toLowerCase() === boost.artistName.toLowerCase())) {
+      continue
+    }
+    seedArtists.push(boost)
+  }
+  for (const boost of followedArtistBoost.values()) {
+    const existing = seedArtists.find(
+      (a) =>
+        a.artistId === boost.artistId ||
+        a.artistName.toLowerCase() === boost.artistName.toLowerCase(),
+    )
+    if (existing) {
+      existing.score += boost.score
       continue
     }
     seedArtists.push(boost)

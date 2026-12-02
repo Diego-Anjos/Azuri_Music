@@ -290,6 +290,7 @@ export function AuthModal({
   const titleId = useId()
   const { login, register } = useAuth()
   const avatarInputRef = useRef<HTMLInputElement | null>(null)
+  const loginPasswordRef = useRef<HTMLInputElement | null>(null)
 
   // ── Login state ──────────────────────────────────────────────────────────
   const [loginEmail, setLoginEmail] = useState('')
@@ -323,10 +324,10 @@ export function AuthModal({
   const [avatarPreview, setAvatarPreview] = useState('')
   const [acceptedTerms, setAcceptedTerms] = useState(false)
 
-  // ── Error / loading state ────────────────────────────────────────────────
+  // ── Error / form-submit state (local — never flips global auth boot) ────
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [stepError, setStepError] = useState('')
-  const [submitting, setSubmitting] = useState(false)
+  const [isSubmitting, setIsSubmitting] = useState(false)
   const [checkingUsername, setCheckingUsername] = useState(false)
   const [dbStatus, setDbStatus] = useState<DbConnectionStatus>({
     state: 'checking',
@@ -402,15 +403,20 @@ export function AuthModal({
       setStepError('Informe e-mail e senha.')
       return
     }
-    setSubmitting(true)
+    setIsSubmitting(true)
     setStepError('')
     try {
       await login(loginEmail, loginPassword)
       onSuccess()
     } catch (error) {
+      // Mantém modal aberto na aba Entrar, preserva e-mail e foca a senha.
       setStepError(getAppwriteErrorMessage(error, 'E-mail ou senha inválidos'))
+      requestAnimationFrame(() => {
+        loginPasswordRef.current?.focus()
+        loginPasswordRef.current?.select()
+      })
     } finally {
-      setSubmitting(false)
+      setIsSubmitting(false)
     }
   }
 
@@ -556,7 +562,7 @@ export function AuthModal({
       return
     }
 
-    setSubmitting(true)
+    setIsSubmitting(true)
     resetStepErrors()
     try {
       await register({
@@ -582,7 +588,7 @@ export function AuthModal({
         ),
       )
     } finally {
-      setSubmitting(false)
+      setIsSubmitting(false)
     }
   }
 
@@ -590,7 +596,7 @@ export function AuthModal({
 
   const progressPct = (step / 4) * 100
   const isSignup = mode === 'signup'
-  const busy = submitting || checkingUsername
+  const busy = isSubmitting || checkingUsername
   const pwdStrength = getPasswordStrength(password)
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -601,13 +607,17 @@ export function AuthModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onClick={onClose}
+      onMouseDown={(e) => {
+        // Só fecha no clique direto no backdrop — arrastar seleção de texto
+        // para fora do card não dispara fechamento acidental.
+        if (e.target === e.currentTarget) onClose()
+      }}
     >
       <div
         className={`max-h-[92vh] w-full overflow-y-auto rounded-2xl border border-white/10 bg-[#111827]/80 p-6 shadow-2xl backdrop-blur-xl ${
           isSignup ? 'max-w-xl' : 'max-w-md'
         }`}
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         {/* ── Header ── */}
         <div className="mb-5 flex items-start justify-between gap-4">
@@ -681,7 +691,10 @@ export function AuthModal({
               <input
                 type="email"
                 value={loginEmail}
-                onChange={(e) => setLoginEmail(e.target.value)}
+                onChange={(e) => {
+                  setLoginEmail(e.target.value)
+                  if (stepError) setStepError('')
+                }}
                 autoComplete="email"
                 className={`${INPUT_BASE} border border-white/10`}
                 placeholder="voce@email.com"
@@ -693,9 +706,13 @@ export function AuthModal({
                 Senha
               </span>
               <input
+                ref={loginPasswordRef}
                 type="password"
                 value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
+                onChange={(e) => {
+                  setLoginPassword(e.target.value)
+                  if (stepError) setStepError('')
+                }}
                 autoComplete="current-password"
                 className={`${INPUT_BASE} border border-white/10`}
                 placeholder="••••••••"
@@ -703,7 +720,9 @@ export function AuthModal({
             </label>
 
             {stepError && (
-              <p className="text-xs text-rose-400">{stepError}</p>
+              <p className="text-xs text-rose-400" role="alert">
+                {stepError}
+              </p>
             )}
 
             <button
@@ -711,7 +730,7 @@ export function AuthModal({
               disabled={busy}
               className="w-full rounded-full bg-cyan-400 py-3 text-sm font-bold text-[#080B12] transition-colors hover:bg-cyan-300 disabled:opacity-50"
             >
-              {submitting ? 'Entrando…' : 'Entrar'}
+              {isSubmitting ? 'Entrando…' : 'Entrar'}
             </button>
           </form>
         ) : (
@@ -1430,7 +1449,7 @@ export function AuthModal({
                     disabled={!acceptedTerms || busy}
                     className="w-full flex-1 rounded-full bg-cyan-400 py-3.5 text-sm font-bold text-[#080B12] transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-cyan-400"
                   >
-                    {submitting ? 'Criando conta…' : 'Finalizar cadastro e entrar'}
+                    {isSubmitting ? 'Criando conta…' : 'Finalizar cadastro e entrar'}
                   </button>
                 </div>
               </div>

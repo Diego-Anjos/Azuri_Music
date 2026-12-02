@@ -15,6 +15,7 @@ import {
   resolveOfficialMusicVideo,
   writePinnedVideoId,
   type OfficialVideoAlternative,
+  type VideoKind,
 } from '../services/videoService'
 import {
   beginPlayRequest,
@@ -47,11 +48,40 @@ export interface PlayerTrack {
 const PLAY_HISTORY_KEY = 'azuri_play_history'
 const PLAY_HISTORY_MAX = 50
 const PREV_RESTART_WINDOW_MS = 2500
+const VOLUME_STORAGE_KEY = 'azuri_player_volume'
+const DEFAULT_VOLUME = 0.5
 
 /** Evita empilhar a faixa atual ao navegar com playPrevious. */
 let suppressHistoryPush = false
 /** Timestamp do último clique que reiniciou a faixa (>3s → 0:00). */
 let lastPrevClickAt = 0
+
+/** Normaliza volume para [0, 1] — evita IndexSizeError em audio.volume. */
+export function clampVolume(value: unknown, fallback = DEFAULT_VOLUME): number {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return fallback
+  // Aceita acidentalmente escala 0–100 (ex.: slider sem /100)
+  const normalized = n > 1 && n <= 100 ? n / 100 : n
+  return Math.min(1, Math.max(0, normalized))
+}
+
+function loadPersistedVolume(): number {
+  try {
+    const raw = localStorage.getItem(VOLUME_STORAGE_KEY)
+    if (raw == null) return DEFAULT_VOLUME
+    return clampVolume(JSON.parse(raw), DEFAULT_VOLUME)
+  } catch {
+    return DEFAULT_VOLUME
+  }
+}
+
+function persistVolume(value: number) {
+  try {
+    localStorage.setItem(VOLUME_STORAGE_KEY, JSON.stringify(clampVolume(value)))
+  } catch {
+    // quota / private mode
+  }
+}
 
 function loadPlayHistory(): PlayerTrack[] {
   try {
@@ -112,6 +142,8 @@ interface PlayerState {
   isLoadingVideo: boolean
   /** true = clipe real; false = fallback Art Track / capa. */
   isOfficialClip: boolean
+  /** Tipo visual encontrado pelo resolver mode=video. */
+  videoKind: VideoKind
   videoAlternatives: OfficialVideoAlternative[]
   videoChannel: string | null
   /** off | all — usado por playPrevious no fim/início da fila. */
@@ -151,7 +183,11 @@ interface PlayerState {
   /** Troca o clipe atual (e opcionalmente fixa no localStorage). */
   selectVideoClip: (
     videoId: string,
-    options?: { pin?: boolean; isOfficialClip?: boolean },
+    options?: {
+      pin?: boolean
+      isOfficialClip?: boolean
+      videoKind?: VideoKind
+    },
   ) => void
 }
 
@@ -191,6 +227,7 @@ function trackStreamParams(track: PlayerTrack) {
     title: title || undefined,
     artist: artistName || undefined,
     duration: durationSec,
+    mode: 'audio' as const,
   }
 }
 
@@ -240,7 +277,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   localAudioUrl: null,
   isEqActive: false,
   isPlaying: false,
-  volume: 0.5,
+  volume: loadPersistedVolume(),
   progress: 0,
   duration: 0,
   seekRequest: null,
@@ -251,6 +288,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   currentVideoId: null,
   isLoadingVideo: false,
   isOfficialClip: true,
+  videoKind: 'official_clip',
   videoAlternatives: [],
   videoChannel: null,
   repeatMode: 'off',
@@ -274,9 +312,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const artist = currentTrack.artists?.[0]?.name ?? ''
       writePinnedVideoId(currentTrack.name, artist, videoId)
     }
+    const videoKind = options?.videoKind ?? 'official_clip'
     set({
       currentVideoId: videoId,
-      isOfficialClip: options?.isOfficialClip ?? true,
+      isOfficialClip:
+        options?.isOfficialClip ??
+        (videoKind === 'official_clip' || videoKind === 'visualizer'),
+      videoKind,
       isLoadingVideo: false,
     })
   },
@@ -292,6 +334,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         currentVideoId: fromUpload,
         isLoadingVideo: false,
         isOfficialClip: true,
+        videoKind: 'official_clip',
         videoAlternatives: [],
         videoChannel: null,
       })
@@ -310,6 +353,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const result = await resolveOfficialMusicVideo({
         title: currentTrack.name,
         artist,
+        trackId: currentTrack.id,
         durationSec,
         signal: getStreamAbortSignal(),
       })
@@ -319,6 +363,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         currentVideoId: videoId,
         isLoadingVideo: false,
         isOfficialClip: result?.isOfficialClip ?? true,
+        videoKind: result?.videoKind ?? 'other',
         videoAlternatives: result?.alternatives ?? [],
         videoChannel: result?.channel ?? null,
       })
@@ -340,8 +385,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     }
 
     if (!enabled) {
-      // Vídeo → Áudio: devolve o tempo atual e retoma o <audio>
-      const { progress, isPlaying } = get()
+      // Vídeo → Áudio: sincroniza currentTime e retoma o <audio> de fundo
+      const { progress, isPlaying, volume } = get()
       set({
         isVideoMode: false,
         videoDisplayMode: 'stage',
@@ -349,10 +394,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       })
       const audio = getPlaybackAudioElement()
       if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
-        audio.currentTime = Math.min(
+        const targetTime = Math.min(
           audio.duration,
           Math.max(0, progress * audio.duration),
         )
+        try {
+          audio.currentTime = targetTime
+        } catch {
+          // ignore seek race
+        }
+        audio.muted = volume <= 0
         if (isPlaying) {
           void audio.play().catch(() => undefined)
         }
@@ -364,11 +415,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     if (!state.currentTrack) return
 
-    // Áudio → Vídeo: pausa o <audio> nativo e abre no mesmo currentTime
+    // Áudio → Vídeo: silencia <audio>, sincroniza tempo e resolve mode=video
     const audio = getPlaybackAudioElement()
-    if (audio) audio.pause()
+    let handoffProgress = state.progress
+    if (audio) {
+      if (Number.isFinite(audio.currentTime) && audio.duration > 0) {
+        handoffProgress = Math.min(
+          1,
+          Math.max(0, audio.currentTime / audio.duration),
+        )
+      }
+      audio.muted = true
+      audio.pause()
+    }
 
-    const handoffProgress = state.progress
     set({
       isVideoMode: true,
       videoDisplayMode: 'stage',
@@ -381,8 +441,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (!videoId) {
       // Sem clipe: volta ao áudio sem perder posição
       set({ isVideoMode: false, isLoadingVideo: false })
-      if (audio && state.isPlaying) {
-        void audio.play().catch(() => undefined)
+      if (audio) {
+        audio.muted = state.volume <= 0
+        if (state.isPlaying) {
+          void audio.play().catch(() => undefined)
+        }
       }
     }
   },
@@ -455,6 +518,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       currentVideoId: null,
       isLoadingVideo: false,
       isOfficialClip: true,
+      videoKind: 'official_clip',
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
@@ -467,50 +531,54 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     set(nextState)
 
-    try {
-      pushRecentPlay({
-        kind: 'track',
-        id: track.id,
-        name: track.name,
-        imageUrl: track.album?.images?.[0]?.url ?? '',
-        artists: track.artists,
-        album: track.album,
-        duration_ms: track.duration_ms,
-      })
-    } catch {
-      // ignore storage failures
-    }
-
-    try {
-      recordTrackPlay(track)
-    } catch {
-      // ignore recommendation history failures
-    }
-
-    try {
-      const artistNames =
-        track.artists?.map((a) => a.name).filter(Boolean).join(', ') || ''
-      recordListeningPlay({
-        id: track.id,
-        type: 'track',
-        title: track.name,
-        subtitle: artistNames,
-        coverUrl: track.album?.images?.[0]?.url ?? '',
-        artists: track.artists,
-        album: track.album,
-        duration_ms: track.duration_ms,
-      })
-      noteSessionArtistPlay(artistNames)
-    } catch {
-      // ignore per-user listening history failures
-    }
-
+    // Stream primeiro — histórico/Appwrite nunca bloqueiam audio.play()
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(track, requestId)
 
     if (get().isVideoMode && isPlayRequestCurrent(requestId)) {
       void get().resolveCurrentVideo()
     }
+
+    // Fire-and-forget: localStorage + Appwrite em microtask (não atrasa o play)
+    queueMicrotask(() => {
+      try {
+        pushRecentPlay({
+          kind: 'track',
+          id: track.id,
+          name: track.name,
+          imageUrl: track.album?.images?.[0]?.url ?? '',
+          artists: track.artists,
+          album: track.album,
+          duration_ms: track.duration_ms,
+        })
+      } catch {
+        // ignore storage failures
+      }
+
+      try {
+        recordTrackPlay(track)
+      } catch {
+        // ignore recommendation history failures
+      }
+
+      try {
+        const artistNames =
+          track.artists?.map((a) => a.name).filter(Boolean).join(', ') || ''
+        recordListeningPlay({
+          id: track.id,
+          type: 'track',
+          title: track.name,
+          subtitle: artistNames,
+          coverUrl: track.album?.images?.[0]?.url ?? '',
+          artists: track.artists,
+          album: track.album,
+          duration_ms: track.duration_ms,
+        })
+        noteSessionArtistPlay(artistNames)
+      } catch {
+        // ignore per-user listening history failures
+      }
+    })
   },
   addToQueue: (track) => {
     const { queue, currentTrack } = get()
@@ -573,12 +641,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       currentVideoId: null,
       isLoadingVideo: false,
       isOfficialClip: true,
+      videoKind: 'official_clip',
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
     })
   },
-  setVolume: (value) => set({ volume: Math.min(1, Math.max(0, value)) }),
+  setVolume: (value) => {
+    const volume = clampVolume(value)
+    persistVolume(volume)
+    set({ volume })
+  },
   setProgress: (value) => set({ progress: value }),
   setDuration: (value) => set({ duration: value }),
   seekTo: (fraction) => {
@@ -707,39 +780,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       currentVideoId: null,
       isLoadingVideo: false,
       isOfficialClip: true,
+      videoKind: 'official_clip',
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
       queue: queue.slice(currentIndex + 1),
     })
-
-    try {
-      pushRecentPlay({
-        kind: 'track',
-        id: nextTrack.id,
-        name: nextTrack.name,
-        imageUrl: nextTrack.album?.images?.[0]?.url ?? '',
-        artists: nextTrack.artists,
-        album: nextTrack.album,
-        duration_ms: nextTrack.duration_ms,
-      })
-      recordTrackPlay(nextTrack)
-      const artistNames =
-        nextTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') || ''
-      recordListeningPlay({
-        id: nextTrack.id,
-        type: 'track',
-        title: nextTrack.name,
-        subtitle: artistNames,
-        coverUrl: nextTrack.album?.images?.[0]?.url ?? '',
-        artists: nextTrack.artists,
-        album: nextTrack.album,
-        duration_ms: nextTrack.duration_ms,
-      })
-      noteSessionArtistPlay(artistNames)
-    } catch {
-      // ignore storage failures
-    }
 
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(nextTrack, requestId)
@@ -747,5 +793,36 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (get().isVideoMode && isPlayRequestCurrent(requestId)) {
       void get().resolveCurrentVideo()
     }
+
+    queueMicrotask(() => {
+      try {
+        pushRecentPlay({
+          kind: 'track',
+          id: nextTrack.id,
+          name: nextTrack.name,
+          imageUrl: nextTrack.album?.images?.[0]?.url ?? '',
+          artists: nextTrack.artists,
+          album: nextTrack.album,
+          duration_ms: nextTrack.duration_ms,
+        })
+        recordTrackPlay(nextTrack)
+        const artistNames =
+          nextTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
+          ''
+        recordListeningPlay({
+          id: nextTrack.id,
+          type: 'track',
+          title: nextTrack.name,
+          subtitle: artistNames,
+          coverUrl: nextTrack.album?.images?.[0]?.url ?? '',
+          artists: nextTrack.artists,
+          album: nextTrack.album,
+          duration_ms: nextTrack.duration_ms,
+        })
+        noteSessionArtistPlay(artistNames)
+      } catch {
+        // ignore storage failures
+      }
+    })
   },
 }))

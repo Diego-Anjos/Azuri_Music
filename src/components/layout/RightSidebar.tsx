@@ -1,6 +1,7 @@
 import { Play } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { showToast } from '../AzuriToast'
 import {
   getFollowingArtistIds,
   getRecentLikedTracks,
@@ -161,15 +162,26 @@ export function RightSidebar({
     artists.length > 0 ? artists.slice(0, 5) : FALLBACK_ARTISTS
   const isStack = variant === 'stack'
 
-  function handleToggleFollow(artist: SpotifyArtist) {
+  function handleToggleFollow(artist: SpotifyArtist | SuggestedArtist) {
+    const genreTag =
+      'genreTag' in artist && typeof artist.genreTag === 'string'
+        ? artist.genreTag.trim()
+        : ''
     const next = toggleFollowArtist({
       id: artist.id,
       name: artist.name,
       imageUrl: artist.imageUrl,
+      genres: genreTag ? [genreTag] : undefined,
     })
     setFollowingIds((prev) =>
       next ? [...prev, artist.id] : prev.filter((id) => id !== artist.id),
     )
+    showToast({
+      title: next ? 'Seguindo' : 'Deixou de seguir',
+      subtitle: artist.name,
+      variant: 'success',
+      durationMs: 2200,
+    })
   }
 
   const content = (

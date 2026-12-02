@@ -202,7 +202,7 @@ const FOOTER_MODAL_CONTENT: Record<InfoModalKey, FooterModalContent> = {
 export function Landing() {
   const navigate = useNavigate()
   const location = useLocation()
-  const { isAuthenticated, isLoading } = useAuth()
+  const { isAuthenticated, isInitializing } = useAuth()
   const [preview, setPreview] = useState<DevicePreview>('desktop')
   const [searchQuery, setSearchQuery] = useState('')
   const [authOpen, setAuthOpen] = useState(false)
@@ -221,10 +221,10 @@ export function Landing() {
   }, [location.pathname, location.state, navigate])
 
   useEffect(() => {
-    if (!isLoading && isAuthenticated) {
+    if (!isInitializing && isAuthenticated) {
       navigate('/home', { replace: true })
     }
-  }, [isAuthenticated, isLoading, navigate])
+  }, [isAuthenticated, isInitializing, navigate])
 
   function openAuth(mode: AuthMode) {
     setAuthMode(mode)

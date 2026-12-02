@@ -1,7 +1,13 @@
 import { ChevronLeft, ChevronRight, Loader2, MapPin, Play } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { showToast } from '../components/AzuriToast'
 import { TrackRow } from '../components/TrackRow'
+import {
+  isFollowingArtist,
+  subscribeLibraryUpdates,
+  toggleFollowArtist,
+} from '../services/libraryStorage'
 import {
   getAllArtistTracks,
   getArtistProfile,
@@ -75,6 +81,7 @@ export function Artist() {
   const [artist, setArtist] = useState<ArtistProfile | null>(null)
   const [loading, setLoading] = useState(true)
   const [isFollowing, setIsFollowing] = useState(false)
+  const [followersDelta, setFollowersDelta] = useState(0)
   const [allTracks, setAllTracks] = useState<ArtistProfileTrack[]>([])
   const [currentPage, setCurrentPage] = useState(1)
   const [showAllTracks, setShowAllTracks] = useState(false)
@@ -85,6 +92,16 @@ export function Artist() {
 
   useEffect(() => {
     if (!id) return
+    setIsFollowing(isFollowingArtist(id))
+    setFollowersDelta(0)
+    return subscribeLibraryUpdates(() => {
+      setIsFollowing(isFollowingArtist(id))
+    })
+  }, [id])
+
+  useEffect(() => {
+    if (!id) return
+    const artistId = id
 
     const requestId = ++requestIdRef.current
     const artistNameHint = artistNameHintRef.current
@@ -98,11 +115,13 @@ export function Artist() {
       setCurrentPage(1)
       setShowAllTracks(false)
       setIsLoadingTracks(true)
+      setFollowersDelta(0)
 
-      const data = await getArtistProfile(id, artistNameHint)
+      const data = await getArtistProfile(artistId, artistNameHint)
       if (requestId !== requestIdRef.current) return
 
       setArtist(data)
+      setIsFollowing(isFollowingArtist(artistId))
 
       if (data) {
         const resolved = resolveInitialBanner(data)
@@ -201,6 +220,25 @@ export function Artist() {
     const first = queue[0]
     if (!first || !artist) return
     void playTrack(first, queue)
+  }
+
+  function handleToggleFollow() {
+    if (!artist) return
+
+    const next = toggleFollowArtist({
+      id: artist.id,
+      name: artist.name,
+      imageUrl: artist.images?.[0]?.url,
+      genres: artist.genres,
+    })
+    setIsFollowing(next)
+    setFollowersDelta((prev) => prev + (next ? 1 : -1))
+    showToast({
+      title: next ? 'Seguindo' : 'Deixou de seguir',
+      subtitle: artist.name,
+      variant: 'success',
+      durationMs: 2200,
+    })
   }
 
   function handleBannerError() {
@@ -310,7 +348,7 @@ export function Artist() {
 
               <button
                 type="button"
-                onClick={() => setIsFollowing((prev) => !prev)}
+                onClick={handleToggleFollow}
                 className={`rounded-full border px-8 py-3 font-bold transition-colors ${
                   isFollowing
                     ? 'border-cyan-400 bg-cyan-400/10 text-cyan-400'
@@ -523,7 +561,9 @@ export function Artist() {
                     {new Intl.NumberFormat('pt-BR', {
                       notation: 'compact',
                       compactDisplay: 'short',
-                    }).format(artist.followers ?? 0)}
+                    }).format(
+                      Math.max(0, (artist.followers ?? 0) + followersDelta),
+                    )}
                   </p>
                   <p className="mt-0.5 text-xs uppercase text-gray-400">
                     Seguidores

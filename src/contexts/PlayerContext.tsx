@@ -16,6 +16,7 @@ import {
   type AudioSettings,
   type EqBands,
 } from '../services/audioSettingsService'
+import type { VideoKind } from '../services/videoService'
 import {
   usePlayerStore,
   type VideoDisplayMode,
@@ -46,6 +47,8 @@ type AudioGraph = {
   source: MediaElementAudioSourceNode
   filters: FilterBank
   compressor: DynamicsCompressorNode
+  /** Master gain — sempre conectado a destination com valor finito em [0, 1+]. */
+  gain: GainNode
 }
 
 type PlayerContextValue = {
@@ -70,6 +73,7 @@ type PlayerContextValue = {
   currentVideoId: string | null
   isLoadingVideo: boolean
   isOfficialClip: boolean
+  videoKind: VideoKind
   toggleVideoMode: () => Promise<void>
   setVideoMode: (enabled: boolean) => Promise<void>
   setVideoDisplayMode: (mode: VideoDisplayMode) => void
@@ -149,24 +153,51 @@ function buildGraph(
   }
 
   const compressor = context.createDynamicsCompressor()
+  const gain = context.createGain()
+  // Unity por padrão — volume fino fica em audio.volume / syncGainFromStore
+  gain.gain.value = 1
 
-  // source → subBass → bass → mid → presence → treble → compressor → destination
+  // source → EQ → compressor → gain → destination
   source.connect(filters.subBass)
   filters.subBass.connect(filters.bass)
   filters.bass.connect(filters.mid)
   filters.mid.connect(filters.presence)
   filters.presence.connect(filters.treble)
   filters.treble.connect(compressor)
-  compressor.connect(context.destination)
+  compressor.connect(gain)
+  gain.connect(context.destination)
 
-  const graph = { context, source, filters, compressor }
+  const graph = { context, source, filters, compressor, gain }
   applySettingsToGraph(graph, getAudioSettings())
   return graph
+}
+
+function ensureMasterGain(graph: AudioGraph): void {
+  if (graph.gain && Number.isFinite(graph.gain.gain.value)) {
+    if (graph.gain.gain.value < 0) graph.gain.gain.value = 0
+    return
+  }
+
+  try {
+    const gain = graph.context.createGain()
+    gain.gain.value = 1
+    try {
+      graph.compressor.disconnect()
+    } catch {
+      // já desconectado
+    }
+    graph.compressor.connect(gain)
+    gain.connect(graph.context.destination)
+    graph.gain = gain
+  } catch (error) {
+    console.warn('[Azuri EQ] falha ao anexar GainNode:', error)
+  }
 }
 
 function getOrCreateGraph(audio: HTMLAudioElement): AudioGraph | null {
   const existing = graphByElement.get(audio)
   if (existing && existing.context.state !== 'closed') {
+    ensureMasterGain(existing)
     return existing
   }
 
@@ -217,6 +248,7 @@ export function PlayerProvider({
   const currentVideoId = usePlayerStore((s) => s.currentVideoId)
   const isLoadingVideo = usePlayerStore((s) => s.isLoadingVideo)
   const isOfficialClip = usePlayerStore((s) => s.isOfficialClip)
+  const videoKind = usePlayerStore((s) => s.videoKind)
   const toggleVideoMode = usePlayerStore((s) => s.toggleVideoMode)
   const setVideoMode = usePlayerStore((s) => s.setVideoMode)
   const setVideoDisplayMode = usePlayerStore((s) => s.setVideoDisplayMode)
@@ -224,6 +256,7 @@ export function PlayerProvider({
   const isPlaying = usePlayerStore((s) => s.isPlaying)
   const progress = usePlayerStore((s) => s.progress)
   const duration = usePlayerStore((s) => s.duration)
+  const volume = usePlayerStore((s) => s.volume)
   const togglePlay = usePlayerStore((s) => s.togglePlay)
   const seekTo = usePlayerStore((s) => s.seekTo)
   const handleNextTrack = usePlayerStore((s) => s.handleNextTrack)
@@ -254,15 +287,29 @@ export function PlayerProvider({
 
   const resumeAudioContext = useCallback(async () => {
     const graph = graphRef.current
-    if (!graph) return
-    try {
-      if (graph.context.state === 'suspended') {
-        await graph.context.resume()
+    if (!graph) {
+      const audio = audioRef.current
+      if (audio) {
+        const created = getOrCreateGraph(audio)
+        graphRef.current = created
+        if (created) syncEqFlag(true)
       }
-    } catch {
-      // ignore autoplay / resume failures
     }
-  }, [])
+    const active = graphRef.current
+    if (!active) return
+    try {
+      ensureMasterGain(active)
+      // Garante gain finito (evita grafo mudo por NaN)
+      if (!active.gain || !Number.isFinite(active.gain.gain.value)) {
+        if (active.gain) active.gain.gain.value = 1
+      }
+      if (active.context.state === 'suspended') {
+        await active.context.resume()
+      }
+    } catch (error) {
+      console.warn('[Azuri] AudioContext.resume() falhou:', error)
+    }
+  }, [audioRef, syncEqFlag])
 
   // Media Session — controles do SO / teclas multimídia com o browser minimizado
   useEffect(() => {
@@ -386,6 +433,41 @@ export function PlayerProvider({
       }
     }
   }, [isPlaying, currentTrack?.id])
+
+  // Handoff Áudio ↔ Vídeo: silencia <audio> no clipe e restaura sync ao fechar
+  const wasVideoModeRef = useRef(isVideoMode)
+  useEffect(() => {
+    const audio = audioRef.current
+    const wasVideo = wasVideoModeRef.current
+    wasVideoModeRef.current = isVideoMode
+
+    if (!audio) return
+
+    if (isVideoMode) {
+      audio.muted = true
+      if (!audio.paused) audio.pause()
+      return
+    }
+
+    // Só realinha ao sair do modo vídeo (não a cada tick de progress)
+    if (wasVideo && !isVideoMode) {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        const target = Math.min(
+          audio.duration,
+          Math.max(0, progress * audio.duration),
+        )
+        try {
+          audio.currentTime = target
+        } catch {
+          // ignore seek race
+        }
+      }
+      audio.muted = volume <= 0
+      if (isPlaying) {
+        void audio.play().catch(() => undefined)
+      }
+    }
+  }, [audioRef, isVideoMode, isPlaying, progress, volume])
 
   // Nunca pausar ao minimizar — só retoma o AudioContext se o browser suspender
   useEffect(() => {
@@ -531,6 +613,7 @@ export function PlayerProvider({
       currentVideoId,
       isLoadingVideo,
       isOfficialClip,
+      videoKind,
       toggleVideoMode,
       setVideoMode,
       setVideoDisplayMode,
@@ -547,6 +630,7 @@ export function PlayerProvider({
       currentVideoId,
       isLoadingVideo,
       isOfficialClip,
+      videoKind,
       toggleVideoMode,
       setVideoMode,
       setVideoDisplayMode,
@@ -565,6 +649,7 @@ export function usePlayerAudio(): PlayerContextValue {
   const currentVideoId = usePlayerStore((s) => s.currentVideoId)
   const isLoadingVideo = usePlayerStore((s) => s.isLoadingVideo)
   const isOfficialClip = usePlayerStore((s) => s.isOfficialClip)
+  const videoKind = usePlayerStore((s) => s.videoKind)
   const toggleVideoMode = usePlayerStore((s) => s.toggleVideoMode)
   const setVideoMode = usePlayerStore((s) => s.setVideoMode)
   const setVideoDisplayMode = usePlayerStore((s) => s.setVideoDisplayMode)
@@ -582,6 +667,7 @@ export function usePlayerAudio(): PlayerContextValue {
       currentVideoId,
       isLoadingVideo,
       isOfficialClip,
+      videoKind,
       toggleVideoMode,
       setVideoMode,
       setVideoDisplayMode,

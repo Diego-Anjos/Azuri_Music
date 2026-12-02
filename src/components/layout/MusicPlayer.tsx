@@ -11,9 +11,12 @@ import {
   SkipBack,
   SkipForward,
   Smile,
+  Volume1,
   Volume2,
+  VolumeX,
 } from 'lucide-react'
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -39,7 +42,7 @@ import {
   isTrackLiked,
   toggleLikedTrack,
 } from '../../services/libraryStorage'
-import { usePlayerStore } from '../../store/usePlayerStore'
+import { clampVolume, usePlayerStore } from '../../store/usePlayerStore'
 import { showToast } from '../AzuriToast'
 import { TrackWaveform } from '../TrackWaveform'
 
@@ -115,6 +118,8 @@ function MusicPlayerInner({
     toggle: toggleExternalPip,
   } = useExternalPiP()
   const playerRef = useRef<ReactPlayer | null>(null)
+  const safeVolume = clampVolume(volume)
+  const previousVolumeRef = useRef(safeVolume > 0 ? safeVolume : 0.7)
   const [liked, setLiked] = useState(false)
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() =>
     getAudioSettings(),
@@ -178,7 +183,7 @@ function MusicPlayerInner({
   const albumName = currentTrack?.album?.name
   const releaseDate = currentTrack?.album?.release_date
   const elapsedSeconds = duration > 0 ? progress * duration : 0
-  const volumePercent = Math.round(volume * 100)
+  const volumePercent = Math.round(safeVolume * 100)
   const usingLocalAudio = Boolean(localAudioUrl)
   const canPlay = Boolean(youtubeVideoId || localAudioUrl)
   const qualityBadge = getQualityBadgeLabel(audioSettings)
@@ -186,13 +191,15 @@ function MusicPlayerInner({
     Boolean(localAudioUrl) &&
     (/^https?:\/\//i.test(localAudioUrl ?? '') ||
       isStreamProxyUrl(localAudioUrl))
-  const effectiveVolume =
-    volume *
-    getCrossfadeMultiplier(
-      progress,
-      duration,
-      audioSettings.crossfadeSeconds,
-    )
+  const crossfadeMul = getCrossfadeMultiplier(
+    progress,
+    duration,
+    audioSettings.crossfadeSeconds,
+  )
+  const effectiveVolume = clampVolume(
+    safeVolume * (Number.isFinite(crossfadeMul) ? crossfadeMul : 1),
+    0,
+  )
 
   useEffect(() => {
     if (seekRequest == null) return
@@ -217,20 +224,41 @@ function MusicPlayerInner({
     const audio = audioRef.current
     if (!audio || !usingLocalAudio) return
 
-    audio.volume = Math.min(1, Math.max(0, effectiveVolume))
-
-    // Modo Vídeo: silencia o <audio> nativo para não duplicar o som
+    const clamped = clampVolume(effectiveVolume, 0)
+    try {
+      audio.volume = clamped
+    } catch (error) {
+      console.error('[Azuri] audio.volume inválido:', clamped, error)
+      audio.volume = clampVolume(0.5)
+    }
+    // Modo Vídeo: silencia e pausa o <audio> de fundo (som vem do clipe)
     if (isVideoMode) {
+      audio.muted = true
       audio.pause()
       return
     }
 
+    // muted=false sempre que houver volume > 0 (evita mute preso após restore)
+    audio.muted = clamped === 0 || safeVolume === 0
+
     if (isPlaying) {
-      void resumeAudioContext().then(() =>
-        audio.play().catch(() => {
+      void (async () => {
+        await resumeAudioContext()
+        try {
+          await audio.play()
+        } catch (error) {
+          const name =
+            error && typeof error === 'object' && 'name' in error
+              ? String((error as { name: unknown }).name)
+              : 'Error'
+          console.error(
+            `[Azuri] audio.play() falhou (${name}):`,
+            error,
+            { src: audio.currentSrc || audio.src || localAudioUrl },
+          )
           usePlayerStore.setState({ isPlaying: false })
-        }),
-      )
+        }
+      })()
     } else {
       audio.pause()
     }
@@ -238,10 +266,56 @@ function MusicPlayerInner({
     isPlaying,
     isVideoMode,
     effectiveVolume,
+    safeVolume,
     usingLocalAudio,
     localAudioUrl,
     resumeAudioContext,
   ])
+
+  const toggleMute = useCallback(() => {
+    const current = clampVolume(usePlayerStore.getState().volume)
+    if (current > 0) {
+      previousVolumeRef.current = current
+      setVolume(0)
+      return
+    }
+    const restored = clampVolume(
+      previousVolumeRef.current > 0 ? previousVolumeRef.current : 0.7,
+    )
+    setVolume(restored)
+  }, [setVolume])
+
+  const handleVolumeChange = useCallback(
+    (next: number) => {
+      const clamped = clampVolume(next, 0)
+      if (clamped > 0) previousVolumeRef.current = clamped
+      setVolume(clamped)
+    },
+    [setVolume],
+  )
+
+  useEffect(() => {
+    function handleMuteKey(event: KeyboardEvent) {
+      if (event.key !== 'm' && event.key !== 'M') return
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (!target) return
+      const tag = target.tagName
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target.isContentEditable
+      ) {
+        return
+      }
+      event.preventDefault()
+      toggleMute()
+    }
+
+    document.addEventListener('keydown', handleMuteKey)
+    return () => document.removeEventListener('keydown', handleMuteKey)
+  }, [toggleMute])
 
   useEffect(() => {
     if (youtubeVideoId && !localAudioUrl) {
@@ -320,8 +394,9 @@ function MusicPlayerInner({
     seekTo(ratio)
   }
 
-  function handleTogglePlay() {
-    void resumeAudioContext()
+  async function handleTogglePlay() {
+    // Gesture do usuário: libera AudioContext suspenso antes do play
+    await resumeAudioContext()
     togglePlay()
   }
 
@@ -811,16 +886,32 @@ function MusicPlayerInner({
           )}
 
           <div className="flex items-center gap-2">
-            <Volume2
-              className="size-4 shrink-0 text-[#94A3B8]"
-              strokeWidth={ICON_STROKE}
-            />
+            <button
+              type="button"
+              onClick={toggleMute}
+              title={safeVolume === 0 ? 'Ativar som (M)' : 'Mutar (M)'}
+              aria-label={safeVolume === 0 ? 'Ativar som' : 'Mutar'}
+              aria-pressed={safeVolume === 0}
+              className={`cursor-pointer rounded p-0.5 transition-colors ${
+                safeVolume === 0
+                  ? 'text-cyan-400 hover:text-cyan-300'
+                  : 'text-[#94A3B8] hover:text-[#F8FAFC]'
+              }`}
+            >
+              {safeVolume === 0 ? (
+                <VolumeX className="size-4 shrink-0" strokeWidth={ICON_STROKE} />
+              ) : safeVolume < 0.5 ? (
+                <Volume1 className="size-4 shrink-0" strokeWidth={ICON_STROKE} />
+              ) : (
+                <Volume2 className="size-4 shrink-0" strokeWidth={ICON_STROKE} />
+              )}
+            </button>
             <input
               type="range"
               min={0}
               max={100}
               value={volumePercent}
-              onChange={(e) => setVolume(Number(e.target.value) / 100)}
+              onChange={(e) => handleVolumeChange(Number(e.target.value) / 100)}
               aria-label="Volume"
               style={{
                 background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${volumePercent}%, rgba(255,255,255,0.15) ${volumePercent}%, rgba(255,255,255,0.15) 100%)`,

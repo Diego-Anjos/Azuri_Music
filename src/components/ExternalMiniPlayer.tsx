@@ -100,7 +100,15 @@ export function ExternalMiniPlayer() {
   useEffect(() => {
     const el = videoRef.current
     if (!el || nativeFailed) return
-    el.volume = Math.min(1, Math.max(0, volume))
+    const n = Number(volume)
+    const clamped =
+      Number.isFinite(n) ? Math.min(1, Math.max(0, n > 1 && n <= 100 ? n / 100 : n)) : 0.5
+    try {
+      el.volume = clamped
+    } catch {
+      el.volume = 0.5
+    }
+    el.muted = clamped === 0
   }, [volume, nativeFailed, currentVideoId])
 
   useEffect(() => {

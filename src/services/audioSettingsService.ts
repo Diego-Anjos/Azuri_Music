@@ -297,6 +297,8 @@ export type StreamProxyParams = {
   /** Duração esperada em segundos (trava de matching no backend). */
   duration?: number
   quality?: AudioQuality
+  /** Sempre 'audio' no proxy de reprodução padrão. */
+  mode?: 'audio' | 'video'
 }
 
 /** URL do proxy CORS no backend para Web Audio API. */
@@ -317,6 +319,7 @@ export function buildStreamProxyUrl(
   if (params.duration && params.duration > 0) {
     search.set('duration', String(Math.round(params.duration)))
   }
+  search.set('mode', params.mode === 'video' ? 'video' : 'audio')
   search.set('quality', q)
   return `http://localhost:3001/api/stream?${search.toString()}`
 }

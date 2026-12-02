@@ -209,3 +209,22 @@ body {
 .azuri-wave-pulse {
   animation: azuri-wave-pulse 4.8s ease-in-out infinite;
 }
+
+/* AuthBootScreen — mini equalizador (7 barras) */
+@keyframes azuri-boot-eq {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.azuri-boot-eq-bar {
+  transform-origin: bottom center;
+  animation: azuri-boot-eq 0.9s ease-in-out infinite;
+  will-change: transform;
+}

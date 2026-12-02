@@ -2,9 +2,10 @@ import { getAudioSettings } from './audioSettingsService'
 
 const RESOLVE_URL = 'http://localhost:3001/api/stream/resolve'
 const STREAM_BASE = 'http://localhost:3001/api/stream'
-const YT_CACHE_PREFIX_V2 = 'azuri_yt_cache_v2_'
-const YT_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7
-const DURATION_TOLERANCE_SEC = 15
+const AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
+const LEGACY_YT_CACHE_PREFIX_V2 = 'azuri_yt_cache_v2_'
+const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7
+const DURATION_TOLERANCE_SEC = 6
 
 export type YoutubeResolveTrack = {
   id?: string
@@ -19,12 +20,14 @@ type ResolveResponse = {
   duration?: number
   source?: string
   score?: number
+  mode?: string
 }
 
 type CacheEntry = {
   videoId: string
   title?: string
   duration?: number
+  mode: 'audio'
   at: number
 }
 
@@ -38,10 +41,11 @@ function clearLegacyYoutubeCaches() {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i)
       if (!key) continue
-      // Remove caches antigos sem o prefixo v2
       if (
-        (key.startsWith('azuri_yt_cache_') && !key.startsWith(YT_CACHE_PREFIX_V2)) ||
-        key.startsWith('azuri_youtube_cache_')
+        (key.startsWith('azuri_yt_cache_') &&
+          !key.startsWith(AUDIO_CACHE_PREFIX)) ||
+        key.startsWith('azuri_youtube_cache_') ||
+        key.startsWith(LEGACY_YT_CACHE_PREFIX_V2)
       ) {
         toRemove.push(key)
       }
@@ -100,13 +104,16 @@ function durationWithinTolerance(
 }
 
 function cacheKey(track: YoutubeResolveTrack): string {
+  if (track.id?.trim()) {
+    return `${AUDIO_CACHE_PREFIX}${track.id.trim()}`
+  }
   const artist = track.artists?.[0]?.name ?? ''
   const title = track.name ?? ''
   const duration =
     track.duration_ms && track.duration_ms > 0
       ? Math.round(track.duration_ms / 1000)
       : 0
-  return `${YT_CACHE_PREFIX_V2}${encodeURIComponent(
+  return `${AUDIO_CACHE_PREFIX}${encodeURIComponent(
     `${artist}::${title}::${duration}`.toLowerCase(),
   )}`
 }
@@ -119,7 +126,11 @@ function readCache(track: YoutubeResolveTrack): string | null {
     if (!raw) return null
     const parsed = JSON.parse(raw) as CacheEntry
     if (!parsed?.videoId) return null
-    if (Date.now() - (parsed.at || 0) > YT_CACHE_TTL_MS) {
+    if (parsed.mode && parsed.mode !== 'audio') {
+      localStorage.removeItem(cacheKey(track))
+      return null
+    }
+    if (Date.now() - (parsed.at || 0) > AUDIO_CACHE_TTL_MS) {
       localStorage.removeItem(cacheKey(track))
       return null
     }
@@ -147,6 +158,7 @@ function writeCache(
       videoId: data.videoId,
       title: data.title,
       duration: data.duration,
+      mode: 'audio',
       at: Date.now(),
     }
     localStorage.setItem(cacheKey(track), JSON.stringify(entry))
@@ -177,8 +189,6 @@ function isValidResolveMatch(
       !artistCompatible(expectedArtist, data.title) &&
       !artistCompatible(expectedArtist, expectedTitle)
     ) {
-      // Título do vídeo sem artista ainda pode ser ok se o score do server for alto
-      // e a duração bater — só rejeita se duração também falhar
       if (!durationWithinTolerance(expectedSec, data.duration)) return false
     }
   }
@@ -200,13 +210,14 @@ function buildResolveSearchParams(track: YoutubeResolveTrack): URLSearchParams {
   if (track.duration_ms && track.duration_ms > 0) {
     params.set('duration', String(Math.round(track.duration_ms / 1000)))
   }
+  params.set('mode', 'audio')
   params.set('quality', quality)
   return params
 }
 
 /**
- * Resolve videoId YouTube/SoundCloud com validação de título + artista + duração (±15s).
- * Cache local: azuri_yt_cache_v2_
+ * Resolve videoId YouTube/SoundCloud para mode=audio (áudio oficial).
+ * Cache local: azuri_stream_audio_${track.id}
  */
 export async function resolveYoutubeVideoId(
   track: YoutubeResolveTrack,
@@ -235,7 +246,7 @@ export async function resolveYoutubeVideoId(
         { headers: { Accept: 'application/json' }, signal },
       )
       if (!legacy.ok) {
-        console.error('Falha ao resolver vídeo:', response.status)
+        console.error('Falha ao resolver áudio:', response.status)
         return null
       }
       data = (await legacy.json()) as ResolveResponse
@@ -248,7 +259,7 @@ export async function resolveYoutubeVideoId(
 
     if (!isValidResolveMatch(track, data)) {
       console.warn(
-        '[yt-fallback] Candidato rejeitado por título/artista/duração:',
+        '[audio-resolve] Candidato rejeitado por título/artista/duração:',
         data.title,
         data.duration,
       )
@@ -264,7 +275,7 @@ export async function resolveYoutubeVideoId(
     return data.videoId
   } catch (error) {
     if ((error as { name?: string })?.name === 'AbortError') return null
-    console.error('Erro ao resolver vídeo no YouTube:', error)
+    console.error('Erro ao resolver áudio no YouTube:', error)
     return null
   }
 }

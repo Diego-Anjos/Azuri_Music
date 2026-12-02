@@ -7,6 +7,7 @@ import cors from 'cors'
 import express from 'express'
 import play from 'play-dl'
 import { handleAiLyricsSync } from './aiLyricsSync.js'
+import { handlePulseInsights } from './pulseInsights.js'
 import {
   buildSearchVariants,
   cleanLyricsArtist,
@@ -496,17 +497,6 @@ function qualityToYtDlpFormat(quality: StreamQuality): string {
   }
 }
 
-/** Remove sufixos comuns de busca (official, lyrics, audio…) para retry. */
-function stripStreamQuerySuffixes(query: string): string {
-  return query
-    .replace(
-      /\b(official\s*(audio|video|music\s*video)?|lyrics?|audio|mv|hd|4k|visualizer|topic)\b/gi,
-      ' ',
-    )
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
 function guessMimeFromUrl(url: string): string {
   if (/mime=audio%2Fwebm|mime=audio\/webm|\.webm/i.test(url)) {
     return 'audio/webm'
@@ -555,36 +545,50 @@ type ResolvedStream = {
   score: number
 }
 
+type MediaResolveMode = 'audio' | 'video'
+
 type StreamResolveInput = {
   query: string
   title?: string
   artist?: string
   expectedDuration?: number
+  mode: MediaResolveMode
 }
 
 const STREAM_RESOLVE_CACHE_TTL_MS = 1000 * 60 * 45
+const STREAM_AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
 const streamResolveCache = new Map<
   string,
   { at: number; value: ResolvedStream }
 >()
 
-const STREAM_CONTEXT_BLOCKLIST = [
+/** Penalização severa no mode=audio (videoclipes / versões indesejadas). */
+const AUDIO_CONTEXT_PENALTY_TERMS = [
+  'official video',
+  'official music video',
+  'music video',
+  'clipe oficial',
+  'videoclipe',
+  'live',
+  'ao vivo',
+  'cover',
+  'remix',
+  'slowed',
+  'reverb',
+  'nightcore',
+  'bass boosted',
+  'bassboost',
+  '8d',
+  'karaoke',
+  'instrumental',
+  'reaction',
   'full album',
   'full mixtape',
   'cypher',
-  'slowed',
   'sped up',
   'speed up',
-  'nightcore',
-  'instrumental',
-  'karaoke',
-  'remix',
   'mashup',
   'bootleg',
-  'cover',
-  'live session',
-  'live performance',
-  'reaction',
   'tracklist',
   'compilation',
 ] as const
@@ -610,18 +614,33 @@ function streamTitleTokens(value: string): string[] {
     .filter((token) => token.length >= 2)
 }
 
-function hasBlockedStreamContext(
+function looksPortugueseText(...parts: string[]): boolean {
+  return parts.some((part) => /[áàâãäéèêëíìîïóòôõöúùûüçñ]/i.test(part))
+}
+
+function isTopicChannel(channel?: string): boolean {
+  if (!channel?.trim()) return false
+  return /\s-\s(Topic|Tema)\s*$/i.test(channel.trim())
+}
+
+function isVevoChannel(channel?: string): boolean {
+  if (!channel?.trim()) return false
+  return /vevo/i.test(channel)
+}
+
+/** -150 se o candidato parece clipe/versão indesejada e o título da faixa não pede isso. */
+function audioContextPenalty(
   candidateTitle: string,
   expectedTitle: string,
-): boolean {
-  const candidate = normalizeStreamText(candidateTitle)
-  const expected = normalizeStreamText(expectedTitle)
-  for (const phrase of STREAM_CONTEXT_BLOCKLIST) {
+): number {
+  const candidate = candidateTitle.toLowerCase()
+  const expected = expectedTitle.toLowerCase()
+  for (const phrase of AUDIO_CONTEXT_PENALTY_TERMS) {
     if (candidate.includes(phrase) && !expected.includes(phrase)) {
-      return true
+      return -150
     }
   }
-  return false
+  return 0
 }
 
 function titleKeywordsPresent(
@@ -644,8 +663,8 @@ function titleKeywordsPresent(
 }
 
 /**
- * Pontua candidato YouTube/SoundCloud vs metadados esperados.
- * Retorna -Infinity para rejeição dura.
+ * Pontua candidato YouTube/SoundCloud para mode=audio (áudio oficial).
+ * Prioriza Topic / Official Audio; penaliza videoclipes e versões alternativas.
  */
 function scoreStreamCandidate(
   candidate: StreamCandidate,
@@ -655,30 +674,70 @@ function scoreStreamCandidate(
 ): number {
   if (!candidate.title?.trim() || !candidate.url) return Number.NEGATIVE_INFINITY
 
-  if (expectedTitle && hasBlockedStreamContext(candidate.title, expectedTitle)) {
-    return Number.NEGATIVE_INFINITY
-  }
-
   if (expectedTitle && !titleKeywordsPresent(expectedTitle, candidate.title)) {
     return Number.NEGATIVE_INFINITY
   }
 
+  const penalty = expectedTitle
+    ? audioContextPenalty(candidate.title, expectedTitle)
+    : 0
+  // Descarte duro se a penalidade for aplicada e o match de título for fraco
+  if (penalty <= -150 && expectedTitle) {
+    const sim = tokenSimilarity(expectedTitle, candidate.title)
+    if (sim < 0.55) return Number.NEGATIVE_INFINITY
+  }
+
   let score = 0
+  if (penalty !== 0) score += penalty
 
   if (expectedTitle) {
     score += tokenSimilarity(expectedTitle, candidate.title) * 40
   }
 
-  if (expectedArtist) {
-    const inTitle = isArtistMatch(expectedArtist, candidate.title)
-    const inChannel = candidate.channel
+  const inTitle = expectedArtist
+    ? isArtistMatch(expectedArtist, candidate.title)
+    : false
+  const inChannel =
+    expectedArtist && candidate.channel
       ? isArtistMatch(expectedArtist, candidate.channel)
       : false
+
+  if (expectedArtist) {
     if (inTitle || inChannel) {
       score += inTitle && inChannel ? 35 : 25
     } else {
       score -= 20
     }
+  }
+
+  const titleLower = candidate.title.toLowerCase()
+  const hasOfficialAudio =
+    /official\s*audio/.test(titleLower) ||
+    /\bprovided to youtube\b/.test(titleLower)
+  const hasAudioMarker =
+    hasOfficialAudio ||
+    /(?:^|[\s\-–—(])audio(?:$|[\s\-–—)])/.test(titleLower) ||
+    /\baudio only\b/.test(titleLower)
+  const topic = isTopicChannel(candidate.channel)
+  const vevo = isVevoChannel(candidate.channel)
+
+  // +100: canais Topic, VEVO ou canal do artista com Official Audio / Audio
+  if (topic || (vevo && hasAudioMarker) || (inChannel && hasAudioMarker)) {
+    score += 100
+  } else if (hasOfficialAudio) {
+    score += 55
+  } else if (hasAudioMarker) {
+    score += 30
+  }
+
+  // Videoclipe no título em mode=audio já penalizado; reforço se canal VEVO de clipe
+  if (
+    vevo &&
+    /official\s*(music\s*)?video|clipe oficial|videoclipe|\bmv\b/.test(
+      titleLower,
+    )
+  ) {
+    score -= 80
   }
 
   if (expectedDuration > 0) {
@@ -687,15 +746,15 @@ function scoreStreamCandidate(
       score -= 8
     } else {
       const diff = Math.abs(candDur - expectedDuration)
-      if (diff <= 4) score += 40
-      else if (diff <= 8) score += 28
-      else if (diff <= 15) score += 12
-      else if (diff <= 25) score -= 25
+      // Prioriza ±6s (evita intros cinematográficas de clipe)
+      if (diff <= 6) score += 45
+      else if (diff <= 10) score += 20
+      else if (diff <= 15) score += 6
+      else if (diff <= 25) score -= 30
       else return Number.NEGATIVE_INFINITY
     }
   }
 
-  // Prefere YouTube topic / áudio curto vs uploads longos sem duração esperada
   if (expectedDuration <= 0 && candidate.duration > 0) {
     if (candidate.duration > 60 * 12) score -= 30
     else if (candidate.duration <= 60 * 8) score += 4
@@ -713,7 +772,8 @@ function streamCacheKey(input: StreamResolveInput): string {
     input.expectedDuration && input.expectedDuration > 0
       ? Math.round(input.expectedDuration)
       : 0
-  return `v2::${artist}::${title}::${duration}`
+  const mode = input.mode === 'video' ? 'video' : 'audio'
+  return `${STREAM_AUDIO_CACHE_PREFIX}${mode}::${artist}::${title}::${duration}`
 }
 
 function parseExpectedDuration(value: unknown): number {
@@ -725,6 +785,13 @@ function parseExpectedDuration(value: unknown): number {
     if (Number.isFinite(n) && n > 0) return n
   }
   return 0
+}
+
+function parseMediaResolveMode(value: unknown): MediaResolveMode {
+  if (typeof value === 'string' && value.trim().toLowerCase() === 'video') {
+    return 'video'
+  }
+  return 'audio'
 }
 
 function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
@@ -748,6 +815,7 @@ function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
     title: title || undefined,
     artist: artist || undefined,
     expectedDuration: parseExpectedDuration(req.query.duration),
+    mode: parseMediaResolveMode(req.query.mode),
   }
 }
 
@@ -813,13 +881,27 @@ async function searchSoundCloudCandidates(
   }
 }
 
-function pickBestStreamCandidate(
+function toResolvedStream(
+  candidate: StreamCandidate,
+  score: number,
+): ResolvedStream {
+  return {
+    videoId: candidate.id,
+    title: candidate.title,
+    url: candidate.url,
+    duration: candidate.duration,
+    source: candidate.source,
+    score,
+  }
+}
+
+function rankStreamCandidates(
   candidates: StreamCandidate[],
   expectedTitle: string,
   expectedArtist: string,
   expectedDuration: number,
-): ResolvedStream | null {
-  let best: { candidate: StreamCandidate; score: number } | null = null
+): ResolvedStream[] {
+  const scored: ResolvedStream[] = []
 
   for (const candidate of candidates) {
     const score = scoreStreamCandidate(
@@ -829,35 +911,38 @@ function pickBestStreamCandidate(
       expectedDuration,
     )
     if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) continue
-    if (!best || score > best.score) {
-      best = { candidate, score }
-    }
+    if (expectedDuration > 0 && score < 20) continue
+    if (expectedDuration <= 0 && score < 5) continue
+    scored.push(toResolvedStream(candidate, score))
   }
 
-  // Sem duração esperada, aceita o melhor score; com duração, exige score mínimo
-  if (!best) return null
-  if (expectedDuration > 0 && best.score < 20) return null
-  if (expectedDuration <= 0 && best.score < 5) return null
-
-  return {
-    videoId: best.candidate.id,
-    title: best.candidate.title,
-    url: best.candidate.url,
-    duration: best.candidate.duration,
-    source: best.candidate.source,
-    score: best.score,
-  }
+  scored.sort((a, b) => b.score - a.score)
+  return scored
 }
 
-async function resolveStreamResult(
-  input: StreamResolveInput,
-): Promise<ResolvedStream | null> {
-  const cacheKey = streamCacheKey(input)
-  const cached = streamResolveCache.get(cacheKey)
-  if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
-    return cached.value
-  }
+function pickBestStreamCandidate(
+  candidates: StreamCandidate[],
+  expectedTitle: string,
+  expectedArtist: string,
+  expectedDuration: number,
+): ResolvedStream | null {
+  return (
+    rankStreamCandidates(
+      candidates,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+    )[0] ?? null
+  )
+}
 
+async function collectStreamCandidates(
+  input: StreamResolveInput,
+): Promise<{
+  primaryQuery: string
+  expectedDuration: number
+  ranked: ResolvedStream[]
+}> {
   const expectedTitle = (input.title ?? input.query).trim()
   const expectedArtist = (input.artist ?? '').trim()
   const expectedDuration =
@@ -870,15 +955,20 @@ async function resolveStreamResult(
       ? `${expectedArtist} - ${input.title}`
       : input.query.trim()
 
-  const stripped = stripStreamQuerySuffixes(primaryQuery)
+  // mode=audio: prioriza Art Track / Official Audio (nunca misturar com clipe)
   const searchVariants = [
+    expectedArtist && input.title
+      ? `"${expectedArtist} - ${input.title}" "Provided to YouTube"`
+      : null,
+    expectedArtist && input.title
+      ? `${expectedArtist} - ${input.title} Official Audio`
+      : `${primaryQuery} Official Audio`,
+    expectedArtist && input.title
+      ? `${expectedArtist} - ${input.title} Audio`
+      : `${primaryQuery} Audio`,
     primaryQuery,
-    `${primaryQuery} audio`,
     expectedArtist && input.title
       ? `${expectedArtist} ${input.title}`
-      : null,
-    stripped && stripped.toLowerCase() !== primaryQuery.toLowerCase()
-      ? stripped
       : null,
   ].filter((item): item is string => Boolean(item))
 
@@ -897,16 +987,32 @@ async function resolveStreamResult(
       candidates.push(candidate)
     }
     // Já temos candidatos suficientes para pontuar
-    if (candidates.length >= 8) break
+    if (candidates.length >= 10) break
   }
 
-  const best = pickBestStreamCandidate(
+  const ranked = rankStreamCandidates(
     candidates,
     expectedTitle,
     expectedArtist,
     expectedDuration,
   )
 
+  return { primaryQuery, expectedDuration, ranked }
+}
+
+async function resolveStreamResult(
+  input: StreamResolveInput,
+): Promise<ResolvedStream | null> {
+  const cacheKey = streamCacheKey(input)
+  const cached = streamResolveCache.get(cacheKey)
+  if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
+    return cached.value
+  }
+
+  const { primaryQuery, expectedDuration, ranked } =
+    await collectStreamCandidates(input)
+
+  const best = ranked[0] ?? null
   if (!best) {
     console.warn(
       `[stream] Nenhum candidato válido para "${primaryQuery}" (duration=${expectedDuration || 'n/a'})`,
@@ -918,13 +1024,65 @@ async function resolveStreamResult(
     `[stream] Match score=${best.score.toFixed(1)} source=${best.source} dur=${best.duration}s → "${best.title}"`,
   )
 
-  streamResolveCache.set(cacheKey, { at: Date.now(), value: best })
+  // Só cacheia após sucesso de yt-dlp em resolvePlayableStream
   return best
+}
+
+/**
+ * Tenta os melhores candidatos até obter URL direta tocável.
+ * Evita travar em SoundCloud DRM / fontes quebradas.
+ */
+async function resolvePlayableStream(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+): Promise<{ resolved: ResolvedStream; directUrl: string } | null> {
+  const cacheKey = streamCacheKey(input)
+  const cached = streamResolveCache.get(cacheKey)
+  if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
+    try {
+      const directUrl = await resolveDirectAudioUrl(cached.value.url, quality)
+      return { resolved: cached.value, directUrl }
+    } catch (error) {
+      console.warn(
+        `[stream] Cache inválido (${cached.value.source}) — tentando outros candidatos:`,
+        error instanceof Error ? error.message : error,
+      )
+      streamResolveCache.delete(cacheKey)
+    }
+  }
+
+  const { primaryQuery, ranked } = await collectStreamCandidates(input)
+  if (ranked.length === 0) {
+    console.warn(`[stream] Sem candidatos para "${primaryQuery}"`)
+    return null
+  }
+
+  const attempts = ranked.slice(0, 5)
+  for (const candidate of attempts) {
+    try {
+      console.log(
+        `[stream] Tentando score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
+      )
+      const directUrl = await resolveDirectAudioUrl(candidate.url, quality)
+      streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
+      return { resolved: candidate, directUrl }
+    } catch (error) {
+      console.warn(
+        `[stream] Candidato falhou (${candidate.source}):`,
+        error instanceof Error ? error.message : error,
+      )
+    }
+  }
+
+  console.warn(
+    `[stream] Todos os ${attempts.length} candidatos falharam para "${primaryQuery}"`,
+  )
+  return null
 }
 
 /** @deprecated nome legado — usa resolveStreamResult com score multi-candidato. */
 async function resolveYoutubeResult(query: string) {
-  return resolveStreamResult({ query })
+  return resolveStreamResult({ query, mode: 'audio' })
 }
 
 /** Resolve URL direta de áudio com yt-dlp (play-dl cipher está quebrado no YT atual). */
@@ -1059,11 +1217,12 @@ function buildStreamProxyPath(
   if (input.expectedDuration && input.expectedDuration > 0) {
     params.set('duration', String(Math.round(input.expectedDuration)))
   }
+  params.set('mode', input.mode || 'audio')
   params.set('quality', quality)
   return `/api/stream?${params.toString()}`
 }
 
-/** Resolve metadados JSON (fallback YouTube / embeds). */
+/** Resolve metadados JSON (fallback YouTube / embeds). Sempre mode=audio. */
 app.get('/api/stream/resolve', async (req, res) => {
   try {
     const input = readStreamQueryInput(req)
@@ -1073,6 +1232,9 @@ app.get('/api/stream/resolve', async (req, res) => {
       })
       return
     }
+
+    // Fluxo de áudio nunca reutiliza resolução de vídeo
+    input.mode = 'audio'
 
     const quality = parseStreamQuality(req.query.quality)
     const resolved = await resolveStreamResult(input)
@@ -1089,6 +1251,7 @@ app.get('/api/stream/resolve', async (req, res) => {
       source: resolved.source,
       score: resolved.score,
       quality,
+      mode: 'audio',
       streamUrl: buildStreamProxyPath(input, quality),
     })
   } catch (error) {
@@ -1118,6 +1281,9 @@ async function handleStreamRequest(
       return
     }
 
+    // Fluxo de áudio nunca reutiliza resolução de vídeo
+    input.mode = 'audio'
+
     const quality = parseStreamQuality(req.query.quality)
     const wantsJson =
       req.query.resolve === '1' ||
@@ -1126,13 +1292,12 @@ async function handleStreamRequest(
         req.headers.accept.includes('application/json') &&
         !req.headers.accept.includes('audio/'))
 
-    const resolved = await resolveStreamResult(input)
-    if (!resolved) {
-      res.status(404).json({ error: 'Vídeo não encontrado' })
-      return
-    }
-
     if (wantsJson) {
+      const resolved = await resolveStreamResult(input)
+      if (!resolved) {
+        res.status(404).json({ error: 'Vídeo não encontrado' })
+        return
+      }
       setStreamCorsHeaders(res)
       res.json({
         videoId: resolved.videoId,
@@ -1141,13 +1306,20 @@ async function handleStreamRequest(
         source: resolved.source,
         score: resolved.score,
         quality,
+        mode: 'audio',
         streamUrl: buildStreamProxyPath(input, quality),
       })
       return
     }
 
-    const directUrl = await resolveDirectAudioUrl(resolved.url, quality)
-    await proxyAudioFromUrl(req, res, directUrl)
+    const playable = await resolvePlayableStream(input, quality)
+    if (!playable) {
+      setStreamCorsHeaders(res)
+      res.status(404).json({ error: 'Stream de áudio indisponível' })
+      return
+    }
+
+    await proxyAudioFromUrl(req, res, playable.directUrl)
   } catch (error) {
     console.error('Erro detalhado:', error)
     if (!res.headersSent) {
@@ -1181,12 +1353,15 @@ type OfficialVideoCandidate = {
   thumbnail: string
 }
 
+type VideoKind = 'official_clip' | 'visualizer' | 'lyric_video' | 'other'
+
 type OfficialVideoAlternative = {
   videoId: string
   title: string
   channel?: string
   thumbnail: string
   isOfficialClip: boolean
+  videoKind: VideoKind
 }
 
 type OfficialVideoResult = {
@@ -1195,11 +1370,12 @@ type OfficialVideoResult = {
   channel?: string
   thumbnail: string
   isOfficialClip: boolean
+  videoKind: VideoKind
   alternatives: OfficialVideoAlternative[]
 }
 
 const VIDEO_CACHE_TTL_MS = 1000 * 60 * 60 * 6
-const VIDEO_CACHE_PREFIX = 'azuri_video_v2_'
+const STREAM_VIDEO_CACHE_PREFIX = 'azuri_stream_video_'
 const videoResolveCache = new Map<
   string,
   { at: number; value: OfficialVideoResult }
@@ -1222,38 +1398,34 @@ const VIDEO_REJECT_TERMS = [
   'cover',
   'mashup',
   'bootleg',
+  'shorts',
+  'fan cam',
+  'fancam',
+  'fan-cam',
 ] as const
 
-/** Termos de clipe real → bônus alto (+40 a +60). */
-const VIDEO_CLIP_TERMS: Array<{ term: string; bonus: number }> = [
-  { term: 'official music video', bonus: 60 },
-  { term: 'official video', bonus: 55 },
-  { term: 'clipe oficial', bonus: 55 },
-  { term: 'official mv', bonus: 50 },
-  { term: 'music video', bonus: 48 },
-  { term: 'videoclipe', bonus: 48 },
-  { term: 'visualizer', bonus: 42 },
-  { term: 'visualiser', bonus: 42 },
-  { term: 'amv', bonus: 40 },
-  { term: '(mv)', bonus: 45 },
-  { term: '[mv]', bonus: 45 },
-  { term: ' mv', bonus: 42 },
-]
+/** Áudio estático — rejeitar no mode=video. */
+const VIDEO_AUDIO_ONLY_TERMS = [
+  'provided to youtube',
+  'official audio',
+  'audio only',
+  'audio oficial',
+] as const
 
 function youtubeThumbnail(videoId: string): string {
   return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
 }
 
 function videoCacheKey(title: string, artist: string, duration: number): string {
-  return `${VIDEO_CACHE_PREFIX}${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}::${Math.round(duration || 0)}`
+  return `${STREAM_VIDEO_CACHE_PREFIX}${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}::${Math.round(duration || 0)}`
 }
 
 function hasRejectedVideoContext(
   candidateTitle: string,
   expectedTitle: string,
 ): boolean {
-  const candidate = normalizeStreamText(candidateTitle)
-  const expected = normalizeStreamText(expectedTitle)
+  const candidate = candidateTitle.toLowerCase()
+  const expected = expectedTitle.toLowerCase()
   for (const phrase of VIDEO_REJECT_TERMS) {
     if (candidate.includes(phrase) && !expected.includes(phrase)) {
       return true
@@ -1264,8 +1436,7 @@ function hasRejectedVideoContext(
 
 /** Canais Art Track / Topic do YouTube Music. */
 function isArtTrackChannel(channel?: string): boolean {
-  if (!channel?.trim()) return false
-  return /\s-\s(Topic|Tema)\s*$/i.test(channel.trim())
+  return isTopicChannel(channel)
 }
 
 function isArtTrackDescription(description?: string): boolean {
@@ -1280,22 +1451,55 @@ function isArtTrackCandidate(candidate: OfficialVideoCandidate): boolean {
   )
 }
 
-function clipTitleBonus(title: string): number {
-  const titleNorm = ` ${title.toLowerCase()} `
-  let best = 0
-  for (const { term, bonus } of VIDEO_CLIP_TERMS) {
-    if (titleNorm.includes(term.toLowerCase()) && bonus > best) {
-      best = bonus
-    }
+function isAudioOnlyVideoCandidate(candidate: OfficialVideoCandidate): boolean {
+  if (isArtTrackCandidate(candidate)) return true
+  const title = candidate.title.toLowerCase()
+  return VIDEO_AUDIO_ONLY_TERMS.some((term) => title.includes(term))
+}
+
+function detectVideoKind(candidate: OfficialVideoCandidate): VideoKind {
+  if (isAudioOnlyVideoCandidate(candidate)) return 'other'
+
+  const title = candidate.title.toLowerCase()
+  const channel = candidate.channel ?? ''
+
+  if (
+    /official\s*music\s*video|official\s*video|clipe\s*oficial|videoclipe\s*oficial|\bofficial\s*mv\b|\bmv\b/.test(
+      title,
+    ) ||
+    isVevoChannel(channel)
+  ) {
+    return 'official_clip'
   }
-  // "mv" isolado no título (ex.: "Artist - Song MV")
-  if (best === 0 && /\bmv\b/i.test(title)) best = 42
-  return best
+
+  if (/official\s*visuali[sz]er|visuali[sz]er/.test(title)) {
+    return 'visualizer'
+  }
+
+  if (/lyric\s*video|letra\s*(oficial|video)?|official\s*lyric/.test(title)) {
+    return 'lyric_video'
+  }
+
+  return 'other'
+}
+
+function videoKindBonus(kind: VideoKind): number {
+  switch (kind) {
+    case 'official_clip':
+      return 120
+    case 'visualizer':
+      return 60
+    case 'lyric_video':
+      return 30
+    default:
+      return 0
+  }
 }
 
 /**
- * Pontua candidato de videoclipe.
- * Art Tracks (- Tema / - Topic) levam penalidade pesada e só servem de fallback.
+ * Pontua candidato de videoclipe (mode=video).
+ * Hierarquia: Clipe Oficial (+120) > Visualizer (+60) > Lyric Video (+30).
+ * Áudio estático / Topic / cover / reaction / shorts / fan cam → -150 ou rejeição.
  */
 function scoreVideoCandidate(
   candidate: OfficialVideoCandidate,
@@ -1314,7 +1518,13 @@ function scoreVideoCandidate(
   }
 
   const artTrack = isArtTrackCandidate(candidate)
+  const audioOnly = isAudioOnlyVideoCandidate(candidate)
+  const kind = detectVideoKind(candidate)
   let score = 0
+
+  if (audioOnly || artTrack) {
+    score -= 150
+  }
 
   if (expectedTitle) {
     score += tokenSimilarity(expectedTitle, candidate.title) * 40
@@ -1334,21 +1544,20 @@ function scoreVideoCandidate(
       score -= 18
     }
 
-    // Canal do próprio artista (sem - Topic / - Tema)
     if (inChannel && !channelIsArtTrack) {
       score += 20
     }
+
+    // VEVO / canal oficial com marcadores de clipe
+    if (
+      (isVevoChannel(candidate.channel) || inChannel) &&
+      kind === 'official_clip'
+    ) {
+      score += 15
+    }
   }
 
-  const officialBonus = clipTitleBonus(candidate.title)
-  if (officialBonus > 0 && !artTrack) {
-    score += officialBonus
-  }
-
-  // Penalidade pesada: Art Track nunca deve vencer um clipe real
-  if (artTrack) {
-    score -= 60
-  }
+  score += videoKindBonus(kind)
 
   if (expectedDuration > 0) {
     const candDur = candidate.duration > 0 ? candidate.duration : 0
@@ -1411,12 +1620,14 @@ async function searchYoutubeVideoCandidates(
 function toVideoAlternative(
   candidate: OfficialVideoCandidate,
 ): OfficialVideoAlternative {
+  const videoKind = detectVideoKind(candidate)
   return {
     videoId: candidate.videoId,
     title: candidate.title,
     channel: candidate.channel,
     thumbnail: candidate.thumbnail,
-    isOfficialClip: !isArtTrackCandidate(candidate),
+    isOfficialClip: videoKind === 'official_clip' || videoKind === 'visualizer',
+    videoKind,
   }
 }
 
@@ -1435,13 +1646,36 @@ async function resolveOfficialMusicVideo(input: {
     return cached.value
   }
 
+  const preferPt = looksPortugueseText(artist, title)
   const searchVariants = artist
-    ? [
-        `${artist} - ${title} official music video`,
-        `${artist} - ${title} MV`,
-        `${artist} ${title}`,
-      ]
-    : [`${title} official music video`, `${title} MV`, title]
+    ? preferPt
+      ? [
+          `${artist} - ${title} Clipe Oficial`,
+          `${artist} - ${title} Official Music Video`,
+          `${artist} - ${title} Official Video`,
+          `${artist} - ${title} MV`,
+          `${artist} - ${title} Official Visualizer`,
+        ]
+      : [
+          `${artist} - ${title} Official Music Video`,
+          `${artist} - ${title} Official Video`,
+          `${artist} - ${title} MV`,
+          `${artist} - ${title} Clipe Oficial`,
+          `${artist} - ${title} Official Visualizer`,
+        ]
+    : preferPt
+      ? [
+          `${title} Clipe Oficial`,
+          `${title} Official Music Video`,
+          `${title} Official Video`,
+          `${title} MV`,
+        ]
+      : [
+          `${title} Official Music Video`,
+          `${title} Official Video`,
+          `${title} MV`,
+          `${title} Clipe Oficial`,
+        ]
 
   const seenIds = new Set<string>()
   const candidates: OfficialVideoCandidate[] = []
@@ -1452,15 +1686,16 @@ async function resolveOfficialMusicVideo(input: {
       if (seenIds.has(candidate.videoId)) continue
       seenIds.add(candidate.videoId)
       candidates.push(candidate)
-      if (candidates.length >= 8) break
+      if (candidates.length >= 10) break
     }
-    if (candidates.length >= 8) break
+    if (candidates.length >= 10) break
   }
 
   type Scored = {
     candidate: OfficialVideoCandidate
     score: number
-    artTrack: boolean
+    kind: VideoKind
+    audioOnly: boolean
   }
 
   const scored: Scored[] = []
@@ -1475,19 +1710,23 @@ async function resolveOfficialMusicVideo(input: {
     scored.push({
       candidate,
       score,
-      artTrack: isArtTrackCandidate(candidate),
+      kind: detectVideoKind(candidate),
+      audioOnly: isAudioOnlyVideoCandidate(candidate),
     })
   }
 
   scored.sort((a, b) => b.score - a.score)
 
-  const realClips = scored.filter((item) => !item.artTrack)
-  const artTracks = scored.filter((item) => item.artTrack)
+  const visualCandidates = scored.filter((item) => !item.audioOnly)
+  const audioOnlyFallback = scored.filter((item) => item.audioOnly)
 
-  // Prefere sempre clipe real; Art Track só como fallback final
+  // Prefere clipe → visualizer → lyric; áudio estático só como último recurso
   const best =
-    realClips.find((item) => item.score >= 15) ??
-    artTracks.find((item) => item.score >= -40) ??
+    visualCandidates.find((item) => item.kind === 'official_clip' && item.score >= 20) ??
+    visualCandidates.find((item) => item.kind === 'visualizer' && item.score >= 10) ??
+    visualCandidates.find((item) => item.kind === 'lyric_video' && item.score >= 5) ??
+    visualCandidates.find((item) => item.score >= 15) ??
+    audioOnlyFallback.find((item) => item.score >= -40) ??
     null
 
   if (!best) {
@@ -1498,26 +1737,31 @@ async function resolveOfficialMusicVideo(input: {
   }
 
   const rankedForAlts = [
-    ...realClips,
-    ...artTracks.filter((item) => item.candidate.videoId !== best.candidate.videoId),
+    ...visualCandidates,
+    ...audioOnlyFallback.filter(
+      (item) => item.candidate.videoId !== best.candidate.videoId,
+    ),
   ]
   const alternatives = rankedForAlts
     .filter((item) => item.candidate.videoId !== best.candidate.videoId)
     .slice(0, 4)
     .map((item) => toVideoAlternative(item.candidate))
 
-  const isOfficialClip = !best.artTrack
+  const videoKind = best.kind
+  const isOfficialClip =
+    videoKind === 'official_clip' || videoKind === 'visualizer'
   const value: OfficialVideoResult = {
     videoId: best.candidate.videoId,
     title: best.candidate.title,
     channel: best.candidate.channel,
     thumbnail: best.candidate.thumbnail,
     isOfficialClip,
+    videoKind,
     alternatives,
   }
 
   console.log(
-    `[video] Match score=${best.score.toFixed(1)} official=${isOfficialClip} → "${value.title}" (${value.videoId}) channel="${value.channel ?? ''}"`,
+    `[video] Match score=${best.score.toFixed(1)} kind=${videoKind} → "${value.title}" (${value.videoId}) channel="${value.channel ?? ''}"`,
   )
   videoResolveCache.set(cacheKey, { at: Date.now(), value })
   return value
@@ -1530,10 +1774,18 @@ app.get('/api/video', async (req, res) => {
     const artist =
       typeof req.query.artist === 'string' ? req.query.artist.trim() : ''
     const expectedDuration = parseExpectedDuration(req.query.duration)
+    const mode = parseMediaResolveMode(req.query.mode ?? 'video')
 
     if (!title) {
       res.status(400).json({ error: 'Informe title (+ artist opcional)' })
       return
+    }
+
+    // Endpoint de vídeo sempre resolve mode=video (ignora mode=audio)
+    if (mode !== 'video') {
+      console.warn(
+        `[video] mode=${mode} ignorado em /api/video — forçando mode=video`,
+      )
     }
 
     const resolved = await resolveOfficialMusicVideo({
@@ -1547,7 +1799,7 @@ app.get('/api/video', async (req, res) => {
     }
 
     setStreamCorsHeaders(res)
-    res.json(resolved)
+    res.json({ ...resolved, mode: 'video' })
   } catch (error) {
     console.error('Erro em /api/video:', error)
     if (!res.headersSent) {
@@ -3046,6 +3298,11 @@ app.get('/api/lyrics/candidate', async (req, res) => {
 /** Alinhamento áudio↔letra via Gemini 2.5 Flash (fallback seguro se sem API key). */
 app.post('/api/lyrics/ai-sync', (req, res) => {
   void handleAiLyricsSync(req, res)
+})
+
+/** Leitura inteligente do Meu Pulso via Gemini 2.5 Flash. */
+app.post('/api/pulse/insights', (req, res) => {
+  void handlePulseInsights(req, res)
 })
 
 // Blindagem: falhas de stream/extração não derrubam a porta 3001

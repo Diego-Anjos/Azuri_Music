@@ -60,7 +60,7 @@ export function Library() {
           <div className="min-w-0">
             <h1 className="text-3xl font-bold text-[#F8FAFC]">Sua Biblioteca</h1>
             <p className="mt-2 text-sm text-[#94A3B8]">
-              Playlists, curtidas e artistas que você segue — salvos localmente.
+              Playlists, curtidas e artistas que você segue.
             </p>
           </div>
           <button
@@ -206,7 +206,7 @@ export function Library() {
         <section>
           <div className="mb-4 flex items-center gap-2">
             <User className="h-5 w-5 text-cyan-400" strokeWidth={ICON_STROKE} />
-            <h2 className="text-xl font-bold text-white">Seguindo</h2>
+            <h2 className="text-xl font-bold text-white">Artistas seguidos</h2>
           </div>
           {following.length === 0 ? (
             <p className="text-sm text-[#94A3B8]">Nenhum artista seguido.</p>
@@ -222,15 +222,16 @@ export function Library() {
                     })
                   }
                   className="group flex flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-4 text-center transition-all hover:border-cyan-400/40"
+                  aria-label={`Abrir perfil de ${artist.name}`}
                 >
                   {artist.imageUrl ? (
                     <img
                       src={artist.imageUrl}
-                      alt={artist.name}
-                      className="mb-3 h-24 w-24 rounded-full object-cover"
+                      alt=""
+                      className="mb-3 h-24 w-24 rounded-full object-cover ring-2 ring-transparent transition group-hover:ring-cyan-400/50"
                     />
                   ) : (
-                    <div className="mb-3 flex h-24 w-24 items-center justify-center rounded-full bg-[#0B0F19]">
+                    <div className="mb-3 flex h-24 w-24 items-center justify-center rounded-full bg-[#0B0F19] ring-2 ring-transparent transition group-hover:ring-cyan-400/50">
                       <User
                         className="h-8 w-8 text-[#94A3B8]"
                         strokeWidth={ICON_STROKE}

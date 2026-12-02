@@ -19,7 +19,11 @@ import {
 import ReactPlayer from 'react-player/youtube'
 import { LyricsView } from './LyricsView'
 import { useExternalPiP } from '../hooks/useExternalPiP'
-import { extractYoutubeVideoId } from '../services/videoService'
+import {
+  extractYoutubeVideoId,
+  videoKindLabel,
+  type VideoKind,
+} from '../services/videoService'
 import {
   usePlayerStore,
   type VideoDisplayMode,
@@ -174,6 +178,7 @@ function StageChrome({
   const setVideoMode = usePlayerStore((s) => s.setVideoMode)
   const currentVideoId = usePlayerStore((s) => s.currentVideoId)
   const isOfficialClip = usePlayerStore((s) => s.isOfficialClip)
+  const videoKind = usePlayerStore((s) => s.videoKind)
   const videoAlternatives = usePlayerStore((s) => s.videoAlternatives)
   const selectVideoClip = usePlayerStore((s) => s.selectVideoClip)
   const {
@@ -222,11 +227,20 @@ function StageChrome({
       setManualError('Cole um link válido do YouTube.')
       return
     }
-    selectVideoClip(videoId, { pin: true, isOfficialClip: true })
+    selectVideoClip(videoId, {
+      pin: true,
+      isOfficialClip: true,
+      videoKind: 'official_clip',
+    })
     setManualUrl('')
     setManualError(null)
     setSwapOpen(false)
   }
+
+  const badgeKind: VideoKind = videoKind
+  const badgeText = videoKindLabel(badgeKind)
+  const badgeHighlight =
+    badgeKind === 'official_clip' || badgeKind === 'visualizer'
 
   return (
     <header
@@ -268,17 +282,23 @@ function StageChrome({
             {currentVideoId && !compact && (
               <span
                 className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${
-                  isOfficialClip
+                  badgeHighlight
                     ? 'border-cyan-400/40 bg-cyan-400/10 text-cyan-300'
                     : 'border-white/15 bg-white/5 text-[#94A3B8]'
                 }`}
                 title={
-                  isOfficialClip
+                  badgeKind === 'official_clip'
                     ? 'Videoclipe oficial encontrado'
-                    : 'Sem clipe disponível — versão áudio/capa'
+                    : badgeKind === 'visualizer'
+                      ? 'Visualizer oficial (sem clipe disponível)'
+                      : badgeKind === 'lyric_video'
+                        ? 'Lyric Video (último recurso visual)'
+                        : 'Versão visual alternativa'
                 }
               >
-                {isOfficialClip ? 'Clipe Oficial' : 'Versão Áudio / Capa'}
+                {isOfficialClip || badgeKind !== 'other'
+                  ? badgeText
+                  : 'Versão Visual'}
               </span>
             )}
           </div>
@@ -345,6 +365,7 @@ function StageChrome({
                               selectVideoClip(alt.videoId, {
                                 pin: true,
                                 isOfficialClip: alt.isOfficialClip,
+                                videoKind: alt.videoKind,
                               })
                               setSwapOpen(false)
                             }}
@@ -361,9 +382,8 @@ function StageChrome({
                               </p>
                               <p className="truncate text-[10px] text-[#94A3B8]">
                                 {alt.channel || 'YouTube'}
-                                {alt.isOfficialClip
-                                  ? ' · Clipe'
-                                  : ' · Áudio/Capa'}
+                                {' · '}
+                                {videoKindLabel(alt.videoKind)}
                               </p>
                             </div>
                           </button>

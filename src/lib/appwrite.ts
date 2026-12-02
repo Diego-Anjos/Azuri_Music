@@ -45,6 +45,26 @@ export const LISTENING_HISTORY_TABLE_ID =
 /** Alias legado / explícito Appwrite. */
 export const APPWRITE_LISTENING_HISTORY_TABLE_ID = LISTENING_HISTORY_TABLE_ID
 
+/**
+ * Tabela liked_tracks (azuri_db).
+ * Override: VITE_APPWRITE_LIKED_TRACKS_TABLE_ID
+ */
+export const LIKED_TRACKS_TABLE_ID =
+  import.meta.env.VITE_APPWRITE_LIKED_TRACKS_TABLE_ID ||
+  '6b0ed0b90000bd277ecc'
+
+export const APPWRITE_LIKED_TRACKS_TABLE_ID = LIKED_TRACKS_TABLE_ID
+
+/**
+ * Tabela followed_artists (azuri_db).
+ * Override: VITE_APPWRITE_FOLLOWED_ARTISTS_TABLE_ID
+ */
+export const FOLLOWED_ARTISTS_TABLE_ID =
+  import.meta.env.VITE_APPWRITE_FOLLOWED_ARTISTS_TABLE_ID ||
+  '6b0ede3e0013bfab68a3'
+
+export const APPWRITE_FOLLOWED_ARTISTS_TABLE_ID = FOLLOWED_ARTISTS_TABLE_ID
+
 export type ListeningHistoryRow = {
   $id: string
   user_id: string
@@ -55,6 +75,28 @@ export type ListeningHistoryRow = {
   genre?: string
   play_count?: number
   last_played_at?: string | number
+}
+
+export type LikedTrackRow = {
+  $id: string
+  user_id: string
+  track_id: string
+  title?: string
+  artist?: string
+  cover_url?: string
+  genre?: string
+  duration?: number
+  liked_at?: string | number
+}
+
+export type FollowedArtistRow = {
+  $id: string
+  user_id: string
+  artist_id: string
+  artist_name?: string
+  avatar_url?: string
+  genres?: string
+  followed_at?: string | number
 }
 
 const client = new Client()

@@ -722,22 +722,24 @@ async function fetchSpotifyArtistAlbums(
 
   if (isSpotifyCoolingDown()) return albums
 
-  // 1) Discografia oficial quando o ID Spotify é válido
-  try {
-    const res = await spotifyApiFetch(
-      `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&limit=10&market=US`,
-      { headers },
-    )
-    if (res?.ok) {
-      const data = (await res.json()) as SpotifyAlbumsApiPayload
-      for (const album of data.items ?? []) {
-        if (!album?.id || !album.name || seen.has(album.id)) continue
-        seen.add(album.id)
-        albums.push(album)
+  // 1) Discografia oficial — só com ID Spotify real (nunca sc-*)
+  if (!artistId.startsWith('sc-')) {
+    try {
+      const res = await spotifyApiFetch(
+        `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&limit=10&market=US`,
+        { headers },
+      )
+      if (res?.ok) {
+        const data = (await res.json()) as SpotifyAlbumsApiPayload
+        for (const album of data.items ?? []) {
+          if (!album?.id || !album.name || seen.has(album.id)) continue
+          seen.add(album.id)
+          albums.push(album)
+        }
       }
+    } catch (error) {
+      console.warn('Falha albums por artistId:', error)
     }
-  } catch (error) {
-    console.warn('Falha albums por artistId:', error)
   }
 
   if (isSpotifyCoolingDown()) return albums
@@ -781,8 +783,8 @@ export async function getAllArtistTracks(
   }
 
   try {
-    // Em cooldown: só SoundCloud / fontes locais — não chama getAccessToken()
-    if (isSpotifyInCooldown()) {
+    // IDs SoundCloud: só fontes locais / SC — evita 400 no Spotify.
+    if (artistId.startsWith('sc-') || isSpotifyInCooldown()) {
       const soundcloud = await fetchSoundCloudArtistTracks(name)
       const avatarFallback = options?.artistImageUrl?.trim() || null
       const soundcloudTracks: ArtistProfileTrack[] = soundcloud.tracks.map(
@@ -1777,6 +1779,11 @@ export async function getArtistProfile(
   artistName?: string,
 ): Promise<ArtistProfile | null> {
   if (!id?.trim()) return null
+
+  // SoundCloud / IDs externos (ex.: sc-user-282118053) — nunca chamar Spotify.
+  if (id.startsWith('sc-')) {
+    return getArtistProfileFromCacheOrFallback(id, artistName)
+  }
 
   // Nunca quebrar no cooldown: cache → multi-fonte local/backend
   if (isSpotifyInCooldown()) {

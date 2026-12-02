@@ -26,6 +26,8 @@ import {
   type AppwriteAccountType,
   type ProfileRow,
 } from '../lib/appwrite'
+import { syncFollowedArtistsFromRemote } from '../services/followedArtistsService'
+import { syncLikedTracksFromRemote } from '../services/likedTracksService'
 import { syncListeningHistoryFromRemote } from '../services/listeningHistory'
 import {
   accountIntentToType,
@@ -65,8 +67,14 @@ type AuthContextValue = {
   profile: UserProfile
   /** true só com sessão válida + perfil remoto carregado. */
   isAuthenticated: boolean
+  /**
+   * Boot inicial da sessão (account.get). Nunca muda durante login/register
+   * do formulário — o submit usa estado local no AuthModal.
+   */
+  isInitializing: boolean
+  /** @deprecated Preferir `isInitializing` — alias do boot de autenticação. */
   isLoading: boolean
-  /** Alias explícito do boot de autenticação. */
+  /** Alias explícito do boot de autenticação (= isInitializing). */
   isLoadingAuth: boolean
   login: (email: string, password: string) => Promise<void>
   logout: () => Promise<void>
@@ -119,7 +127,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearAuthenticatedSession(),
   )
   const [hasRemoteProfile, setHasRemoteProfile] = useState(false)
-  const [isLoadingAuth, setIsLoadingAuth] = useState(true)
+  /** Apenas boot inicial / refreshSession explícito — nunca login/register. */
+  const [isInitializing, setIsInitializing] = useState(true)
 
   const hydrateFromSession = useCallback(async () => {
     try {
@@ -139,8 +148,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setHasRemoteProfile(true)
       setProfile(localProfile)
 
-      // Cache local instantâneo + sync Appwrite listening_history (últimas 30)
+      // Cache local + sync Appwrite (histórico + curtidas + artistas seguidos)
       void syncListeningHistoryFromRemote(current.$id)
+      void syncLikedTracksFromRemote(current.$id)
+      void syncFollowedArtistsFromRemote(current.$id)
     } catch {
       setUser(null)
       setHasRemoteProfile(false)
@@ -149,22 +160,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshSession = useCallback(async () => {
-    setIsLoadingAuth(true)
+    setIsInitializing(true)
     try {
       await hydrateFromSession()
     } finally {
-      setIsLoadingAuth(false)
+      setIsInitializing(false)
     }
   }, [hydrateFromSession])
 
+  /** Boot inicial (F5 / montagem): mínimo ~1000ms — não usado em login/register. */
   useEffect(() => {
-    void refreshSession()
-  }, [refreshSession])
+    let cancelled = false
+    const BOOT_MIN_MS = 1000
+    const startedAt = Date.now()
+
+    void (async () => {
+      try {
+        await hydrateFromSession()
+      } finally {
+        const remaining = Math.max(0, BOOT_MIN_MS - (Date.now() - startedAt))
+        if (remaining > 0) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, remaining)
+          })
+        }
+        if (!cancelled) setIsInitializing(false)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [hydrateFromSession])
 
   const login = useCallback(
     async (email: string, password: string) => {
       const normalizedEmail = email.trim().toLowerCase()
 
+      // Não toca isInitializing — o AuthModal usa isSubmitting local.
       // Encerra sessão residual antes de criar a nova.
       await clearCurrentSessionQuietly()
 
@@ -185,6 +218,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setHasRemoteProfile(true)
       setProfile(mapRowToLocal(row, current.email))
       void syncListeningHistoryFromRemote(current.$id)
+      void syncLikedTracksFromRemote(current.$id)
+      void syncFollowedArtistsFromRemote(current.$id)
       navigate('/home', { replace: true })
     },
     [navigate],
@@ -200,6 +235,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [navigate])
 
   const register = useCallback(async (input: RegisterAccountInput) => {
+    // Não toca isInitializing — submit fica no AuthModal (isSubmitting).
     const email = input.email.trim().toLowerCase()
     const firstName = input.firstName.trim()
     const lastName = input.lastName.trim()
@@ -287,6 +323,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setHasRemoteProfile(true)
     setProfile(mapRowToLocal(row, email))
     void syncListeningHistoryFromRemote(created.$id)
+    void syncLikedTracksFromRemote(created.$id)
+    void syncFollowedArtistsFromRemote(created.$id)
     navigate('/home', { replace: true })
   }, [navigate])
 
@@ -429,8 +467,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       profile,
       isAuthenticated,
-      isLoading: isLoadingAuth,
-      isLoadingAuth,
+      isInitializing,
+      isLoading: isInitializing,
+      isLoadingAuth: isInitializing,
       login,
       logout,
       register,
@@ -441,7 +480,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       profile,
       isAuthenticated,
-      isLoadingAuth,
+      isInitializing,
       login,
       logout,
       register,

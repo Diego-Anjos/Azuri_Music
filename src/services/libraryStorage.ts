@@ -11,7 +11,9 @@ export const LIBRARY_STORAGE_KEY = 'azuri_user_playlists'
 export const PLAYLISTS_KEY_PREFIX = 'azuri_playlists_'
 export const LIBRARY_UPDATED_EVENT = 'azuri-library-updated'
 export const LIKED_TRACKS_KEY = 'azuri_liked_tracks'
+/** @deprecated Prefer `azuri_followed_artists_${userId}` — mantido para migração. */
 export const FOLLOWING_ARTISTS_KEY = 'azuri_following_artists'
+export const FOLLOWED_ARTISTS_KEY_PREFIX = 'azuri_followed_artists_'
 export const RECENT_PLAYS_KEY = 'azuri_recent_plays'
 
 /** Mesma chave de `userProfileService` — leitura local evita import circular. */
@@ -31,6 +33,8 @@ export type FollowingArtist = {
   id: string
   name: string
   imageUrl?: string
+  genres?: string[]
+  followedAt?: number
 }
 
 export type RecentPlayItem =
@@ -383,6 +387,30 @@ export function isTrackLiked(trackId: string): boolean {
   return getLikedTrackIds().includes(trackId)
 }
 
+/** Substitui a lista local (ex.: sync Appwrite) e notifica a UI. */
+export function replaceLikedTracks(tracks: LikedTrackEntry[]): void {
+  const normalized = tracks
+    .filter((item) => item && typeof item.id === 'string')
+    .map((item) => ({
+      ...normalizeTrack(item),
+      likedAt:
+        typeof item.likedAt === 'number' && Number.isFinite(item.likedAt)
+          ? item.likedAt
+          : Date.now(),
+    }))
+    .sort((a, b) => b.likedAt - a.likedAt)
+  writeLikedTracks(normalized)
+  try {
+    sessionStorage.removeItem('azuri_home_recs_cache')
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Toggle local otimista. Quando autenticado, dispara sync Appwrite em background
+ * via likedTracksService (import dinâmico evita ciclo).
+ */
 export function toggleLikedTrack(
   trackOrId: string | LibraryTrack | Record<string, unknown>,
 ): boolean {
@@ -393,74 +421,193 @@ export function toggleLikedTrack(
       : normalizeTrack(trackOrId)
 
   const existingIndex = tracks.findIndex((item) => item.id === normalized.id)
+  let liked: boolean
+  let entry: LikedTrackEntry
+
   if (existingIndex >= 0) {
+    entry = tracks[existingIndex]
     const next = [...tracks]
     next.splice(existingIndex, 1)
     writeLikedTracks(next)
-    // Curtir/descurtir invalida recomendações da Home (evita import circular)
-    try {
-      sessionStorage.removeItem('azuri_home_recs_cache')
-    } catch {
-      // ignore
-    }
-    return false
+    liked = false
+  } else {
+    entry = { ...normalized, likedAt: Date.now() }
+    writeLikedTracks([entry, ...tracks])
+    liked = true
   }
 
-  writeLikedTracks([{ ...normalized, likedAt: Date.now() }, ...tracks])
   try {
     sessionStorage.removeItem('azuri_home_recs_cache')
   } catch {
     // ignore
   }
-  return true
+
+  void import('./likedTracksService')
+    .then((mod) => mod.persistLikedTrackChange(entry, liked))
+    .catch(() => undefined)
+
+  return liked
 }
 
-function readFollowingArtists(): FollowingArtist[] {
+function followedArtistsStorageKey(userId?: string | null): string {
+  const id = (userId?.trim() || resolvePlaylistUserId()).trim() || 'guest'
+  return `${FOLLOWED_ARTISTS_KEY_PREFIX}${id}`
+}
+
+function normalizeFollowingArtist(item: FollowingArtist): FollowingArtist {
+  const genres = Array.isArray(item.genres)
+    ? item.genres
+        .map((genre) => (typeof genre === 'string' ? genre.trim() : ''))
+        .filter(Boolean)
+    : undefined
+
+  return {
+    id: String(item.id).trim(),
+    name: String(item.name ?? 'Artista').trim() || 'Artista',
+    imageUrl:
+      typeof item.imageUrl === 'string' && item.imageUrl.trim()
+        ? item.imageUrl.trim()
+        : undefined,
+    genres: genres && genres.length > 0 ? genres : undefined,
+    followedAt:
+      typeof item.followedAt === 'number' && Number.isFinite(item.followedAt)
+        ? item.followedAt
+        : undefined,
+  }
+}
+
+function isFollowingArtistEntry(value: unknown): value is FollowingArtist {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Partial<FollowingArtist>
+  return typeof item.id === 'string' && typeof item.name === 'string'
+}
+
+function parseFollowingArtistsRaw(raw: string | null): FollowingArtist[] {
+  if (!raw) return []
   try {
-    const raw = localStorage.getItem(FOLLOWING_ARTISTS_KEY)
-    if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (item): item is FollowingArtist =>
-        !!item &&
-        typeof item === 'object' &&
-        typeof (item as FollowingArtist).id === 'string' &&
-        typeof (item as FollowingArtist).name === 'string',
-    )
+    return parsed
+      .filter(isFollowingArtistEntry)
+      .map((item) => normalizeFollowingArtist(item))
+      .filter((item) => item.id.length > 0)
   } catch {
     return []
   }
 }
 
-function writeFollowingArtists(artists: FollowingArtist[]) {
-  localStorage.setItem(FOLLOWING_ARTISTS_KEY, JSON.stringify(artists))
+function migrateLegacyFollowingArtists(userId?: string | null): FollowingArtist[] {
+  const legacy = parseFollowingArtistsRaw(
+    localStorage.getItem(FOLLOWING_ARTISTS_KEY),
+  )
+  if (legacy.length === 0) return []
+
+  const key = followedArtistsStorageKey(userId)
+  const existing = parseFollowingArtistsRaw(localStorage.getItem(key))
+  if (existing.length === 0) {
+    localStorage.setItem(key, JSON.stringify(legacy))
+  }
+  try {
+    localStorage.removeItem(FOLLOWING_ARTISTS_KEY)
+  } catch {
+    // ignore
+  }
+  return existing.length > 0 ? existing : legacy
+}
+
+function readFollowingArtists(userId?: string | null): FollowingArtist[] {
+  try {
+    const key = followedArtistsStorageKey(userId)
+    const current = parseFollowingArtistsRaw(localStorage.getItem(key))
+    if (current.length > 0) return current
+    return migrateLegacyFollowingArtists(userId)
+  } catch {
+    return []
+  }
+}
+
+function writeFollowingArtists(
+  artists: FollowingArtist[],
+  userId?: string | null,
+) {
+  const normalized = artists
+    .map((artist) => normalizeFollowingArtist(artist))
+    .filter((artist) => artist.id.length > 0)
+    .sort((a, b) => (b.followedAt ?? 0) - (a.followedAt ?? 0))
+  localStorage.setItem(
+    followedArtistsStorageKey(userId),
+    JSON.stringify(normalized),
+  )
   emitLibraryUpdated()
 }
 
-export function getFollowingArtists(): FollowingArtist[] {
-  return readFollowingArtists().map((artist) => ({ ...artist }))
+export function getFollowingArtists(userId?: string | null): FollowingArtist[] {
+  return readFollowingArtists(userId).map((artist) => ({
+    ...artist,
+    genres: artist.genres ? [...artist.genres] : undefined,
+  }))
 }
 
-export function getFollowingArtistIds(): string[] {
-  return getFollowingArtists().map((artist) => artist.id)
+export function getFollowingArtistIds(userId?: string | null): string[] {
+  return getFollowingArtists(userId).map((artist) => artist.id)
 }
 
-export function isFollowingArtist(artistId: string): boolean {
-  return getFollowingArtistIds().includes(artistId)
+export function isFollowingArtist(
+  artistId: string,
+  userId?: string | null,
+): boolean {
+  return getFollowingArtistIds(userId).includes(artistId)
 }
 
+/** Substitui a lista local (ex.: sync Appwrite) e notifica a UI. */
+export function replaceFollowingArtists(
+  artists: FollowingArtist[],
+  userId?: string | null,
+): void {
+  writeFollowingArtists(artists, userId)
+  try {
+    sessionStorage.removeItem('azuri_home_recs_cache')
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Toggle local otimista. Quando autenticado, dispara sync Appwrite em background
+ * via followedArtistsService (import dinâmico evita ciclo).
+ */
 export function toggleFollowArtist(artist: FollowingArtist): boolean {
   const artists = readFollowingArtists()
   const index = artists.findIndex((item) => item.id === artist.id)
+  let following: boolean
+  let entry: FollowingArtist
+
   if (index >= 0) {
+    entry = artists[index]
     const next = [...artists]
     next.splice(index, 1)
     writeFollowingArtists(next)
-    return false
+    following = false
+  } else {
+    entry = normalizeFollowingArtist({
+      ...artist,
+      followedAt: artist.followedAt ?? Date.now(),
+    })
+    writeFollowingArtists([entry, ...artists])
+    following = true
   }
-  writeFollowingArtists([artist, ...artists])
-  return true
+
+  try {
+    sessionStorage.removeItem('azuri_home_recs_cache')
+  } catch {
+    // ignore
+  }
+
+  void import('./followedArtistsService')
+    .then((mod) => mod.persistFollowedArtistChange(entry, following))
+    .catch(() => undefined)
+
+  return following
 }
 
 function isRecentPlayItem(value: unknown): value is RecentPlayItem {
@@ -546,9 +693,17 @@ const LIBRARY_STORAGE_KEYS = new Set([
   RECENT_PLAYS_KEY,
 ])
 
+function isLibraryStorageKey(key: string | null): boolean {
+  if (!key) return false
+  if (LIBRARY_STORAGE_KEYS.has(key)) return true
+  if (key.startsWith(PLAYLISTS_KEY_PREFIX)) return true
+  if (key.startsWith(FOLLOWED_ARTISTS_KEY_PREFIX)) return true
+  return false
+}
+
 export function subscribeLibraryUpdates(listener: () => void): () => void {
   const onStorage = (event: StorageEvent) => {
-    if (event.key && LIBRARY_STORAGE_KEYS.has(event.key)) {
+    if (isLibraryStorageKey(event.key)) {
       listener()
     }
   }
