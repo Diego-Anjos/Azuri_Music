@@ -4,24 +4,30 @@ export type LyricsSearchVariant = {
   query: string
 }
 
-/** Remove tags de produção, feat., remasters, sped/slowed e trechos entre ()/[]. */
+/**
+ * Remove tags de produção / MV — NUNCA trunca palavras do título.
+ * CORE//UNBREAKABLE → CORE UNBREAKABLE (nome integral).
+ */
 export function cleanLyricsTitle(rawTitle: string): string {
   return rawTitle
-    .replace(/[\/|｜]/g, ' ')
+    .replace(/\/\/+/g, ' ')
+    .replace(/[\/|｜]+/g, ' ')
+    .replace(/【[^】]*】/g, ' ')
     .replace(
       /\s*[([{]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+[^)\]}]*[)\]}]?/gi,
       ' ',
     )
     .replace(
-      /\s*[([{][^)\]}]*(official|audio|video|lyric|visuali[sz]er|remaster(?:ed)?|radio edit|explicit|clean|sped\s*up|slowed(?:\s*\+?\s*reverb)?|nightcore|instrumental)[^)\]}]*[)\]}]/gi,
+      /\s*[([{][^)\]}]*(official|audio|video|lyric|visuali[sz]er|remaster(?:ed)?|radio edit|explicit|clean|mv|sped\s*up|slowed(?:\s*\+?\s*reverb)?|nightcore|instrumental)[^)\]}]*[)\]}]/gi,
       ' ',
     )
     .replace(
-      /\s*[-–—]\s*(remaster(?:ed)?|single|official|lyric|audio|video|sped\s*up|slowed|radio edit).*$/i,
-      '',
+      /\s*[-–—]\s*(remaster(?:ed)?|single|official|lyric|audio|video|mv|sped\s*up|slowed|radio edit).*$/i,
+      ' ',
     )
-    .replace(/[([{][^)\]}]*[)\]}]/g, ' ')
-    .replace(/[([{}\])]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
     .replace(/[^\p{L}\p{N}\s'.&+-]/gu, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim()
@@ -42,7 +48,14 @@ export function cleanLyricsArtist(rawArtist: string): string {
       .split(/\s*(?:,|&| feat\.?| ft\.?| featuring|\sx\s|\sX\s)\s+/i)[0]
       ?.trim() || withoutTags
 
-  return primary.replace(/[^\p{L}\p{N}\s'.&+-]/gu, ' ').replace(/\s{2,}/g, ' ').trim()
+  return primary
+    .replace(
+      /\s*[-–—]?\s*\b(topic|official|vevo|records|music|channel)\b.*$/i,
+      '',
+    )
+    .replace(/[^\p{L}\p{N}\s'.&+-]/gu, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
 }
 
 function variantKey(title: string, artist: string): string {
@@ -74,33 +87,45 @@ export function buildSearchVariants(
     })
   }
 
+  const originalTitle = rawTitle.trim()
   const titleFull = cleanLyricsTitle(rawTitle)
   const artistPrimary = cleanLyricsArtist(rawArtist)
-  const titleFirstSegment = cleanLyricsTitle(
-    (rawTitle.split(/[\/|｜]/)[0] ?? rawTitle).trim(),
-  )
+  // NÃO usar só o segmento antes de // (ex.: "CORE" de CORE//UNBREAKABLE) —
+  // isso gera falso negativo / match errado. Título integral sempre.
+
+  // Genius: título original primeiro (CORE//UNBREAKABLE), depois limpo
+  if (
+    originalTitle &&
+    originalTitle.toLowerCase() !== titleFull.toLowerCase()
+  ) {
+    push(originalTitle, artistPrimary)
+  }
 
   // Mais específico → mais amplo
   push(titleFull, artistPrimary)
-  if (titleFirstSegment !== titleFull) {
-    push(titleFirstSegment, artistPrimary)
-  }
 
   // Artista bruto limpo só de hashtags (pode ajudar Genius/SoundCloud)
   const artistLoose = rawArtist.replace(/#\w+/g, ' ').replace(/\s{2,}/g, ' ').trim()
   if (artistLoose && artistLoose.toLowerCase() !== artistPrimary.toLowerCase()) {
+    if (
+      originalTitle &&
+      originalTitle.toLowerCase() !== titleFull.toLowerCase()
+    ) {
+      push(originalTitle, cleanLyricsArtist(artistLoose))
+    }
     push(titleFull, cleanLyricsArtist(artistLoose))
   }
 
   // Só título
   push(titleFull, '')
-  if (titleFirstSegment !== titleFull) {
-    push(titleFirstSegment, '')
-  }
 
-  // Fallback: títulos quase crus (só espaços normalizados) se limpeza esvaziou
+  // Fallback: barras → espaço sem truncar, se limpeza esvaziou
   if (variants.length === 0) {
-    const fallbackTitle = rawTitle.replace(/\s{2,}/g, ' ').trim()
+    const fallbackTitle = rawTitle
+      .replace(/\/\/+/g, ' ')
+      .replace(/[\/|｜]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
     const fallbackArtist = artistPrimary || rawArtist.trim()
     push(fallbackTitle, fallbackArtist)
     push(fallbackTitle, '')
@@ -141,7 +166,7 @@ export function durationClose(
   return Math.abs(candidateSec - targetSec) <= tolerance
 }
 
-/** Normaliza artista para comparação: minúsculas, sem acentos/feat/#tags. */
+/** Normaliza artista para comparação: minúsculas, sem acentos/feat/#tags/sufixos. */
 export function normalizeArtistForMatch(name: string): string {
   return name
     .normalize('NFD')
@@ -149,6 +174,11 @@ export function normalizeArtistForMatch(name: string): string {
     .toLowerCase()
     .replace(/#\w+/g, ' ')
     .replace(/\b(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\b/gi, ' ')
+    // Sufixos de canal/grupo (YouTube Topic, Official, VEVO, collectives)
+    .replace(
+      /\b(-?\s*)?(topic|official|vevo|records|music|channel|band|group|hololive|nijisanji)\b/gi,
+      ' ',
+    )
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -184,6 +214,7 @@ export function isArtistMatch(
 
 /**
  * Normalização estrita de título para match de letras:
+ * equaliza pontuação (//, /, -, :, colchetes) — CORE//UNBREAKABLE ≡ CORE UNBREAKABLE;
  * remove só tags técnicas (Official Audio, Visualizer, prod…);
  * mantém Pt. 2, Remix, anos e números relevantes.
  */
@@ -192,19 +223,20 @@ export function normalizeStrictTitle(raw: string): string {
     .normalize('NFD')
     .replace(/\p{M}/gu, '')
     .toLowerCase()
+    // Símbolos → espaço nos dois lados do match (esperado e Genius)
+    .replace(/\/\/+/g, ' ')
+    .replace(/[\/|｜]+/g, ' ')
+    .replace(/[-–—:_]+/g, ' ')
+    .replace(/[()[\]{}【】]/g, ' ')
     .replace(
-      /\s*[([{]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+[^)\]}]*[)\]}]?/gi,
+      /\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+.+$/gi,
       ' ',
     )
     .replace(
-      /\s*[([{][^)\]}]*(official(?:\s+(?:audio|video|music\s*video|lyric\s*video))?|lyrics?|audio|visuali[sz]er|topic|hd|4k|mv|explicit|clean|remaster(?:ed)?)[^)\]}]*[)\]}]/gi,
+      /\s+(official(?:\s+(?:audio|video|music\s*video|lyric\s*video))?|lyrics?|audio|visuali[sz]er|topic|hd|4k|mv|explicit|clean|remaster(?:ed)?)\b.*$/gi,
       ' ',
     )
-    .replace(
-      /\s*[-–—]\s*(official(?:\s+\w+)?|lyric(?:s)?|audio|video|visuali[sz]er).*$/i,
-      '',
-    )
-    .replace(/[^\p{L}\p{N}\s'.&+-]/gu, ' ')
+    .replace(/[^\p{L}\p{N}\s'.&+]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 }

@@ -118,11 +118,169 @@ function MusicPlayerInner({
     toggle: toggleExternalPip,
   } = useExternalPiP()
   const playerRef = useRef<ReactPlayer | null>(null)
+  /** Serializa play/pause entre troca de faixa e o efeito de isPlaying. */
+  const playRequestIdRef = useRef(0)
+  const isLoadingTrackRef = useRef(false)
+  const abortRetryTimeoutRef = useRef<number | null>(null)
   const safeVolume = clampVolume(volume)
   const previousVolumeRef = useRef(safeVolume > 0 ? safeVolume : 0.7)
   const [liked, setLiked] = useState(false)
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() =>
     getAudioSettings(),
+  )
+
+  const clearAbortRetry = useCallback(() => {
+    if (abortRetryTimeoutRef.current != null) {
+      window.clearTimeout(abortRetryTimeoutRef.current)
+      abortRetryTimeoutRef.current = null
+    }
+  }, [])
+
+  const waitForAudioCanPlay = useCallback((audio: HTMLAudioElement) => {
+    if (audio.readyState >= 2) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        audio.removeEventListener('canplay', finish)
+        resolve()
+      }
+      audio.addEventListener('canplay', finish, { once: true })
+    })
+  }, [])
+
+  const prepareAudioOutput = useCallback((audio: HTMLAudioElement) => {
+    const vol = clampVolume(usePlayerStore.getState().volume)
+    try {
+      audio.volume = vol
+    } catch {
+      audio.volume = clampVolume(0.5)
+    }
+    // Sem mute residual do clipe — volume 0 silencia via volume, não muted preso
+    audio.muted = false
+    if (vol <= 0) audio.muted = true
+  }, [])
+
+  const tryPlayAudio = useCallback(
+    async (audio: HTMLAudioElement, requestId: number) => {
+      if (requestId !== playRequestIdRef.current) return
+      if (usePlayerStore.getState().isVideoMode) return
+
+      const wantsPlay = usePlayerStore.getState().isPlaying
+      if (!wantsPlay) {
+        isLoadingTrackRef.current = false
+        return
+      }
+
+      const src = audio.currentSrc || audio.src
+      if (!src) {
+        isLoadingTrackRef.current = false
+        return
+      }
+
+      // Resume síncrono antes de qualquer await (mantém token de gesto quando houver)
+      void resumeAudioContext()
+      prepareAudioOutput(audio)
+
+      if (requestId !== playRequestIdRef.current) return
+      if (!usePlayerStore.getState().isPlaying) {
+        isLoadingTrackRef.current = false
+        return
+      }
+      if (usePlayerStore.getState().isVideoMode) return
+
+      try {
+        prepareAudioOutput(audio)
+        await audio.play()
+        if (requestId === playRequestIdRef.current) {
+          isLoadingTrackRef.current = false
+        }
+      } catch (error) {
+        const name =
+          error && typeof error === 'object' && 'name' in error
+            ? String((error as { name: unknown }).name)
+            : 'Error'
+
+        // AbortError: pause() interrompeu play() — tenta de novo se ainda devemos tocar
+        if (
+          name === 'AbortError' &&
+          usePlayerStore.getState().isPlaying &&
+          (audio.currentSrc || audio.src)
+        ) {
+          clearAbortRetry()
+          isLoadingTrackRef.current = true
+          const retry = async () => {
+            if (requestId !== playRequestIdRef.current) return
+            if (!usePlayerStore.getState().isPlaying) {
+              isLoadingTrackRef.current = false
+              return
+            }
+            if (usePlayerStore.getState().isVideoMode) return
+            try {
+              if (audio.readyState < 2) {
+                await waitForAudioCanPlay(audio)
+              }
+              if (requestId !== playRequestIdRef.current) return
+              if (!usePlayerStore.getState().isPlaying) {
+                isLoadingTrackRef.current = false
+                return
+              }
+              void resumeAudioContext()
+              prepareAudioOutput(audio)
+              await audio.play()
+              if (requestId === playRequestIdRef.current) {
+                isLoadingTrackRef.current = false
+              }
+            } catch (retryError) {
+              const retryName =
+                retryError &&
+                typeof retryError === 'object' &&
+                'name' in retryError
+                  ? String((retryError as { name: unknown }).name)
+                  : 'Error'
+              if (retryName === 'AbortError') {
+                // Mantém loading; outra tentativa pode ser agendada pelo efeito
+                return
+              }
+              console.error(
+                `[Azuri] audio.play() retry falhou (${retryName}):`,
+                retryError,
+              )
+              isLoadingTrackRef.current = false
+              if (usePlayerStore.getState().isPlaying) {
+                usePlayerStore.setState({ isPlaying: false })
+              }
+            }
+          }
+
+          const onCanPlay = () => {
+            audio.removeEventListener('canplay', onCanPlay)
+            void retry()
+          }
+          audio.addEventListener('canplay', onCanPlay, { once: true })
+          abortRetryTimeoutRef.current = window.setTimeout(() => {
+            audio.removeEventListener('canplay', onCanPlay)
+            void retry()
+          }, 120)
+          return
+        }
+
+        console.error(
+          `[Azuri] audio.play() falhou (${name}):`,
+          error,
+          { src: audio.currentSrc || audio.src || localAudioUrl },
+        )
+        isLoadingTrackRef.current = false
+        if (usePlayerStore.getState().isPlaying) {
+          usePlayerStore.setState({ isPlaying: false })
+        }
+      }
+    },
+    [
+      clearAbortRetry,
+      localAudioUrl,
+      prepareAudioOutput,
+      resumeAudioContext,
+      waitForAudioCanPlay,
+    ],
   )
 
   useEffect(() => {
@@ -220,6 +378,63 @@ function MusicPlayerInner({
     clearSeekRequest()
   }, [seekRequest, clearSeekRequest, usingLocalAudio, isVideoMode])
 
+  // Troca de faixa: pause/reset → espera canplay → play (sem corrida com isPlaying)
+  useEffect(() => {
+    const audio = audioRef.current
+    playRequestIdRef.current += 1
+    const requestId = playRequestIdRef.current
+    clearAbortRetry()
+
+    if (!audio || !localAudioUrl || !currentTrack || isVideoMode) {
+      isLoadingTrackRef.current = false
+      return
+    }
+
+    isLoadingTrackRef.current = true
+
+    try {
+      audio.pause()
+      audio.currentTime = 0
+    } catch {
+      // ignore reset race
+    }
+
+    // Garante src da URL resolvida (mode: audio) se o React ainda não aplicou
+    const attrSrc = audio.getAttribute('src') || ''
+    if (attrSrc !== localAudioUrl && audio.currentSrc !== localAudioUrl) {
+      audio.src = localAudioUrl
+    }
+
+    let cancelled = false
+
+    void (async () => {
+      try {
+        await waitForAudioCanPlay(audio)
+        if (cancelled || requestId !== playRequestIdRef.current) return
+        if (!usePlayerStore.getState().isPlaying) {
+          isLoadingTrackRef.current = false
+          return
+        }
+        await tryPlayAudio(audio, requestId)
+      } catch {
+        if (requestId === playRequestIdRef.current) {
+          isLoadingTrackRef.current = false
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [
+    currentTrack?.id,
+    localAudioUrl,
+    isVideoMode,
+    clearAbortRetry,
+    tryPlayAudio,
+    waitForAudioCanPlay,
+  ])
+
   useEffect(() => {
     const audio = audioRef.current
     if (!audio || !usingLocalAudio) return
@@ -238,27 +453,15 @@ function MusicPlayerInner({
       return
     }
 
-    // muted=false sempre que houver volume > 0 (evita mute preso após restore)
-    audio.muted = clamped === 0 || safeVolume === 0
+    // Saída limpa: sem mute residual; volume 0 silencia via volume
+    audio.muted = false
+    if (clamped === 0 || safeVolume === 0) audio.muted = true
+
+    // Enquanto o stream da faixa nova carrega, não chamar play()/pause() aqui
+    if (isLoadingTrackRef.current) return
 
     if (isPlaying) {
-      void (async () => {
-        await resumeAudioContext()
-        try {
-          await audio.play()
-        } catch (error) {
-          const name =
-            error && typeof error === 'object' && 'name' in error
-              ? String((error as { name: unknown }).name)
-              : 'Error'
-          console.error(
-            `[Azuri] audio.play() falhou (${name}):`,
-            error,
-            { src: audio.currentSrc || audio.src || localAudioUrl },
-          )
-          usePlayerStore.setState({ isPlaying: false })
-        }
-      })()
+      void tryPlayAudio(audio, playRequestIdRef.current)
     } else {
       audio.pause()
     }
@@ -268,9 +471,12 @@ function MusicPlayerInner({
     effectiveVolume,
     safeVolume,
     usingLocalAudio,
-    localAudioUrl,
-    resumeAudioContext,
+    tryPlayAudio,
   ])
+
+  useEffect(() => {
+    return () => clearAbortRetry()
+  }, [clearAbortRetry])
 
   const toggleMute = useCallback(() => {
     const current = clampVolume(usePlayerStore.getState().volume)
@@ -394,9 +600,9 @@ function MusicPlayerInner({
     seekTo(ratio)
   }
 
-  async function handleTogglePlay() {
-    // Gesture do usuário: libera AudioContext suspenso antes do play
-    await resumeAudioContext()
+  function handleTogglePlay() {
+    // Gesture: resume síncrono (sem await) para não perder o token do browser
+    void resumeAudioContext()
     togglePlay()
   }
 
@@ -425,12 +631,33 @@ function MusicPlayerInner({
           const el = event.currentTarget
           if (Number.isFinite(el.duration)) setDuration(el.duration)
         }}
+        onPlaying={() => {
+          if (!usingLocalAudio || isVideoMode) return
+          isLoadingTrackRef.current = false
+          if (!usePlayerStore.getState().isPlaying) {
+            usePlayerStore.setState({ isPlaying: true })
+          }
+        }}
+        onPause={() => {
+          if (!usingLocalAudio || isVideoMode) return
+          // Pause intencional durante carga/retry — não trava o botão em Pause
+          if (isLoadingTrackRef.current) return
+          if (usePlayerStore.getState().isPlaying) {
+            usePlayerStore.setState({ isPlaying: false })
+          }
+        }}
         onEnded={() => {
           if (!usingLocalAudio || isVideoMode) return
+          isLoadingTrackRef.current = false
+          usePlayerStore.setState({ isPlaying: false })
           void handleNextTrack()
         }}
         onError={() => {
           if (!usingLocalAudio || isVideoMode) return
+          isLoadingTrackRef.current = false
+          if (usePlayerStore.getState().isPlaying) {
+            usePlayerStore.setState({ isPlaying: false })
+          }
           void handleAudioError()
         }}
       />
@@ -924,7 +1151,10 @@ function MusicPlayerInner({
             type="button"
             title="Configurações de áudio"
             aria-label={`Qualidade: ${qualityBadge}. Abrir configurações`}
-            onClick={() => navigate('/settings')}
+            onClick={() => {
+              void resumeAudioContext()
+              navigate('/settings')
+            }}
             className="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-cyan-300 transition-colors hover:border-cyan-400/60 hover:bg-cyan-500/20 hover:text-cyan-200"
           >
             {qualityBadge}

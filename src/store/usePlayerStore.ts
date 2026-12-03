@@ -18,12 +18,25 @@ import {
   type VideoKind,
 } from '../services/videoService'
 import {
+  audioContextRef,
+  unlockAudioContext,
+} from '../services/audioEngine'
+import {
   beginPlayRequest,
   getPlaybackAudioElement,
   getStreamAbortSignal,
   isPlayRequestCurrent,
   resetNativeAudioElement,
 } from '../services/playbackGuard'
+
+/** Resume síncrono no gesto — antes de qualquer await de stream/DB. */
+function resumeAudioContextSync() {
+  if (audioContextRef.current?.state === 'suspended') {
+    void audioContextRef.current.resume()
+  }
+  // Se o <audio> já está montado, cria/conecta o grafo sob o mesmo gesto
+  unlockAudioContext(getPlaybackAudioElement())
+}
 
 export type VideoDisplayMode = 'stage' | 'split-lyrics' | 'pip'
 export type RepeatMode = 'off' | 'all'
@@ -376,6 +389,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     }
   },
   setVideoMode: async (enabled) => {
+    // Gesto do usuário (abrir/fechar equalizador de clipe / Fechar Vídeo)
+    resumeAudioContextSync()
+
     const state = get()
     if (enabled === state.isVideoMode) {
       if (enabled && !state.currentVideoId) {
@@ -403,7 +419,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         } catch {
           // ignore seek race
         }
-        audio.muted = volume <= 0
+        const safeVol = clampVolume(volume)
+        audio.volume = safeVol
+        audio.muted = false
+        if (safeVol <= 0) audio.muted = true
         if (isPlaying) {
           void audio.play().catch(() => undefined)
         }
@@ -442,7 +461,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       // Sem clipe: volta ao áudio sem perder posição
       set({ isVideoMode: false, isLoadingVideo: false })
       if (audio) {
-        audio.muted = state.volume <= 0
+        const safeVol = clampVolume(state.volume)
+        audio.volume = safeVol
+        audio.muted = false
+        if (safeVol <= 0) audio.muted = true
         if (state.isPlaying) {
           void audio.play().catch(() => undefined)
         }
@@ -491,6 +513,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     })
   },
   playTrack: async (track, newQueue) => {
+    // Primeira linha: resume síncrono — não perde o token de gesto do browser
+    resumeAudioContextSync()
+
     const { currentTrack } = get()
     const skipHistory = suppressHistoryPush
     suppressHistoryPush = false
@@ -506,6 +531,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
 
+    // Nova música fora do modal de vídeo → desativa modo vídeo e devolve áudio ao <audio>
     const nextState: Partial<PlayerState> = {
       currentTrack: track,
       youtubeVideoId: null,
@@ -515,6 +541,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       progress: 0,
       duration: 0,
       seekRequest: null,
+      isVideoMode: false,
+      videoDisplayMode: 'stage',
       currentVideoId: null,
       isLoadingVideo: false,
       isOfficialClip: true,
@@ -534,10 +562,6 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // Stream primeiro — histórico/Appwrite nunca bloqueiam audio.play()
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(track, requestId)
-
-    if (get().isVideoMode && isPlayRequestCurrent(requestId)) {
-      void get().resolveCurrentVideo()
-    }
 
     // Fire-and-forget: localStorage + Appwrite em microtask (não atrasa o play)
     queueMicrotask(() => {
@@ -621,7 +645,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const stationQueue = [track, ...relatedPlayerTracks]
     await get().playTrack(track, stationQueue)
   },
-  togglePlay: () => set((state) => ({ isPlaying: !state.isPlaying })),
+  togglePlay: () => {
+    // Primeira linha: resume síncrono no gesto do usuário
+    resumeAudioContextSync()
+    set((state) => ({ isPlaying: !state.isPlaying }))
+  },
   stopPlayback: () => {
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
@@ -766,8 +794,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     pushToPlayHistory(currentTrack)
 
+    resumeAudioContextSync()
+
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
+
+    const stayInVideo = get().isVideoMode
 
     set({
       currentTrack: nextTrack,
@@ -778,7 +810,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       progress: 0,
       duration: 0,
       currentVideoId: null,
-      isLoadingVideo: false,
+      isLoadingVideo: stayInVideo,
       isOfficialClip: true,
       videoKind: 'official_clip',
       videoAlternatives: [],
@@ -790,7 +822,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(nextTrack, requestId)
 
-    if (get().isVideoMode && isPlayRequestCurrent(requestId)) {
+    if (stayInVideo && isPlayRequestCurrent(requestId)) {
       void get().resolveCurrentVideo()
     }
 

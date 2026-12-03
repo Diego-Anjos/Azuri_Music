@@ -1,7 +1,45 @@
-const LYRICS_API = 'http://localhost:3001/api/lyrics'
-const LYRICS_SEARCH_API = 'http://localhost:3001/api/lyrics/search'
-const LYRICS_CANDIDATE_API = 'http://localhost:3001/api/lyrics/candidate'
-const LYRICS_AI_SYNC_API = 'http://localhost:3001/api/lyrics/ai-sync'
+/** Backend Express (:3001). Preferir VITE_API_URL; fallback localhost. */
+const API_BASE = String(
+  import.meta.env.VITE_API_URL || 'http://localhost:3001',
+).replace(/\/$/, '')
+const LYRICS_API = `${API_BASE}/api/lyrics`
+const LYRICS_SEARCH_API = `${API_BASE}/api/lyrics/search`
+const LYRICS_CANDIDATE_API = `${API_BASE}/api/lyrics/candidate`
+const LYRICS_AI_SYNC_API = `${API_BASE}/api/lyrics/ai-sync`
+
+function lyricsDebug(step: string, status: string, detail?: unknown) {
+  if (detail !== undefined) {
+    console.debug('[Azuri Lyrics]', step, status, detail)
+  } else {
+    console.debug('[Azuri Lyrics]', step, status)
+  }
+}
+
+function lyricsWarn(step: string, error: unknown) {
+  console.warn('[Azuri Lyrics]', step, error)
+}
+
+/** Valida HTTP OK + JSON antes de parsear — evita HTML do Vite virar erro silencioso. */
+async function readJsonIfOk<T>(
+  res: Response,
+  step: string,
+): Promise<T | null> {
+  const contentType = res.headers.get('content-type') || ''
+  if (!res.ok) {
+    lyricsWarn(step, `HTTP ${res.status}`)
+    return null
+  }
+  if (!contentType.includes('application/json')) {
+    lyricsWarn(step, `content-type inválido: ${contentType || '(vazio)'}`)
+    return null
+  }
+  try {
+    return (await res.json()) as T
+  } catch (err) {
+    lyricsWarn(step, err)
+    return null
+  }
+}
 
 export type LyricLine = {
   time: number
@@ -30,6 +68,28 @@ export type LyricsResult = {
     | string
 }
 
+export type GeminiSyncOutcome =
+  | { status: 'ok'; lyrics: LyricsResult }
+  | { status: 'mismatch'; reason?: string }
+  | { status: 'failed'; reason?: string }
+  | { status: 'aborted' }
+
+/** Deduplicação em voo: player + Clipe + Letra compartilham a mesma Promise. */
+const inFlightRequests = new Map<string, Promise<LyricsResult | null>>()
+/** Deduplicação AI-Sync: remount Clipe↔Letra não dispara POST duplicado. */
+const inFlightAiSync = new Map<string, Promise<GeminiSyncOutcome>>()
+
+/** Timeout interno do POST /api/lyrics/ai-sync (não herda AbortSignal do React). */
+const AI_SYNC_TIMEOUT_MS = 40_000
+
+function buildInFlightKey(
+  trackId: string,
+  cleanTitle: string,
+  cleanArtist: string,
+): string {
+  return `${trackId}:${cleanTitle}:${cleanArtist}`
+}
+
 export type LyricsSearchCandidate = {
   id: string
   title: string
@@ -48,6 +108,9 @@ type BackendLyricsPayload = {
   cleanedTitle?: string
   cleanedArtist?: string
   error?: string
+  /** true = timestamps proporcionais / precisam de AI-Sync */
+  isEstimated?: boolean
+  needsGeminiSync?: boolean
 }
 
 type CachedLyricsPayload = {
@@ -67,48 +130,133 @@ function customLrcKey(trackId: string) {
 }
 
 function lyricsCacheKey(trackId: string) {
-  return `azuri_lyrics_v4_${trackId}`
+  return `azuri_lyrics_v6_${trackId}`
 }
 
-/** Remove caches legados (traduções intercaladas / match frouxo v1–v3). */
+/** Remove caches legados (v1–v5 / not_found persistido / match frouxo). */
 function clearLegacyLyricsCache(trackId: string) {
   try {
     localStorage.removeItem(`azuri_lyrics_cache_${trackId}`)
     localStorage.removeItem(`azuri_lyrics_v2_${trackId}`)
     localStorage.removeItem(`azuri_lyrics_v3_${trackId}`)
+    localStorage.removeItem(`azuri_lyrics_v4_${trackId}`)
+    localStorage.removeItem(`azuri_lyrics_v5_${trackId}`)
     localStorage.removeItem(`azuri_lyrics_${trackId}`)
   } catch {
     /* ignore */
   }
 }
 
-/** Remove (feat. …), (prod. …), [Official Audio], barras, etc. para melhorar o match. */
+/**
+ * Normaliza título para busca — NUNCA trunca palavras.
+ * CORE//UNBREAKABLE → CORE UNBREAKABLE (preserva o nome inteiro).
+ */
 export function cleanTrackTitle(title: string): string {
   return title
-    .replace(/[\/|｜]/g, ' ')
+    // Barras (//, /, ｜, |) → espaço; não cortar o restante do título
+    .replace(/\/\/+/g, ' ')
+    .replace(/[\/|｜]+/g, ' ')
+    .replace(/【[^】]*】/g, ' ')
     .replace(
       /\s*[\(\[]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by)\s+[^\)\]]*[\)\]]?/gi,
-      '',
+      ' ',
     )
     .replace(
-      /\s*[\(\[][^\)\]]*(official|audio|video|lyric|visuali[sz]er|remaster(?:ed)?|radio edit|explicit|clean)[^\)\]]*[\)\]]/gi,
-      '',
+      /\s*[\(\[][^\)\]]*(official|audio|video|lyric|visuali[sz]er|remaster(?:ed)?|radio edit|explicit|clean|mv)[^\)\]]*[\)\]]/gi,
+      ' ',
     )
-    .replace(/\s*[-–—]\s*(official|lyric|audio|video).*$/i, '')
-    .replace(/[\(\[\{][^\)\]\}]*[\)\]\}]/g, ' ')
-    .replace(/[\(\)\[\]\{\}]/g, ' ')
+    .replace(/\s*[-–—]\s*(official|lyric|audio|video|mv).*$/i, ' ')
+    // Só remove blocos entre colchetes/parênteses (tags), sem fatiar o nome
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim()
 }
 
-/** Extrai o artista principal (antes de feat./ft./&/,/x) e remove hashtags. */
+/** Extrai o artista principal (antes de feat./ft./&/,/x) e remove hashtags/sufixos. */
 export function primaryArtistName(artistName: string): string {
   const withoutTags = artistName.replace(/#\w+/g, ' ').replace(/\s{2,}/g, ' ').trim()
-  return (
+  const primary =
     withoutTags
       .split(/\s*(?:,|&| feat\.?| ft\.?| featuring|\sx\s|\sX\s)\s+/i)[0]
       ?.trim() || withoutTags
-  )
+  return primary
+    .replace(
+      /\s*[-–—]?\s*\b(topic|official|vevo|records|music|channel)\b.*$/i,
+      '',
+    )
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+export type NormalizedTrackQuery = {
+  titleExact: string
+  artistExact: string
+  title: string
+  artist: string
+}
+
+/**
+ * Normaliza título/artista para provedores (LRCLIB/Genius).
+ * titleExact = original (CORE//UNBREAKABLE) — Genius / backend.
+ * title = limpo (CORE UNBREAKABLE) — LRCLIB search/get.
+ */
+export function normalizeTrackQuery(
+  title: string,
+  artist: string,
+): NormalizedTrackQuery {
+  const titleExact = title.trim()
+  const artistExact = primaryArtistName(artist) || artist.trim()
+  const titleForProviders =
+    cleanTrackTitle(titleExact) ||
+    titleExact
+      .replace(/\/\/+/g, ' ')
+      .replace(/[\/|｜]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  return {
+    titleExact,
+    artistExact,
+    title: titleForProviders || titleExact,
+    artist: primaryArtistName(artistExact) || artistExact,
+  }
+}
+
+/** Chave estável da faixa para cache de sessão / dedupe de fetch. */
+export function buildLyricsTrackKey(
+  trackId: string,
+  title: string,
+  artist: string,
+): string {
+  const q = normalizeTrackQuery(title, artist)
+  return `${trackId}:${q.titleExact}:${q.artistExact}`
+}
+
+type SessionLyricsEntry = LyricsResult | 'not_found'
+
+/** Cache de sessão: evita re-loop de rede ao remountar Clipe ↔ Letras. */
+const lyricsSessionByTrackKey = new Map<string, SessionLyricsEntry>()
+
+export function peekLyricsSession(
+  trackKey: string,
+): SessionLyricsEntry | undefined {
+  return lyricsSessionByTrackKey.get(trackKey)
+}
+
+export function writeLyricsSession(
+  trackKey: string,
+  entry: SessionLyricsEntry,
+): void {
+  lyricsSessionByTrackKey.set(trackKey, entry)
+}
+
+export function clearLyricsSession(trackKey?: string): void {
+  if (trackKey) {
+    lyricsSessionByTrackKey.delete(trackKey)
+    return
+  }
+  lyricsSessionByTrackKey.clear()
 }
 
 /** Converte LRC `[mm:ss.xx] texto` em linhas com tempo em segundos. */
@@ -724,12 +872,41 @@ function syncedFromLrc(
   }
 }
 
+/** Cache AI incompleto: menos linhas que o plain ou timestamps comprimidos cedo demais. */
+export function isAiSyncCoverageStale(
+  result: LyricsResult | null,
+  durationSec?: number,
+): boolean {
+  if (!result?.isAiSynced || result.lines.length === 0) return false
+
+  const plainCount = result.plainText
+    ? result.plainText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean).length
+    : 0
+  if (plainCount > 0 && result.lines.length < plainCount) return true
+
+  const duration =
+    durationSec && durationSec > 0
+      ? durationSec
+      : 0
+  if (duration > 0) {
+    const lastTime = result.lines[result.lines.length - 1]?.time ?? 0
+    if (lastTime < duration * 0.75) return true
+  }
+
+  return false
+}
+
 function payloadToResult(
   payload: {
     syncedLyrics: string | null
     plainLyrics: string | null
     source: string
     isAiSynced?: boolean
+    isEstimated?: boolean
+    needsGeminiSync?: boolean
   },
   durationSec: number | undefined,
 ): LyricsResult | null {
@@ -741,14 +918,25 @@ function payloadToResult(
       payload.source || 'lrclib',
     )
     if (official) {
-      return {
+      // Backend marca isEstimated/needsGeminiSync em timestamps proporcionais (Etapa 1)
+      const estimatedFromBackend =
+        payload.isAiSynced !== true &&
+        (payload.isEstimated === true || payload.needsGeminiSync === true)
+      const result: LyricsResult = {
         ...official,
-        isEstimated: payload.isAiSynced ? false : official.isEstimated,
+        isEstimated: payload.isAiSynced
+          ? false
+          : estimatedFromBackend || official.isEstimated,
         isAiSynced: payload.isAiSynced === true,
         source: payload.isAiSynced
           ? payload.source || 'gemini'
           : official.source,
       }
+      // Cache AI truncado / comprimido → invalida para regenerar com Gemini
+      if (isAiSyncCoverageStale(result, durationSec)) {
+        return null
+      }
+      return result
     }
   }
 
@@ -863,11 +1051,15 @@ export function writeLyricsTiming(
   }
 }
 
-/** Limpa cache de letras (v4 + legado) para rebuscar/recalcular. */
-export function clearLyricsCache(trackId: string) {
+/** Limpa cache de letras (v6 + legado) para rebuscar/recalcular. */
+export function clearLyricsCache(trackId: string, trackKey?: string) {
   try {
     localStorage.removeItem(lyricsCacheKey(trackId))
     clearLegacyLyricsCache(trackId)
+    if (trackKey) {
+      localStorage.removeItem(`azuri_lyrics_${trackKey}`)
+      clearLyricsSession(trackKey)
+    }
   } catch {
     /* ignore */
   }
@@ -984,11 +1176,14 @@ function persistAndConvert(
   }
 
   const source = data.source || 'backend'
-  writeLyricsCache(trackId, {
-    syncedLyrics: data.syncedLyrics,
-    plainLyrics: data.plainLyrics,
-    source,
-  })
+  // Não cachear LRC proporcional da Etapa 1 como se fosse sync definitivo
+  if (!data.isEstimated && !data.needsGeminiSync) {
+    writeLyricsCache(trackId, {
+      syncedLyrics: data.syncedLyrics,
+      plainLyrics: data.plainLyrics,
+      source,
+    })
+  }
 
   // plainLyrics → generateSmartSync automático (Genius / ovh / lrclib plain)
   return payloadToResult(
@@ -996,9 +1191,379 @@ function persistAndConvert(
       syncedLyrics: data.syncedLyrics,
       plainLyrics: data.plainLyrics,
       source,
+      isEstimated: data.isEstimated,
+      needsGeminiSync: data.needsGeminiSync,
     },
     durationSec,
   )
+}
+
+const LRCLIB_HEADERS = {
+  'Lrclib-Client': 'AzuriMusic/1.0 (https://github.com/azuri-music)',
+} as const
+
+const LRCLIB_TIMEOUT_MS = 8_000
+/**
+ * Backend /api/lyrics: Genius + OVH, timestamps proporcionais instantâneos.
+ * AI-Sync com áudio fica em POST /api/lyrics/ai-sync (40s).
+ */
+const GENIUS_TIMEOUT_MS = 12_000
+
+type LrclibHit = {
+  id?: number | string
+  trackName?: string
+  name?: string
+  artistName?: string
+  duration?: number
+  syncedLyrics?: string | null
+  plainLyrics?: string | null
+}
+
+function lrclibHitToPayload(hit: LrclibHit): BackendLyricsPayload | null {
+  if (hit.syncedLyrics?.trim()) {
+    return {
+      syncedLyrics: hit.syncedLyrics.trim(),
+      plainLyrics: hit.plainLyrics?.trim() || null,
+      source: 'lrclib-synced',
+      found: true,
+    }
+  }
+  if (hit.plainLyrics?.trim()) {
+    return {
+      syncedLyrics: null,
+      plainLyrics: hit.plainLyrics.trim(),
+      source: 'lrclib',
+      found: true,
+    }
+  }
+  return null
+}
+
+/** Normaliza pontuação para comparar títulos LRCLIB (CORE//… ≡ CORE …). */
+function normalizeTitleForScore(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/\/\/+/g, ' ')
+    .replace(/[\/|｜]+/g, ' ')
+    .replace(/[-–—:_]+/g, ' ')
+    .replace(/[()[\]{}【】]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function scoreClientLrclibHit(
+  hit: LrclibHit,
+  title: string,
+  artist: string,
+): number {
+  // Normaliza // / - colchetes; também aceita "Artist - Title" no trackName
+  const rawHitTitle = hit.trackName || hit.name || ''
+  const hitTitle = normalizeTitleForScore(rawHitTitle)
+  const hitArtist = normalizeTitleForScore(hit.artistName || '')
+  const wantTitle = normalizeTitleForScore(title)
+  const wantArtist = normalizeTitleForScore(artist)
+  if (!hitTitle || !wantTitle) return -1
+
+  const titleTokens = wantTitle.split(/\s+/).filter(Boolean)
+  const titleContained =
+    hitTitle === wantTitle ||
+    hitTitle.includes(wantTitle) ||
+    wantTitle.includes(hitTitle) ||
+    titleTokens.every((token) => hitTitle.includes(token))
+
+  if (!titleContained) {
+    const hitTokens = new Set(hitTitle.split(/\s+/).filter(Boolean))
+    const overlap = titleTokens.filter((t) => hitTokens.has(t)).length
+    if (overlap === 0) return -1
+    // Exige maioria dos tokens do título
+    if (overlap / titleTokens.length < 0.6) return -1
+  }
+
+  const strongTitle =
+    hitTitle === wantTitle ||
+    (titleTokens.length > 0 && titleTokens.every((token) => hitTitle.includes(token)))
+  let score = strongTitle ? 5 : titleContained ? 4 : 2
+
+  if (wantArtist) {
+    const artistTokens = wantArtist
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !/^(topic|hololive|official|vevo)$/i.test(t))
+    // Aceita sufixos LRCLIB: "Koseki Bijou - Topic", "… hololive"
+    // e artista embutido no título ("Lil Wayne - Lollipop")
+    const artistOk =
+      hitArtist === wantArtist ||
+      hitArtist.includes(wantArtist) ||
+      wantArtist.includes(hitArtist) ||
+      hitTitle.includes(wantArtist) ||
+      artistTokens.every((token) => hitArtist.includes(token) || hitTitle.includes(token)) ||
+      artistTokens.some((token) => hitArtist.includes(token) || hitTitle.includes(token))
+
+    if (artistOk) {
+      score += hitArtist.includes(wantArtist) || wantArtist.includes(hitArtist) ? 3 : 1
+    } else if (strongTitle) {
+      // Título normalizado bateu — não rejeita por canal/grupo no artistName
+      score += 0.5
+    } else {
+      return -1
+    }
+  }
+
+  if (hit.syncedLyrics?.trim()) score += 0.5
+  return score
+}
+
+/**
+ * Timeout por etapa SEM herdar AbortSignal do React effect.
+ * Abort do parent (Strict Mode / duration flicker) NÃO pode matar a cascata
+ * get → search → backend a meio dos 404.
+ */
+async function fetchWithStepTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+}
+
+async function fetchFromLrclibProvider(
+  title: string,
+  artist: string,
+  durationSec: number | undefined,
+  _signal?: AbortSignal,
+): Promise<BackendLyricsPayload | null> {
+  const cleanTitle =
+    cleanTrackTitle(title) ||
+    title
+      .replace(/\/\/+/g, ' ')
+      .replace(/[\/|｜]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  const cleanArtist = primaryArtistName(artist) || artist.trim()
+
+  if (!cleanTitle) {
+    lyricsDebug('lrclib', 'skip-empty-title')
+    return null
+  }
+
+  // —— 1) GET com duration (metadado estável; 404 é esperado se clipe ≠ áudio) ——
+  if (cleanArtist && durationSec != null && durationSec > 0) {
+    try {
+      const params = new URLSearchParams({
+        track_name: cleanTitle,
+        artist_name: cleanArtist,
+        duration: String(Math.round(durationSec)),
+      })
+      const url = `https://lrclib.net/api/get?${params.toString()}`
+      lyricsDebug('lrclib.get+duration', 'start', {
+        cleanTitle,
+        cleanArtist,
+        duration: Math.round(durationSec),
+      })
+      const res = await fetchWithStepTimeout(
+        url,
+        { headers: LRCLIB_HEADERS },
+        LRCLIB_TIMEOUT_MS,
+      )
+      lyricsDebug(
+        'lrclib.get+duration',
+        res.status === 404 ? '404' : String(res.status),
+      )
+      if (res.status === 404) {
+        // 404 esperado — segue para get sem duration / search
+      } else if (res.ok) {
+        const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get+duration')
+        const payload = hit ? lrclibHitToPayload(hit) : null
+        if (payload) {
+          lyricsDebug('lrclib.get+duration', 'hit')
+          return payload
+        }
+      } else {
+        lyricsWarn('lrclib.get+duration', `HTTP ${res.status}`)
+      }
+    } catch (err) {
+      lyricsWarn('lrclib.get+duration', err)
+      // Continua — NÃO return
+    }
+  }
+
+  // —— 2) GET sem duration ——
+  if (cleanArtist) {
+    try {
+      const params = new URLSearchParams({
+        track_name: cleanTitle,
+        artist_name: cleanArtist,
+      })
+      const url = `https://lrclib.net/api/get?${params.toString()}`
+      lyricsDebug('lrclib.get', 'start', { cleanTitle, cleanArtist })
+      const res = await fetchWithStepTimeout(
+        url,
+        { headers: LRCLIB_HEADERS },
+        LRCLIB_TIMEOUT_MS,
+      )
+      lyricsDebug('lrclib.get', res.status === 404 ? '404' : String(res.status))
+      if (res.status === 404) {
+        // Obrigatório continuar para search
+      } else if (res.ok) {
+        const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get')
+        const payload = hit ? lrclibHitToPayload(hit) : null
+        if (payload) {
+          lyricsDebug('lrclib.get', 'hit')
+          return payload
+        }
+      } else {
+        lyricsWarn('lrclib.get', `HTTP ${res.status}`)
+      }
+    } catch (err) {
+      lyricsWarn('lrclib.get', err)
+      // Continua obrigatoriamente para search
+    }
+  }
+
+  // —— 3) SEARCH livre q= — OBRIGATÓRIO após 404 dos gets ——
+  // Ordem: `${cleanTitle} ${cleanArtist}` → só `${cleanTitle}`
+  const queries = [
+    [cleanTitle, cleanArtist].filter(Boolean).join(' ').trim(),
+    cleanTitle,
+  ].filter((q, index, list) => q && list.indexOf(q) === index)
+
+  for (const q of queries) {
+    try {
+      const url = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`
+      lyricsDebug('lrclib.search', 'start', { q, url })
+      const res = await fetchWithStepTimeout(
+        url,
+        { headers: LRCLIB_HEADERS },
+        LRCLIB_TIMEOUT_MS,
+      )
+      lyricsDebug('lrclib.search', String(res.status), { q })
+      if (!res.ok) {
+        lyricsWarn('lrclib.search', `HTTP ${res.status}`)
+        continue
+      }
+
+      // LRCLIB: aceitar JSON mesmo se content-type vier incompleto
+      let results: LrclibHit[] | null = null
+      const ct = res.headers.get('content-type') || ''
+      try {
+        if (ct.includes('application/json') || ct.includes('json') || !ct) {
+          results = (await res.json()) as LrclibHit[]
+        } else {
+          lyricsWarn('lrclib.search', `content-type inválido: ${ct}`)
+          continue
+        }
+      } catch (err) {
+        lyricsWarn('lrclib.search', err)
+        continue
+      }
+
+      if (!Array.isArray(results) || results.length === 0) {
+        lyricsDebug('lrclib.search', 'empty', { q })
+        continue
+      }
+
+      const payload = pickBestLrclibHit(results, cleanTitle, cleanArtist)
+      if (payload) {
+        lyricsDebug('lrclib.search', 'hit', {
+          q,
+          count: results.length,
+          source: payload.source,
+          hasSynced: Boolean(payload.syncedLyrics?.trim()),
+        })
+        return payload
+      }
+      lyricsDebug('lrclib.search', 'no-match', {
+        q,
+        count: results.length,
+        sample: results.slice(0, 3).map((h) => ({
+          title: h.trackName || h.name,
+          artist: h.artistName,
+        })),
+      })
+    } catch (err) {
+      lyricsWarn('lrclib.search', err)
+      // Tenta próxima query / depois backend
+    }
+  }
+
+  lyricsDebug('lrclib', 'miss')
+  return null
+}
+
+function pickBestLrclibHit(
+  results: LrclibHit[],
+  title: string,
+  artist: string,
+): BackendLyricsPayload | null {
+  if (!Array.isArray(results) || results.length === 0) return null
+
+  let best: { hit: LrclibHit; score: number } | null = null
+  for (const hit of results) {
+    const score = scoreClientLrclibHit(hit, title, artist)
+    if (score < 0) continue
+    if (!best || score > best.score) best = { hit, score }
+  }
+
+  if (!best) return null
+  return lrclibHitToPayload(best.hit)
+}
+
+async function fetchFromGeniusProvider(
+  originalTitle: string,
+  cleanTitle: string,
+  artist: string,
+  durationSec: number | undefined,
+  _signal?: AbortSignal,
+): Promise<BackendLyricsPayload | null> {
+  try {
+    const params = new URLSearchParams({
+      title: originalTitle,
+      cleanTitle,
+      artist,
+      provider: 'genius',
+    })
+    if (durationSec != null && durationSec > 0) {
+      const rounded = String(Math.round(durationSec))
+      params.set('durationSeconds', rounded)
+      params.set('duration', rounded)
+    }
+
+    const url = `${LYRICS_API}?${params.toString()}`
+    lyricsDebug('backend.genius', 'start', {
+      title: originalTitle,
+      cleanTitle,
+      artist,
+      url,
+      apiBase: API_BASE,
+    })
+    // Sem AbortSignal do React — a cascata tem de completar após os 404 do LRCLIB
+    const res = await fetchWithStepTimeout(url, undefined, GENIUS_TIMEOUT_MS)
+    lyricsDebug('backend.genius', String(res.status))
+    const data = await readJsonIfOk<BackendLyricsPayload>(
+      res,
+      'backend.genius',
+    )
+    if (!data) return null
+    if (data.found === false) {
+      lyricsDebug('backend.genius', 'not-found')
+      if (data.error) lyricsWarn('backend.genius', data.error)
+      return null
+    }
+    if (!data.syncedLyrics?.trim() && !data.plainLyrics?.trim()) {
+      lyricsDebug('backend.genius', 'empty')
+      return null
+    }
+    lyricsDebug('backend.genius', 'hit', { source: data.source })
+    return data
+  } catch (err) {
+    lyricsWarn('backend.genius', err)
+    return null
+  }
 }
 
 export async function fetchLyrics(input: {
@@ -1008,6 +1573,10 @@ export async function fetchLyrics(input: {
   albumName?: string
   durationMs?: number
   signal?: AbortSignal
+  /** Chave estável; se omitida, é derivada de id+title+artist. */
+  trackKey?: string
+  /** Ignora sessão + localStorage e força nova cascata de rede. */
+  forceRefresh?: boolean
 }): Promise<LyricsResult | null> {
   clearLegacyLyricsCache(input.trackId)
 
@@ -1016,45 +1585,209 @@ export async function fetchLyrics(input: {
       ? input.durationMs / 1000
       : undefined
 
+  const query = normalizeTrackQuery(input.trackName, input.artistName)
+  const trackKey =
+    input.trackKey ||
+    buildLyricsTrackKey(input.trackId, input.trackName, input.artistName)
+  const forceRefresh = input.forceRefresh === true
+
+  if (forceRefresh) {
+    clearLyricsSession(trackKey)
+    try {
+      localStorage.removeItem(lyricsCacheKey(input.trackId))
+      localStorage.removeItem(`azuri_lyrics_${trackKey}`)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 0) Sessão — not_found / hit imediato (sem rede). forceRefresh já limpou.
+  if (!forceRefresh) {
+    const session = peekLyricsSession(trackKey)
+    if (session === 'not_found') return null
+    if (session) return session
+  }
+
+  // 1) Cache local (custom LRC → custom plain → azuri_lyrics_v6_*)
+  // Custom do utilizador sempre respeitado; cache de rede só sem forceRefresh.
   const customLrc = getCustomLrc(input.trackId)
-  if (customLrc) return customLrc
+  if (customLrc) {
+    writeLyricsSession(trackKey, customLrc)
+    return customLrc
+  }
 
   const custom = getCustomLyrics(input.trackId, durationSec)
-  if (custom) return custom
-
-  // Cache local v4 — abertura instantânea sem nova rede
-  const cached = readLyricsCache(input.trackId)
-  if (cached) {
-    const fromCache = payloadToResult(cached, durationSec)
-    if (fromCache) return fromCache
+  if (custom) {
+    writeLyricsSession(trackKey, custom)
+    return custom
   }
 
-  const cleanTitle = cleanTrackTitle(input.trackName) || input.trackName.trim()
-  const primaryArtist = primaryArtistName(input.artistName)
-  if (!cleanTitle || !primaryArtist) return null
-
-  try {
-    const params = new URLSearchParams({
-      title: cleanTitle,
-      artist: primaryArtist,
-    })
-    if (durationSec != null && durationSec > 0) {
-      params.set('duration', String(Math.round(durationSec)))
+  if (!forceRefresh) {
+    const cached = readLyricsCache(input.trackId)
+    if (cached) {
+      const fromCache = payloadToResult(cached, durationSec)
+      if (fromCache) {
+        writeLyricsSession(trackKey, fromCache)
+        return fromCache
+      }
+      // Cache AI incompleto / timestamps curtos demais — remove e segue fetch
+      if (cached.isAiSynced) {
+        try {
+          localStorage.removeItem(lyricsCacheKey(input.trackId))
+        } catch {
+          /* ignore */
+        }
+      }
     }
 
-    const res = await fetch(`${LYRICS_API}?${params.toString()}`, {
-      signal: input.signal,
-    })
-    if (!res.ok) return null
+    // Espelho por trackKey — nunca honrar not_found persistido (bug legado)
+    try {
+      const legacyKey = `azuri_lyrics_${trackKey}`
+      const raw = localStorage.getItem(legacyKey)
+      if (raw) {
+        const parsed = JSON.parse(raw) as
+          | CachedLyricsPayload
+          | { status?: string }
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          (parsed as { status?: string }).status === 'not_found'
+        ) {
+          localStorage.removeItem(legacyKey)
+        } else {
+          const fromLegacy = payloadToResult(
+            parsed as CachedLyricsPayload,
+            durationSec,
+          )
+          if (fromLegacy) {
+            writeLyricsSession(trackKey, fromLegacy)
+            return fromLegacy
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
 
-    const data = (await res.json()) as BackendLyricsPayload
-    if (input.signal?.aborted) return null
-    if (data.found === false) return null
-    return persistAndConvert(input.trackId, data, durationSec)
-  } catch (error) {
-    if ((error as { name?: string })?.name === 'AbortError') return null
+  const originalTitle = query.titleExact || input.trackName.trim()
+  const cleanTitle = query.title || originalTitle
+  const cleanArtist = query.artistExact || query.artist
+
+  if (!cleanTitle || !cleanArtist) {
+    // Negativo só em memória — nunca localStorage
+    writeLyricsSession(trackKey, 'not_found')
     return null
   }
+
+  // Duração estável (inteiro) — evita re-get 233↔234 por flicker do YouTube
+  const stableDurationSec =
+    durationSec != null && durationSec > 0
+      ? Math.round(durationSec)
+      : undefined
+
+  // Deduplicação: player inferior + Clipe + Letra aguardam a mesma Promise
+  const flightKey = buildInFlightKey(input.trackId, cleanTitle, cleanArtist)
+  const existingFlight = inFlightRequests.get(flightKey)
+  if (existingFlight) {
+    lyricsDebug('cascade', 'dedupe-hit', { flightKey })
+    return existingFlight
+  }
+
+  const flight = (async (): Promise<LyricsResult | null> => {
+    lyricsDebug('cascade', 'start', {
+      originalTitle,
+      cleanTitle,
+      cleanArtist,
+      durationSec: stableDurationSec,
+      apiBase: API_BASE,
+    })
+
+    // 2a) LRCLIB: get+duration → get → search?q= (cada etapa isolada; 404 ≠ abort)
+    let lrclib: BackendLyricsPayload | null = null
+    try {
+      lrclib = await fetchFromLrclibProvider(
+        cleanTitle,
+        cleanArtist,
+        stableDurationSec,
+      )
+    } catch (err) {
+      lyricsWarn('lrclib cascade', err)
+      lrclib = null
+    }
+
+    if (lrclib) {
+      const result = persistAndConvert(
+        input.trackId,
+        lrclib,
+        stableDurationSec,
+      )
+      if (result) {
+        writeLyricsSession(trackKey, result)
+        try {
+          localStorage.setItem(
+            `azuri_lyrics_${trackKey}`,
+            JSON.stringify({
+              syncedLyrics: lrclib.syncedLyrics,
+              plainLyrics: lrclib.plainLyrics,
+              source: lrclib.source || 'lrclib',
+              cachedAt: Date.now(),
+            } satisfies CachedLyricsPayload),
+          )
+        } catch (err) {
+          lyricsWarn('cache.write', err)
+        }
+        lyricsDebug('cascade', 'done-lrclib', { source: result.source })
+        return result
+      }
+    }
+
+    // 2b) OBRIGATÓRIO: backend /api/lyrics (Genius + Gemini) após miss do LRCLIB
+    let genius: BackendLyricsPayload | null = null
+    try {
+      genius = await fetchFromGeniusProvider(
+        originalTitle,
+        cleanTitle,
+        cleanArtist,
+        stableDurationSec,
+      )
+    } catch (err) {
+      lyricsWarn('backend.genius cascade', err)
+      genius = null
+    }
+
+    if (genius) {
+      const result = persistAndConvert(
+        input.trackId,
+        genius,
+        stableDurationSec,
+      )
+      if (result) {
+        writeLyricsSession(trackKey, result)
+        lyricsDebug('cascade', 'done-genius', {
+          source: result.source,
+          synced: result.synced,
+          isEstimated: result.isEstimated,
+        })
+        return result
+      }
+    }
+
+    // 3) Negativo só em memória — nunca persistir not_found no localStorage
+    lyricsDebug('cascade', 'not-found')
+    writeLyricsSession(trackKey, 'not_found')
+    try {
+      localStorage.removeItem(`azuri_lyrics_${trackKey}`)
+    } catch (err) {
+      lyricsWarn('cache.clear', err)
+    }
+    return null
+  })().finally(() => {
+    inFlightRequests.delete(flightKey)
+  })
+
+  inFlightRequests.set(flightKey, flight)
+  return flight
 }
 
 /** Busca manual de candidatos (LRCLIB + Genius). */
@@ -1068,10 +1801,14 @@ export async function searchLyricsCandidates(
     const res = await fetch(
       `${LYRICS_SEARCH_API}?q=${encodeURIComponent(q)}`,
     )
-    if (!res.ok) return []
-    const data = (await res.json()) as { candidates?: LyricsSearchCandidate[] }
+    const data = await readJsonIfOk<{ candidates?: LyricsSearchCandidate[] }>(
+      res,
+      'backend.search',
+    )
+    if (!data) return []
     return Array.isArray(data.candidates) ? data.candidates : []
-  } catch {
+  } catch (err) {
+    lyricsWarn('backend.search', err)
     return []
   }
 }
@@ -1102,11 +1839,14 @@ export async function fetchLyricsFromCandidate(input: {
     }
 
     const res = await fetch(`${LYRICS_CANDIDATE_API}?${params.toString()}`)
-    if (!res.ok) return null
-
-    const data = (await res.json()) as BackendLyricsPayload
+    const data = await readJsonIfOk<BackendLyricsPayload>(
+      res,
+      'backend.candidate',
+    )
+    if (!data) return null
     return persistAndConvert(input.trackId, data, durationSec)
-  } catch {
+  } catch (err) {
+    lyricsWarn('backend.candidate', err)
     return null
   }
 }
@@ -1153,16 +1893,11 @@ export function getPlainLyricLines(result: LyricsResult): string[] {
     .filter(Boolean)
 }
 
-export type GeminiSyncOutcome =
-  | { status: 'ok'; lyrics: LyricsResult }
-  | { status: 'mismatch'; reason?: string }
-  | { status: 'failed'; reason?: string }
-  | { status: 'aborted' }
-
 /**
  * Alinha a letra ao áudio real via Gemini (POST /api/lyrics/ai-sync).
- * Persiste em azuri_lyrics_v4_* com isAiSynced: true e zera offset local.
- * audioUrl pode ser vazio — o backend resolve o stream por title+artist.
+ * Timeout interno de 40s — NÃO aceita AbortSignal do React (unmount/Strict Mode
+ * / troca Clipe↔Letra não aborta sync compartilhado em inFlightAiSync).
+ * Persiste em azuri_lyrics_v6_* + sessão com isAiSynced: true.
  */
 export async function syncLyricsWithGemini(
   track: {
@@ -1175,139 +1910,224 @@ export async function syncLyricsWithGemini(
   },
   plainLines: string[],
   currentAudioSrc: string | null | undefined,
-  options?: { durationSec?: number; force?: boolean; signal?: AbortSignal },
+  options?: { durationSec?: number; force?: boolean },
 ): Promise<GeminiSyncOutcome> {
   const lines = plainLines.map((line) => line.trim()).filter(Boolean)
   if (!track.id || lines.length === 0) {
     return { status: 'failed', reason: 'Sem versos para alinhar' }
   }
 
-  const audioUrl = (
-    currentAudioSrc?.trim() ||
-    track.streamUrl?.trim() ||
-    track.previewUrl?.trim() ||
-    track.audioUrl?.trim() ||
-    ''
-  ).replace(/^blob:.*/i, '')
-
   const artist =
     primaryArtistName(
       track.artists?.map((a) => a.name ?? '').filter(Boolean).join(', ') ?? '',
     ) || 'Unknown'
+  const cleanTitle = cleanTrackTitle(track.name) || track.name
+  const force = options?.force === true
+  const flightKey = `${track.id}:${cleanTitle}:${artist}:${lines.length}:${force ? 'force' : 'cache'}`
 
-  const durationSec =
-    options?.durationSec && options.durationSec > 0
-      ? options.durationSec
-      : undefined
+  const existing = inFlightAiSync.get(flightKey)
+  if (existing) {
+    lyricsDebug('backend.ai-sync', 'dedupe-hit', { flightKey })
+    return existing
+  }
 
-  try {
-    const res = await fetch(LYRICS_AI_SYNC_API, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: options?.signal,
-      body: JSON.stringify({
-        title: cleanTrackTitle(track.name) || track.name,
+  const flight = (async (): Promise<GeminiSyncOutcome> => {
+    const audioUrl = (
+      currentAudioSrc?.trim() ||
+      track.streamUrl?.trim() ||
+      track.previewUrl?.trim() ||
+      track.audioUrl?.trim() ||
+      ''
+    ).replace(/^blob:.*/i, '')
+
+    const durationSec =
+      options?.durationSec && options.durationSec > 0
+        ? options.durationSec
+        : undefined
+
+    // AbortController SÓ de timeout interno — nunca do React
+    const controller = new AbortController()
+    const timeoutId = window.setTimeout(
+      () => controller.abort(),
+      AI_SYNC_TIMEOUT_MS,
+    )
+
+    try {
+      lyricsDebug('backend.ai-sync', 'start', {
+        title: cleanTitle,
         artist,
-        trackId: track.id,
-        lines,
-        audioUrl,
-        force: options?.force === true,
-        duration: durationSec,
+        lines: lines.length,
         durationSec,
-      }),
-    })
+        force,
+      })
 
-    if (options?.signal?.aborted) return { status: 'aborted' }
-    if (!res.ok) return { status: 'failed' }
+      const res = await fetch(LYRICS_AI_SYNC_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          title: cleanTitle,
+          artist,
+          trackId: track.id,
+          lines,
+          audioUrl,
+          force,
+          durationSeconds: durationSec,
+          duration: durationSec,
+          durationSec,
+        }),
+      })
 
-    const data = (await res.json()) as {
-      syncedLines?: LyricLine[]
-      source?: string
-      fallback?: boolean
-      reason?: string
-      matchesAudio?: boolean
-    }
+      const data = await readJsonIfOk<{
+        syncedLines?: LyricLine[]
+        source?: string
+        fallback?: boolean
+        reason?: string
+        matchesAudio?: boolean
+      }>(res, 'backend.ai-sync')
 
-    if (data.matchesAudio === false) {
-      return {
-        status: 'mismatch',
-        reason:
-          data.reason ||
-          'A letra encontrada não corresponde ao áudio da faixa.',
+      if (!data) {
+        return { status: 'failed', reason: 'Resposta inválida do backend' }
       }
-    }
 
-    if (data.fallback || !data.syncedLines?.length) {
-      return { status: 'failed', reason: data.reason }
-    }
+      if (data.matchesAudio === false) {
+        return {
+          status: 'mismatch',
+          reason:
+            data.reason ||
+            'A letra encontrada não corresponde ao áudio da faixa.',
+        }
+      }
 
-    const syncedLines = data.syncedLines
-      .map((line) => ({
-        time: Number(Number(line.time).toFixed(2)),
-        text: String(line.text ?? '').trim(),
+      if (data.fallback || !data.syncedLines?.length) {
+        return { status: 'failed', reason: data.reason }
+      }
+
+      const syncedLines = data.syncedLines
+        .map((line) => ({
+          time: Number(Number(line.time).toFixed(2)),
+          text: String(line.text ?? '').trim(),
+        }))
+        .filter(
+          (line) =>
+            line.text && Number.isFinite(line.time) && line.time >= 0,
+        )
+
+      if (syncedLines.length === 0 || syncedLines.length < lines.length) {
+        return {
+          status: 'failed',
+          reason: `Alignments incompletos (${syncedLines.length}/${lines.length})`,
+        }
+      }
+
+      const aligned = syncedLines.slice(0, lines.length).map((line, index) => ({
+        time: line.time,
+        text: lines[index] ?? line.text,
       }))
-      .filter((line) => line.text && Number.isFinite(line.time) && line.time >= 0)
 
-    if (syncedLines.length === 0) {
-      return { status: 'failed', reason: 'Alignments vazios' }
-    }
+      if (
+        durationSec &&
+        durationSec > 0 &&
+        (aligned[aligned.length - 1]?.time ?? 0) < durationSec * 0.75
+      ) {
+        console.warn(
+          `[Azuri] AI-sync terminou cedo demais (last=${aligned.at(-1)?.time}s / ${durationSec}s)`,
+        )
+      }
 
-    // Preservar ordem original dos versos (já alinhados 1-para-1 no server)
-    const plainText = lines.join('\n')
-    const source = data.source || 'gemini'
-
-    writeLyricsCache(track.id, {
-      syncedLyrics: linesToLrc(syncedLines),
-      plainLyrics: plainText,
-      source,
-      isAiSynced: true,
-    })
-
-    // Offset antigo não pode desalinear o resultado da IA
-    writeLyricsTiming(track.id, { offsetSeconds: 0 })
-
-    return {
-      status: 'ok',
-      lyrics: {
-        lines: syncedLines,
+      const plainText = lines.join('\n')
+      const source = data.source || 'gemini'
+      const lyrics: LyricsResult = {
+        lines: aligned,
         synced: true,
         isEstimated: false,
         isAiSynced: true,
         plainText,
         source,
-      },
+      }
+
+      writeLyricsCache(track.id, {
+        syncedLyrics: linesToLrc(aligned),
+        plainLyrics: plainText,
+        source,
+        isAiSynced: true,
+      })
+      writeLyricsTiming(track.id, { offsetSeconds: 0 })
+      writeLyricsSession(
+        buildLyricsTrackKey(
+          track.id,
+          track.name,
+          track.artists?.map((a) => a.name ?? '').filter(Boolean).join(', ') ??
+            '',
+        ),
+        lyrics,
+      )
+
+      lyricsDebug('backend.ai-sync', 'hit', {
+        lines: aligned.length,
+        last: aligned.at(-1)?.time,
+      })
+
+      return { status: 'ok', lyrics }
+    } catch (error) {
+      if ((error as { name?: string })?.name === 'AbortError') {
+        // Só timeout interno de 40s — não React unmount
+        lyricsWarn('backend.ai-sync', `timeout ${AI_SYNC_TIMEOUT_MS}ms`)
+        return { status: 'failed', reason: 'AI-Sync timeout (40s)' }
+      }
+      console.error('syncLyricsWithGemini falhou:', error)
+      const message =
+        error instanceof Error ? error.message : String(error ?? '')
+      if (
+        error instanceof TypeError ||
+        /failed to fetch|networkerror|load failed|err_connection/i.test(
+          message,
+        )
+      ) {
+        throw error instanceof Error
+          ? error
+          : new TypeError('Failed to fetch')
+      }
+      return { status: 'failed' }
+    } finally {
+      window.clearTimeout(timeoutId)
     }
-  } catch (error) {
-    if ((error as { name?: string })?.name === 'AbortError') {
-      return { status: 'aborted' }
-    }
-    console.error('syncLyricsWithGemini falhou:', error)
-    const message =
-      error instanceof Error ? error.message : String(error ?? '')
-    // Propaga falha de rede para a UI resetar o botão e avisar servidor offline
-    if (
-      error instanceof TypeError ||
-      /failed to fetch|networkerror|load failed|err_connection/i.test(message)
-    ) {
-      throw error instanceof Error
-        ? error
-        : new TypeError('Failed to fetch')
-    }
-    return { status: 'failed' }
-  }
+  })().finally(() => {
+    inFlightAiSync.delete(flightKey)
+  })
+
+  inFlightAiSync.set(flightKey, flight)
+  return flight
 }
 
-/** True quando a letra ainda merece upgrade Gemini (sem LRC oficial). */
-export function shouldUpgradeWithGemini(result: LyricsResult | null): boolean {
+/**
+ * True quando a letra ainda merece upgrade Gemini.
+ * LRC nativo (lrclib-synced / custom-lrc) fica intacto.
+ * Genius / OVH / plain / smart-sync estimado → Gemini 2.5 Flash.
+ * AI sync truncado / comprimido demais também re-dispara upgrade.
+ */
+export function shouldUpgradeWithGemini(
+  result: LyricsResult | null,
+  durationSec?: number,
+): boolean {
   if (!result || result.lines.length === 0) return false
-  if (result.isAiSynced) return false
+
+  if (result.isAiSynced) {
+    return isAiSyncCoverageStale(result, durationSec)
+  }
+
+  const source = (result.source ?? '').toLowerCase()
+
+  // Timestamps nativos .lrc — não sobrescrever com IA
   if (
     !result.isEstimated &&
-    (result.source === 'custom-lrc' ||
-      result.source === 'custom' ||
-      Boolean(result.source?.includes('lrclib-synced')))
+    (source === 'custom-lrc' ||
+      source === 'custom' ||
+      source.includes('lrclib-synced'))
   ) {
     return false
   }
+
+  // Genius / estimado / qualquer letra sem LRC oficial
   return true
 }

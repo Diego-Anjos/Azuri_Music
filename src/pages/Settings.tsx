@@ -1,5 +1,6 @@
 import { RotateCcw } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { unlockAudioContext } from '../services/audioEngine'
 import {
   EQ_BAND_META,
   EQ_PRESET_OPTIONS,
@@ -133,14 +134,17 @@ export function Settings() {
   }
 
   function handlePreset(preset: EqPreset) {
+    unlockAudioContext()
     setSettings(setEqPreset(preset))
   }
 
   function handleBand(band: keyof EqBands, value: number) {
+    unlockAudioContext()
     setSettings(setEqBand(band, value))
   }
 
   function handleReset() {
+    unlockAudioContext()
     setSettings(resetAudioSettings())
   }
 

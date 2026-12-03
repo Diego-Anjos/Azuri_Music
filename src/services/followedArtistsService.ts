@@ -5,6 +5,7 @@ import {
   Permission,
   Query,
   Role,
+  isValidAppwriteTableId,
   tablesDB,
   type FollowedArtistRow,
 } from '../lib/appwrite'
@@ -30,6 +31,20 @@ const syncInFlight = new Map<string, Promise<void>>()
 
 /** Evita spam de warn 401 enquanto a sessão/banco sincroniza. */
 let followedAuthFailureSilenced = false
+
+/** Evita 400 do Appwrite quando o Table ID ainda é placeholder. */
+let followedInvalidTableIdWarned = false
+
+function canUseRemoteFollowedArtists(): boolean {
+  if (isValidAppwriteTableId(FOLLOWED_ARTISTS_TABLE_ID)) return true
+  if (!followedInvalidTableIdWarned) {
+    followedInvalidTableIdWarned = true
+    console.warn(
+      '[Azuri] FOLLOWED_ARTISTS_TABLE_ID inválido/placeholder — sync remoto desativado',
+    )
+  }
+  return false
+}
 
 function isUnauthorizedError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
@@ -159,6 +174,8 @@ async function findFollowedRow(
   userId: string,
   artistId: string,
 ): Promise<FollowedArtistRow | null> {
+  if (!canUseRemoteFollowedArtists()) return null
+
   const result = await tablesDB.listRows({
     databaseId: APPWRITE_DATABASE_ID,
     tableId: FOLLOWED_ARTISTS_TABLE_ID,
@@ -182,6 +199,7 @@ export async function syncFollowedArtistsFromRemote(
   if (!id) return getFollowingArtists()
 
   const local = getFollowingArtists(id)
+  if (!canUseRemoteFollowedArtists()) return local
 
   try {
     const result = await tablesDB.listRows({
@@ -223,6 +241,8 @@ async function createFollowedArtistRemote(
   artist: FollowingArtist,
   followedAtIso: string,
 ): Promise<void> {
+  if (!canUseRemoteFollowedArtists()) return
+
   const artistId = normalizeArtistId(artist.id, artist.name)
   const existing = await findFollowedRow(userId, artistId)
   if (existing) return
@@ -251,6 +271,8 @@ async function deleteFollowedArtistRemote(
   userId: string,
   artistId: string,
 ): Promise<void> {
+  if (!canUseRemoteFollowedArtists()) return
+
   const normalizedId = normalizeArtistId(artistId)
   const existing = await findFollowedRow(userId, normalizedId)
   if (!existing?.$id) return

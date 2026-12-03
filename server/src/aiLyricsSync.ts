@@ -12,6 +12,19 @@ const CACHE_FILE = resolve(CACHE_DIR, 'ai-lyrics.json')
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024
 const MIN_AUDIO_BYTES = 10_000
 const MIN_GAP_SEC = 0.15
+/** Último verso deve chegar pelo menos até ~75% da duração. */
+const MIN_END_COVERAGE = 0.75
+const MAX_GEMINI_ATTEMPTS = 2
+/** Sync texto→timestamps sem áudio (legado / fallback rápido). */
+const GEMINI_SYNC_TIMEOUT_MS = 8_000
+/** Alinhamento real com áudio (POST /api/lyrics/ai-sync) — cabe no timeout 40s do frontend. */
+const GEMINI_AUDIO_SYNC_TIMEOUT_MS = 35_000
+const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000
+const GEMINI_PRIMARY_MODEL = 'gemini-2.5-flash'
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-2.0-flash',
+  'gemini-2.5-flash-lite',
+] as const
 
 function serverPort() {
   return Number(process.env.PORT) || 3001
@@ -25,14 +38,56 @@ export type AiSyncedLine = { time: number; text: string }
 
 type AiSyncCacheStore = Record<
   string,
-  { syncedLines: AiSyncedLine[]; cachedAt: number }
+  {
+    syncedLines: AiSyncedLine[]
+    cachedAt: number
+    durationSeconds?: number
+    expectedLineCount?: number
+    /** true = Gemini ouviu o áudio real (não duration/proporcional). */
+    audioSynced?: boolean
+  }
 >
 
-const memoryCache = new Map<string, AiSyncedLine[]>()
+const memoryCache = new Map<
+  string,
+  {
+    syncedLines: AiSyncedLine[]
+    durationSeconds?: number
+    expectedLineCount?: number
+    audioSynced?: boolean
+  }
+>()
+
+type CapturedAudio = { base64: string; mimeType: string; bytes: number }
+
+/** Cache temporário de áudio por trackId — evita re-download em retries. */
+const audioBufferCache = new Map<
+  string,
+  CapturedAudio & { cachedAt: number }
+>()
 
 function cacheKey(artist: string, title: string): string {
-  // v4 — invalida alinhamentos antigos (possível letra errada / tradução)
-  return `v4::${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}`
+  // v6 — só cache de sync com áudio real conta como AI-Sync
+  return `v6::${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}`
+}
+
+function readAudioBufferCache(trackId?: string): CapturedAudio | null {
+  if (!trackId) return null
+  const hit = audioBufferCache.get(trackId)
+  if (!hit) return null
+  if (Date.now() - hit.cachedAt > AUDIO_CACHE_TTL_MS) {
+    audioBufferCache.delete(trackId)
+    return null
+  }
+  console.log(
+    `[AI-Sync] Cache de áudio hit trackId=${trackId} (${hit.bytes} bytes)`,
+  )
+  return { base64: hit.base64, mimeType: hit.mimeType, bytes: hit.bytes }
+}
+
+function writeAudioBufferCache(trackId: string | undefined, audio: CapturedAudio) {
+  if (!trackId) return
+  audioBufferCache.set(trackId, { ...audio, cachedAt: Date.now() })
 }
 
 function loadDiskCache(): AiSyncCacheStore {
@@ -55,15 +110,75 @@ function persistDiskCache(store: AiSyncCacheStore) {
   }
 }
 
-function readCachedLines(artist: string, title: string): AiSyncedLine[] | null {
+function isCacheCoverageValid(
+  syncedLines: AiSyncedLine[],
+  expectedLineCount: number,
+  durationSeconds: number | null,
+): boolean {
+  if (syncedLines.length < expectedLineCount) return false
+  if (!durationSeconds || durationSeconds <= 0) return true
+  const lastTime = syncedLines[syncedLines.length - 1]?.time ?? 0
+  return lastTime >= durationSeconds * MIN_END_COVERAGE
+}
+
+function readCachedLines(
+  artist: string,
+  title: string,
+  expectedLineCount: number,
+  durationSeconds: number | null,
+  /** Se true, só aceita cache gerado com áudio real. */
+  requireAudioSynced = false,
+): AiSyncedLine[] | null {
   const key = cacheKey(artist, title)
   const mem = memoryCache.get(key)
-  if (mem?.length) return mem
+  if (mem?.syncedLines?.length) {
+    if (requireAudioSynced && mem.audioSynced !== true) {
+      memoryCache.delete(key)
+    } else if (
+      isCacheCoverageValid(
+        mem.syncedLines,
+        expectedLineCount,
+        durationSeconds ?? mem.durationSeconds ?? null,
+      )
+    ) {
+      return mem.syncedLines
+    } else {
+      memoryCache.delete(key)
+      console.warn(
+        `[AI-Sync] Cache memória inválido (${mem.syncedLines.length}/${expectedLineCount} linhas) — regenerando`,
+      )
+    }
+  }
 
   const disk = loadDiskCache()[key]
   if (disk?.syncedLines?.length) {
-    memoryCache.set(key, disk.syncedLines)
-    return disk.syncedLines
+    if (requireAudioSynced && disk.audioSynced !== true) {
+      const store = loadDiskCache()
+      delete store[key]
+      persistDiskCache(store)
+    } else if (
+      isCacheCoverageValid(
+        disk.syncedLines,
+        expectedLineCount,
+        durationSeconds ?? disk.durationSeconds ?? null,
+      )
+    ) {
+      memoryCache.set(key, {
+        syncedLines: disk.syncedLines,
+        durationSeconds: disk.durationSeconds,
+        expectedLineCount: disk.expectedLineCount,
+        audioSynced: disk.audioSynced,
+      })
+      return disk.syncedLines
+    } else {
+      // Invalida entrada incompleta / truncada
+      const store = loadDiskCache()
+      delete store[key]
+      persistDiskCache(store)
+      console.warn(
+        `[AI-Sync] Cache disco inválido (${disk.syncedLines.length}/${expectedLineCount} linhas, last=${disk.syncedLines.at(-1)?.time ?? 0}s) — regenerando`,
+      )
+    }
   }
   return null
 }
@@ -72,11 +187,23 @@ function writeCachedLines(
   artist: string,
   title: string,
   syncedLines: AiSyncedLine[],
+  durationSeconds: number | null,
+  expectedLineCount: number,
+  audioSynced = false,
 ) {
+  // Duration/proporcional NÃO envenena o cache de AI-Sync com áudio
+  if (!audioSynced) return
+
   const key = cacheKey(artist, title)
-  memoryCache.set(key, syncedLines)
+  const entry = {
+    syncedLines,
+    durationSeconds: durationSeconds ?? undefined,
+    expectedLineCount,
+    audioSynced: true as const,
+  }
+  memoryCache.set(key, entry)
   const store = loadDiskCache()
-  store[key] = { syncedLines, cachedAt: Date.now() }
+  store[key] = { ...entry, cachedAt: Date.now() }
   persistDiskCache(store)
 }
 
@@ -125,7 +252,6 @@ function isValidAudioBuffer(
   if (buffer.byteLength <= MIN_AUDIO_BYTES) return false
   if (buffer.byteLength > MAX_AUDIO_BYTES) return false
   if (isHtmlContentType(contentType)) return false
-  // Assinatura HTML óbvia
   const head = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase()
   if (head.startsWith('<!doctype') || head.startsWith('<html')) return false
   return true
@@ -243,20 +369,20 @@ async function fetchInternalTrackAudio(
     trackId ? `${baseQuery} ${trackId}` : null,
   ].filter((item): item is string => Boolean(item))
 
-  // 1) Via proxy local /api/stream (reusa o pipeline do server + fallbacks de busca)
   for (const variant of searchVariants) {
     const params = new URLSearchParams({
       query: variant,
-      quality: 'normal',
+      // low = download rápido para AI-Sync (abr≤96)
+      quality: 'low',
     })
     if (title) params.set('title', title)
     if (artist) params.set('artist', artist)
+    if (trackId) params.set('trackId', trackId)
     const proxyUrl = `${localOrigin()}/api/stream?${params.toString()}`
     const viaProxy = await downloadUrlToAudio(proxyUrl)
     if (viaProxy) return viaProxy
   }
 
-  // 2) Direto: YouTube search + yt-dlp (title + artist → buffer MP3/M4A)
   for (const variant of searchVariants) {
     try {
       const results = await play.search(variant, {
@@ -287,31 +413,215 @@ async function captureAudio(options: {
   title: string
   artist: string
   trackId?: string
-}): Promise<{ base64: string; mimeType: string; bytes: number } | null> {
+  /** Só baixa /api/stream quando explicitamente permitido (POST /api/lyrics/ai-sync). */
+  allowInternalStream?: boolean
+}): Promise<CapturedAudio | null> {
+  const cached = readAudioBufferCache(options.trackId)
+  if (cached) return cached
+
   const resolved = resolveAudioFetchUrl(options.audioUrl)
   if (resolved) {
     const downloaded = await downloadUrlToAudio(resolved)
-    if (downloaded) return downloaded
-    console.warn('[AI-Sync] Download de audioUrl falhou — tentando stream interno')
+    if (downloaded) {
+      writeAudioBufferCache(options.trackId, downloaded)
+      return downloaded
+    }
+    console.warn('[AI-Sync] Download de audioUrl falhou')
   } else if (options.audioUrl) {
     console.warn(
-      `[AI-Sync] audioUrl inválido/blob ("${options.audioUrl.slice(0, 40)}") — stream interno`,
+      `[AI-Sync] audioUrl inválido/blob ("${options.audioUrl.slice(0, 40)}")`,
     )
   } else {
-    console.warn('[AI-Sync] audioUrl vazio — stream interno')
+    console.warn('[AI-Sync] audioUrl vazio — tentando stream interno se permitido')
   }
 
-  return fetchInternalTrackAudio(options.title, options.artist, options.trackId)
+  if (!options.allowInternalStream) {
+    return null
+  }
+
+  console.warn('[AI-Sync] Fallback interno de stream (quality=low)')
+  const internal = await fetchInternalTrackAudio(
+    options.title,
+    options.artist,
+    options.trackId,
+  )
+  if (internal) writeAudioBufferCache(options.trackId, internal)
+  return internal
 }
 
 function parseDuration(body: Record<string, unknown>): number | null {
-  const raw = body.duration ?? body.durationSec
+  const raw =
+    body.durationSeconds ?? body.durationSec ?? body.duration
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
   if (typeof raw === 'string' && raw.trim()) {
     const n = Number(raw)
     if (Number.isFinite(n) && n > 0) return n
   }
   return null
+}
+
+function countCoveredIndices(
+  alignments: Array<{ index?: unknown; startTime?: unknown }>,
+  lineCount: number,
+): number {
+  const covered = new Set<number>()
+  for (const row of alignments) {
+    const index = Number(row?.index)
+    if (!Number.isInteger(index) || index < 0 || index >= lineCount) continue
+    const startTime = Number(row?.startTime)
+    if (!Number.isFinite(startTime) || startTime < 0) continue
+    covered.add(index)
+  }
+  return covered.size
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timeout after ${ms}ms`))
+    }, ms)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
+
+function isGeminiUnavailableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  const status =
+    err && typeof err === 'object' && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN
+  return (
+    status === 503 ||
+    status === 429 ||
+    /503|UNAVAILABLE|high demand|RESOURCE_EXHAUSTED|429/i.test(message)
+  )
+}
+
+/**
+ * Timestamps proporcionais pela duração — fallback garantido quando a IA falha.
+ * Nunca descartar letra já encontrada (lyrics.ovh / LRCLIB / Genius).
+ */
+export function buildProportionalSyncedLines(
+  lines: string[],
+  durationSeconds: number | null,
+): AiSyncedLine[] {
+  const cleaned = lines.map((line) => line.trim()).filter(Boolean)
+  const n = cleaned.length
+  if (n === 0) return []
+
+  const dur =
+    durationSeconds && durationSeconds > 0
+      ? durationSeconds
+      : Math.max(30, n * 3)
+  const start = Math.min(1.2, dur * 0.02)
+  const end = Math.max(start + (n - 1) * MIN_GAP_SEC, dur * 0.92)
+  const span = Math.max(end - start, (n - 1) * MIN_GAP_SEC)
+
+  return cleaned.map((text, i) => {
+    const time =
+      n === 1
+        ? start
+        : Number((start + (span * i) / (n - 1)).toFixed(2))
+    return { time, text }
+  })
+}
+
+/** gemini-2.5-flash → em 503/429 tenta 2.0-flash / 2.5-flash-lite uma vez. */
+async function generateContentWithModelFallback(
+  apiKey: string,
+  params: {
+    contents: unknown
+    config?: unknown
+  },
+  label: string,
+): Promise<{ text?: string | null }> {
+  const models = [GEMINI_PRIMARY_MODEL, ...GEMINI_FALLBACK_MODELS]
+  let lastError: unknown = null
+
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i]
+    try {
+      const ai = new GoogleGenAI({ apiKey })
+      const response = await ai.models.generateContent({
+        model,
+        contents: params.contents as never,
+        config: params.config as never,
+      })
+      if (i > 0) {
+        console.warn(`[AI-Sync] ${label} ok via fallback model=${model}`)
+      }
+      return response
+    } catch (err) {
+      lastError = err
+      const message = err instanceof Error ? err.message : String(err)
+      console.warn(`[AI-Sync] ${label} model=${model} failed:`, message)
+      const canFallback =
+        isGeminiUnavailableError(err) && i < models.length - 1
+      if (!canFallback) throw err
+      console.warn(
+        `[AI-Sync] ${label} 503/429 → tentando ${models[i + 1]}`,
+      )
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`${label} falhou em todos os modelos`)
+}
+
+/**
+ * Se os timestamps ficarem comprimidos nos primeiros 75%, redistribui
+ * preservando a ordem relativa até perto do fim vocal da faixa.
+ */
+function stretchTimestampsToDuration(
+  synced: AiSyncedLine[],
+  durationSec: number | null,
+): AiSyncedLine[] {
+  if (!durationSec || durationSec <= 0 || synced.length < 2) return synced
+
+  const first = synced[0].time
+  const last = synced[synced.length - 1].time
+  if (last >= durationSec * MIN_END_COVERAGE) return synced
+  if (last <= first) return synced
+
+  // Alvo: último verso perto do encerramento vocal (~92% ou duration-3s)
+  const targetEnd = Math.min(
+    Math.max(durationSec * 0.92, durationSec - 3),
+    Math.max(0, durationSec - 1.5),
+  )
+  if (targetEnd <= first) return synced
+
+  const span = last - first
+  const targetSpan = targetEnd - first
+  if (span <= 0 || targetSpan <= span * 1.02) return synced
+
+  const scale = targetSpan / span
+  let prev = -MIN_GAP_SEC
+  return synced.map((line, idx) => {
+    let time =
+      idx === 0
+        ? first
+        : first + (line.time - first) * scale
+    if (time < prev + MIN_GAP_SEC) time = prev + MIN_GAP_SEC
+    if (time > durationSec - (synced.length - idx - 1) * MIN_GAP_SEC) {
+      time = Math.max(
+        prev + MIN_GAP_SEC,
+        durationSec - (synced.length - idx - 1) * MIN_GAP_SEC,
+      )
+    }
+    time = Number(time.toFixed(2))
+    prev = time
+    return { ...line, time }
+  })
 }
 
 /**
@@ -359,8 +669,7 @@ function rebuildSyncedLines(
 
     for (let k = i; k < j; k++) {
       if (left != null && right != null) {
-        const t =
-          left + ((right - left) * (k - i + 1)) / gap
+        const t = left + ((right - left) * (k - i + 1)) / gap
         times[k] = t
       } else if (left != null) {
         times[k] = left + (k - i + 1) * 1.8
@@ -391,15 +700,48 @@ function rebuildSyncedLines(
     prev = time
   }
 
-  return synced
+  return stretchTimestampsToDuration(synced, durationSec)
 }
 
-function buildAlignmentPrompt(title: string, artist: string, lines: string[]) {
+function buildAlignmentPrompt(
+  title: string,
+  artist: string,
+  lines: string[],
+  durationSeconds: number | null,
+  retry = false,
+) {
   const numbered = lines.map((line, i) => `${i}: ${line}`).join('\n')
-  return `Ouça atentamente a faixa de áudio completa e alinhe CADA índice da letra com o segundo exato (startTime, número decimal) em que a voz começa a cantar aquela linha.
+  const durationLabel =
+    durationSeconds && durationSeconds > 0
+      ? `${Math.round(durationSeconds)}s (${Math.floor(durationSeconds / 60)}:${String(
+          Math.round(durationSeconds % 60),
+        ).padStart(2, '0')})`
+      : 'desconhecida'
 
-Ignore intros instrumentais, beats sem voz, tags estruturais e ad-libs não listados.
-Use exatamente os índices fornecidos (0…${lines.length - 1}). Não invente linhas novas e não omita índices se a linha for cantada.
+  const retryBlock = retry
+    ? `
+RETRY OBRIGATÓRIO — a resposta anterior veio INCOMPLETA (faltaram índices).
+Você DEVE retornar alignments com TODOS os índices de 0 até ${lines.length - 1}, sem exceção.
+`
+    : ''
+
+  return `Ouça atentamente a faixa de áudio COMPLETA e alinhe CADA índice da letra com o segundo exato (startTime, número decimal) em que a voz começa a cantar aquela linha.
+${retryBlock}
+Duração real da faixa (durationSeconds): ${durationLabel}.
+Use essa duração como âncora absoluta. Distribua os timestamps pela estrutura REAL da música:
+introdução → versos → refrões → ponte (bridge) → refrão final → finalização/outro.
+NÃO comprima tudo nos primeiros 75% do tempo. Os últimos versos (ponte, refrão final, vocalizações finais) devem cair perto do encerramento vocal, tipicamente após ${
+    durationSeconds && durationSeconds > 0
+      ? Math.round(durationSeconds * 0.75)
+      : '75% da duração'
+  }s e próximos do fim da faixa.
+
+REGRAS OBRIGATÓRIAS — LETRA INTEGRAL:
+1. Nunca resuma, abrevie ou omita refrões repetidos, pontes (bridge), vocalizações finais (outro) ou qualquer linha.
+2. Retorne absolutamente TODAS as ${lines.length} linhas fornecidas (índices 0…${lines.length - 1}).
+3. Preserve a letra de referência (LRCLIB/Genius) linha a linha — não invente, não funda e não pule versos.
+4. alignments DEVE conter exatamente um objeto por índice (cobertura 100%).
+5. Ignore apenas intros instrumentais sem voz e tags estruturais que não estejam na lista; NÃO ignore linhas listadas.
 
 IMPORTANTE — compatibilidade áudio↔letra:
 Retorne matchesAudio: true somente se a letra fornecida corresponder claramente à música ouvida.
@@ -407,95 +749,57 @@ Retorne matchesAudio: false se a letra for claramente de outra música, for trad
 Se matchesAudio for false, ainda assim pode devolver alignments vazios.
 
 Faixa: "${title}" — ${artist}
+durationSeconds: ${durationSeconds && durationSeconds > 0 ? durationSeconds : 'null'}
+totalLines: ${lines.length}
 
-Versos numerados:
+Versos numerados (NÃO OMITA NENHUM):
 ${numbered}
 
-Responda apenas JSON: { "matchesAudio": boolean, "alignments": [{ "index": number, "startTime": number }] }`
+Responda apenas JSON: { "matchesAudio": boolean, "alignments": [{ "index": number, "startTime": number }] }
+O array alignments deve ter ${lines.length} itens (um por índice).`
 }
 
-export async function handleAiLyricsSync(req: Request, res: Response) {
-  try {
-    const apiKey = process.env.GEMINI_API_KEY?.trim()
-    if (!apiKey) {
-      res.status(200).json({ fallback: true, reason: 'GEMINI_API_KEY ausente' })
-      return
-    }
+type GeminiParseResult = {
+  matchesAudio?: boolean
+  alignments?: Array<{ index?: unknown; startTime?: unknown }>
+}
 
-    const body = (req.body ?? {}) as Record<string, unknown>
-    const title = typeof body.title === 'string' ? body.title.trim() : ''
-    const artist = typeof body.artist === 'string' ? body.artist.trim() : ''
-    const audioUrl = typeof body.audioUrl === 'string' ? body.audioUrl.trim() : ''
-    const trackId =
-      typeof body.trackId === 'string' ? body.trackId.trim() : undefined
-    const lines = Array.isArray(body.lines)
-      ? (body.lines as unknown[])
-          .map((line) => (typeof line === 'string' ? line.trim() : ''))
-          .filter(Boolean)
-      : []
-    const durationSec = parseDuration(body)
-    const force = body.force === true
-
-    console.log(
-      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}"…`,
-    )
-
-    if (!title || !artist || lines.length === 0) {
-      res.status(200).json({
-        fallback: true,
-        reason: 'Parâmetros title, artist e lines são obrigatórios',
-      })
-      return
-    }
-
-    if (!force) {
-      const cached = readCachedLines(artist, title)
-      if (cached) {
-        console.log(
-          `[AI-Sync] Cache hit (${cached.length} versos) para "${title}"`,
-        )
-        res.status(200).json({
-          syncedLines: cached,
-          source: 'gemini-cached',
-        })
-        return
-      }
-    }
-
-    const audio = await captureAudio({ audioUrl, title, artist, trackId })
-    if (!audio) {
-      console.warn('[AI-Sync] Não foi possível obter bytes de áudio válidos')
-      res.status(200).json({
-        fallback: true,
-        reason: 'Não foi possível capturar o áudio da faixa',
-      })
-      return
-    }
-
-    console.log(
-      `[AI-Sync] Áudio OK (${audio.bytes} bytes, ${audio.mimeType}) — chamando Gemini…`,
-    )
-
-    const ai = new GoogleGenAI({ apiKey })
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+async function callGeminiAlignment(options: {
+  apiKey: string
+  audio: { base64: string; mimeType: string }
+  title: string
+  artist: string
+  lines: string[]
+  durationSeconds: number | null
+  retry: boolean
+}): Promise<GeminiParseResult | null> {
+  const response = await generateContentWithModelFallback(
+    options.apiKey,
+    {
       contents: [
         {
           role: 'user',
           parts: [
             {
               inlineData: {
-                data: audio.base64,
-                mimeType: audio.mimeType,
+                data: options.audio.base64,
+                mimeType: options.audio.mimeType,
               },
             },
             {
-              text: buildAlignmentPrompt(title, artist, lines),
+              text: buildAlignmentPrompt(
+                options.title,
+                options.artist,
+                options.lines,
+                options.durationSeconds,
+                options.retry,
+              ),
             },
           ],
         },
       ],
       config: {
+        maxOutputTokens: 8192,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -516,67 +820,686 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
           required: ['matchesAudio', 'alignments'],
         },
       },
-    })
+    },
+    'gemini.align',
+  )
 
-    const rawText = response.text?.trim()
-    if (!rawText) {
-      res.status(200).json({ fallback: true, reason: 'Resposta vazia do Gemini' })
-      return
+  const rawText = response.text?.trim()
+  if (!rawText) return null
+
+  try {
+    return JSON.parse(rawText) as GeminiParseResult
+  } catch {
+    console.warn('[AI-Sync] JSON inválido do Gemini')
+    return null
+  }
+}
+
+export type GeminiSyncResult =
+  | {
+      ok: true
+      syncedLines: AiSyncedLine[]
+      source: 'gemini' | 'gemini-cached'
+      durationSeconds: number | null
+    }
+  | {
+      ok: false
+      reason: string
+      matchesAudio?: false
     }
 
-    let parsed: {
-      matchesAudio?: boolean
-      alignments?: Array<{ index?: unknown; startTime?: unknown }>
-    }
-    try {
-      parsed = JSON.parse(rawText) as typeof parsed
-    } catch {
-      res.status(200).json({
-        fallback: true,
-        reason: 'JSON inválido retornado pelo Gemini',
-      })
-      return
-    }
+/**
+ * Alinha letra plain → timestamps via Gemini 2.5 Flash (maxOutputTokens: 8192).
+ * POST /api/lyrics/ai-sync: requireAudio=true → ouve áudio real (quality=low).
+ * Sem áudio / requireAudio=false: sync por durationSeconds ou proporcional.
+ */
+function resolveGeminiKey(): string {
+  const key = (
+    process.env.GEMINI_API_KEY ||
+    process.env.VITE_GEMINI_API_KEY ||
+    ''
+  ).trim()
+  if (!key || /COLE_SUA_CHAVE|sua_chave_aqui|your[_-]?key/i.test(key)) {
+    return ''
+  }
+  return key
+}
 
-    if (parsed.matchesAudio === false) {
-      console.warn(
-        `[AI-Sync] matchesAudio=false — letra não corresponde ao áudio de "${title}"`,
+function proportionalSyncResult(
+  lines: string[],
+  durationSeconds: number | null,
+  reason: string,
+): GeminiSyncResult {
+  const syncedLines = buildProportionalSyncedLines(lines, durationSeconds)
+  console.warn(
+    '[Azuri Lyrics]',
+    'gemini.sync',
+    'proportional-fallback',
+    { reason, lines: syncedLines.length, durationSeconds },
+  )
+  return {
+    ok: true,
+    syncedLines,
+    source: 'gemini',
+    durationSeconds,
+  }
+}
+
+export async function trySyncPlainLyricsWithGemini(input: {
+  title: string
+  artist: string
+  lines: string[]
+  durationSeconds?: number | null
+  audioUrl?: string
+  trackId?: string
+  force?: boolean
+  /**
+   * true (POST /api/lyrics/ai-sync): obrigatório ouvir áudio real
+   * (audioUrl ou /api/stream quality=low por trackId).
+   */
+  requireAudio?: boolean
+}): Promise<GeminiSyncResult> {
+  const apiKey = resolveGeminiKey()
+  if (!apiKey) {
+    const lines = input.lines.map((l) => l.trim()).filter(Boolean)
+    if (lines.length > 0) {
+      return proportionalSyncResult(
+        lines,
+        input.durationSeconds ?? null,
+        'GEMINI_API_KEY ausente',
       )
-      res.status(200).json({
-        matchesAudio: false,
-        syncedLines: [],
-        fallback: true,
-        reason:
-          'A letra encontrada não corresponde ao áudio da faixa. Tente trocar/buscar outra versão.',
+    }
+    return { ok: false, reason: 'GEMINI_API_KEY / VITE_GEMINI_API_KEY ausente' }
+  }
+
+  const title = input.title.trim()
+  const artist = input.artist.trim()
+  const lines = input.lines.map((l) => l.trim()).filter(Boolean)
+  const durationSeconds =
+    input.durationSeconds != null && input.durationSeconds > 0
+      ? input.durationSeconds
+      : null
+  const requireAudio = input.requireAudio === true
+
+  if (!title || !artist || lines.length === 0) {
+    return {
+      ok: false,
+      reason: 'Parâmetros title, artist e lines são obrigatórios',
+    }
+  }
+
+  console.debug('[Azuri Lyrics]', 'gemini.sync', 'start', {
+    title,
+    artist,
+    lines: lines.length,
+    durationSeconds,
+    requireAudio,
+    trackId: input.trackId ?? null,
+  })
+
+  if (!input.force) {
+    const cached = readCachedLines(
+      artist,
+      title,
+      lines.length,
+      durationSeconds,
+      requireAudio,
+    )
+    if (cached) {
+      console.debug('[Azuri Lyrics]', 'gemini.sync', 'cache-hit', {
+        lines: cached.length,
+        audioSynced: requireAudio,
       })
-      return
+      return {
+        ok: true,
+        syncedLines: cached,
+        source: 'gemini-cached',
+        durationSeconds,
+      }
+    }
+  }
+
+  // Sem exigir áudio e sem URL → sync rápido por duração (não usado no ai-sync)
+  const resolvedAudioUrl = resolveAudioFetchUrl(input.audioUrl ?? '')
+  if (!requireAudio && !resolvedAudioUrl) {
+    console.warn(
+      '[AI-Sync] audioUrl vazio — sync rápido por durationSeconds (sem stream)',
+    )
+    return trySyncPlainLyricsByDuration({
+      apiKey,
+      title,
+      artist,
+      lines,
+      durationSeconds,
+    })
+  }
+
+  const audio = await captureAudio({
+    audioUrl: input.audioUrl ?? '',
+    title,
+    artist,
+    trackId: input.trackId,
+    allowInternalStream: requireAudio || !resolvedAudioUrl,
+  })
+
+  if (!audio) {
+    console.warn('[Azuri Lyrics]', 'gemini.sync', 'audio-capture-failed')
+    if (requireAudio) {
+      // AI-Sync sem áudio: proporcional (não inventa timestamps "de Gemini")
+      return proportionalSyncResult(
+        lines,
+        durationSeconds,
+        'Falha ao obter áudio para AI-Sync',
+      )
+    }
+    return trySyncPlainLyricsByDuration({
+      apiKey,
+      title,
+      artist,
+      lines,
+      durationSeconds,
+    })
+  }
+
+  console.log(
+    `[AI-Sync] Áudio capturado (${audio.bytes} bytes, ${audio.mimeType}) — enviando ao Gemini…`,
+  )
+
+  const alignTimeoutMs = requireAudio
+    ? GEMINI_AUDIO_SYNC_TIMEOUT_MS
+    : GEMINI_SYNC_TIMEOUT_MS
+
+  try {
+    let parsed: GeminiParseResult | null = null
+    let covered = 0
+
+    for (let attempt = 0; attempt < MAX_GEMINI_ATTEMPTS; attempt++) {
+      const isRetry = attempt > 0
+      parsed = await withTimeout(
+        callGeminiAlignment({
+          apiKey,
+          audio,
+          title,
+          artist,
+          lines,
+          durationSeconds,
+          retry: isRetry,
+        }),
+        alignTimeoutMs,
+        'gemini.align',
+      )
+      if (!parsed) continue
+      if (parsed.matchesAudio === false) {
+        console.warn('[Azuri Lyrics]', 'gemini.sync', 'mismatch')
+        return {
+          ok: false,
+          matchesAudio: false,
+          reason: 'A letra encontrada não corresponde ao áudio da faixa.',
+        }
+      }
+      covered = countCoveredIndices(parsed.alignments ?? [], lines.length)
+      if (covered >= lines.length) break
+    }
+
+    if (!parsed || parsed.matchesAudio === false) {
+      console.warn('[Azuri Lyrics]', 'gemini.sync', 'empty→fallback')
+      if (requireAudio) {
+        return proportionalSyncResult(
+          lines,
+          durationSeconds,
+          'Gemini não retornou alignments',
+        )
+      }
+      return trySyncPlainLyricsByDuration({
+        apiKey,
+        title,
+        artist,
+        lines,
+        durationSeconds,
+      })
     }
 
     const syncedLines = rebuildSyncedLines(
       lines,
       parsed.alignments ?? [],
-      durationSec,
+      durationSeconds,
     )
-    if (!syncedLines) {
+    if (!syncedLines || syncedLines.length !== lines.length) {
+      console.warn(
+        '[Azuri Lyrics]',
+        'gemini.sync',
+        'incomplete→fallback',
+      )
+      if (requireAudio) {
+        return proportionalSyncResult(
+          lines,
+          durationSeconds,
+          'Alignments incompletos após áudio',
+        )
+      }
+      return trySyncPlainLyricsByDuration({
+        apiKey,
+        title,
+        artist,
+        lines,
+        durationSeconds,
+      })
+    }
+
+    writeCachedLines(
+      artist,
+      title,
+      syncedLines,
+      durationSeconds,
+      lines.length,
+      true,
+    )
+    console.debug('[Azuri Lyrics]', 'gemini.sync', 'hit', {
+      lines: syncedLines.length,
+      last: syncedLines.at(-1)?.time,
+      durationSeconds,
+      audioSynced: true,
+    })
+
+    return {
+      ok: true,
+      syncedLines,
+      source: 'gemini',
+      durationSeconds,
+    }
+  } catch (err) {
+    console.warn('[Azuri Lyrics]', 'gemini.sync', 'error→proportional', err)
+    return proportionalSyncResult(
+      lines,
+      durationSeconds,
+      err instanceof Error ? err.message : 'gemini.align falhou',
+    )
+  }
+}
+
+/** Sync texto→timestamps via Gemini sem áudio (âncora = durationSeconds, ≤8s). */
+async function trySyncPlainLyricsByDuration(input: {
+  apiKey: string
+  title: string
+  artist: string
+  lines: string[]
+  durationSeconds: number | null
+}): Promise<GeminiSyncResult> {
+  const { apiKey, title, artist, lines, durationSeconds } = input
+  if (!durationSeconds || durationSeconds <= 0) {
+    return proportionalSyncResult(
+      lines,
+      durationSeconds,
+      'durationSeconds ausente — proporcional puro',
+    )
+  }
+
+  console.debug('[Azuri Lyrics]', 'gemini.duration-sync', 'start', {
+    title,
+    artist,
+    lines: lines.length,
+    durationSeconds,
+  })
+
+  try {
+    const numbered = lines.map((line, i) => `${i}: ${line}`).join('\n')
+    const response = await withTimeout(
+      generateContentWithModelFallback(
+        apiKey,
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Você é um sincronizador de letras LRC. Gere timestamps aproximados (startTime em segundos) para CADA linha da letra abaixo, cobrindo a duração total da faixa (${Math.round(durationSeconds)}s).
+
+Estrutura típica: intro → versos → refrões → ponte → refrão final → outro.
+NÃO comprima nos primeiros 75%. O último verso deve cair perto do fim (~${Math.round(durationSeconds * 0.9)}s).
+Preserve TODAS as ${lines.length} linhas (índices 0…${lines.length - 1}). Não invente nem omita texto.
+
+Faixa: "${title}" — ${artist}
+durationSeconds: ${durationSeconds}
+
+Versos:
+${numbered}
+
+Responda apenas JSON: { "alignments": [{ "index": number, "startTime": number }] }`,
+                },
+              ],
+            },
+          ],
+          config: {
+            maxOutputTokens: 8192,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                alignments: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      index: { type: Type.NUMBER },
+                      startTime: { type: Type.NUMBER },
+                    },
+                    required: ['index', 'startTime'],
+                  },
+                },
+              },
+              required: ['alignments'],
+            },
+          },
+        },
+        'gemini.duration-sync',
+      ),
+      GEMINI_SYNC_TIMEOUT_MS,
+      'gemini.duration-sync',
+    )
+
+    const rawText = response.text?.trim()
+    if (!rawText) {
+      return proportionalSyncResult(lines, durationSeconds, 'duration-sync vazio')
+    }
+
+    const parsed = JSON.parse(rawText) as GeminiParseResult
+    const syncedLines = rebuildSyncedLines(
+      lines,
+      parsed.alignments ?? [],
+      durationSeconds,
+    )
+    if (!syncedLines || syncedLines.length !== lines.length) {
+      return proportionalSyncResult(
+        lines,
+        durationSeconds,
+        'Alignments incompletos no duration-sync',
+      )
+    }
+
+    writeCachedLines(artist, title, syncedLines, durationSeconds, lines.length)
+    console.debug('[Azuri Lyrics]', 'gemini.duration-sync', 'hit', {
+      lines: syncedLines.length,
+      last: syncedLines.at(-1)?.time,
+    })
+
+    return {
+      ok: true,
+      syncedLines,
+      source: 'gemini',
+      durationSeconds,
+    }
+  } catch (err) {
+    console.warn('[Azuri Lyrics]', 'gemini.duration-sync', err)
+    return proportionalSyncResult(
+      lines,
+      durationSeconds,
+      err instanceof Error ? err.message : 'duration-sync falhou',
+    )
+  }
+}
+
+export type GeminiReconstructResult =
+  | {
+      ok: true
+      syncedLyrics: string
+      plainLyrics: string
+      source: 'gemini'
+    }
+  | {
+      ok: false
+      reason: string
+      /** Gemini confirmou que não conhece a letra. */
+      unknown: boolean
+    }
+
+/**
+ * Fallback final: Gemini localiza/reconstrói a letra oficial (se conhecida)
+ * já com timestamps aproximados ancorados em durationSeconds.
+ * Só reporta unknown quando o modelo confirma que não conhece a faixa.
+ */
+export async function tryReconstructKnownLyricsWithGemini(input: {
+  title: string
+  artist: string
+  durationSeconds?: number | null
+  /** Título original (ex.: CORE//UNBREAKABLE) — ajuda o modelo a reconhecer a faixa. */
+  originalTitle?: string
+}): Promise<GeminiReconstructResult> {
+  const apiKey = resolveGeminiKey()
+  if (!apiKey) {
+    return {
+      ok: false,
+      reason: 'GEMINI_API_KEY / VITE_GEMINI_API_KEY ausente',
+      unknown: false,
+    }
+  }
+
+  const title = input.title.trim()
+  const originalTitle = (input.originalTitle || title).trim()
+  const artist = input.artist.trim()
+  const durationSeconds =
+    input.durationSeconds != null && input.durationSeconds > 0
+      ? input.durationSeconds
+      : null
+
+  if (!title || !artist) {
+    return {
+      ok: false,
+      reason: 'title/artist obrigatórios',
+      unknown: false,
+    }
+  }
+
+  console.log('[Azuri Server Lyrics]', 'gemini.reconstruct', 'start', {
+    title,
+    originalTitle,
+    artist,
+    durationSeconds,
+    keyChars: apiKey.length,
+  })
+
+  const durationLabel =
+    durationSeconds && durationSeconds > 0
+      ? `${Math.round(durationSeconds)}s`
+      : 'desconhecida (~3–4 min se omitir)'
+
+  try {
+    const prompt = `Você conhece letras oficiais de músicas publicadas (pop, hip-hop, rock, Hololive/VTuber, indie, etc.).
+
+Faixa solicitada:
+- Título original: "${originalTitle}"
+- Título normalizado: "${title}"
+- Artista: "${artist}"
+- Duração alvo (durationSeconds): ${durationLabel}
+
+LRCLIB e Genius falharam. Sua tarefa:
+1. Se você CONHECE a letra desta música (incluindo originais Hololive/VTuber como CORE//UNBREAKABLE de Koseki Bijou, e hits populares), devolva known: true com a letra COMPLETA e timestamps aproximados (time em segundos) cobrindo a duração.
+2. Devolva known: false SOMENTE se você genuinamente NÃO souber nenhuma letra desta faixa específica — NÃO marque VTuber/Hololive como unknown só por serem VTubers.
+
+REGRAS:
+- NUNCA invente letra de OUTRA música.
+- NUNCA misture traduções.
+- Se known: true: inclua refrões repetidos, ponte e outro; timestamps crescentes; último verso perto do fim (~90% da duração).
+- maxOutputTokens alto — não truncar.
+
+Responda apenas JSON:
+{ "known": boolean, "lines": [{ "time": number, "text": string }] }`
+
+    let rawText = ''
+    try {
+      const response = await generateContentWithModelFallback(
+        apiKey,
+        {
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: {
+            maxOutputTokens: 8192,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                known: { type: Type.BOOLEAN },
+                lines: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      time: { type: Type.NUMBER },
+                      text: { type: Type.STRING },
+                    },
+                    required: ['time', 'text'],
+                  },
+                },
+              },
+              required: ['known', 'lines'],
+            },
+          },
+        },
+        'gemini.reconstruct',
+      )
+      rawText = response.text?.trim() || ''
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      console.warn('[Azuri Lyrics]', 'gemini.reconstruct', message)
+      return {
+        ok: false,
+        reason: message,
+        unknown: false,
+      }
+    }
+
+    if (!rawText) {
+      return {
+        ok: false,
+        reason: 'Resposta vazia do Gemini',
+        unknown: false,
+      }
+    }
+
+    const parsed = JSON.parse(rawText) as {
+      known?: boolean
+      lines?: Array<{ time?: unknown; text?: unknown }>
+    }
+
+    if (parsed.known === false) {
+      console.debug('[Azuri Lyrics]', 'gemini.reconstruct', 'unknown')
+      return {
+        ok: false,
+        reason: 'Gemini não conhece a letra desta faixa',
+        unknown: true,
+      }
+    }
+
+    const rawLines = Array.isArray(parsed.lines) ? parsed.lines : []
+    let prev = -0.15
+    const syncedLines: AiSyncedLine[] = []
+    for (const row of rawLines) {
+      const text = String(row?.text ?? '').trim()
+      if (!text) continue
+      let time = Number(row?.time)
+      if (!Number.isFinite(time) || time < 0) time = prev + 1.8
+      if (time < prev + 0.15) time = prev + 0.15
+      time = Number(time.toFixed(2))
+      syncedLines.push({ time, text })
+      prev = time
+    }
+
+    if (syncedLines.length < 3) {
+      console.warn('[Azuri Lyrics]', 'gemini.reconstruct', 'too-few-lines')
+      return {
+        ok: false,
+        reason: 'Gemini devolveu letra insuficiente',
+        unknown: parsed.known !== true,
+      }
+    }
+
+    const stretched = stretchTimestampsToDuration(syncedLines, durationSeconds)
+    const syncedLyrics = stretched
+      .map((line) => {
+        const mins = Math.floor(line.time / 60)
+        const secs = line.time - mins * 60
+        const mm = String(mins).padStart(2, '0')
+        const ss = secs.toFixed(2).padStart(5, '0')
+        return `[${mm}:${ss}] ${line.text}`
+      })
+      .join('\n')
+    const plainLyrics = stretched.map((l) => l.text).join('\n')
+
+    console.debug('[Azuri Lyrics]', 'gemini.reconstruct', 'hit', {
+      lines: stretched.length,
+      last: stretched.at(-1)?.time,
+    })
+
+    return {
+      ok: true,
+      syncedLyrics,
+      plainLyrics,
+      source: 'gemini',
+    }
+  } catch (err) {
+    console.warn('[Azuri Lyrics]', 'gemini.reconstruct', err)
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : 'reconstruct falhou',
+      unknown: false,
+    }
+  }
+}
+
+export async function handleAiLyricsSync(req: Request, res: Response) {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    const artist = typeof body.artist === 'string' ? body.artist.trim() : ''
+    const audioUrl = typeof body.audioUrl === 'string' ? body.audioUrl.trim() : ''
+    const trackId =
+      typeof body.trackId === 'string' ? body.trackId.trim() : undefined
+    const lines = Array.isArray(body.lines)
+      ? (body.lines as unknown[])
+          .map((line) => (typeof line === 'string' ? line.trim() : ''))
+          .filter(Boolean)
+      : []
+    const durationSeconds = parseDuration(body)
+    const force = body.force === true
+
+    console.log(
+      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'})…`,
+    )
+
+    const outcome = await trySyncPlainLyricsWithGemini({
+      title,
+      artist,
+      lines,
+      durationSeconds,
+      audioUrl,
+      trackId,
+      force,
+      // Sempre ouvir áudio real neste endpoint (quality=low / cache trackId)
+      requireAudio: true,
+    })
+
+    if (!outcome.ok) {
       res.status(200).json({
         fallback: true,
-        reason: 'Alignments inválidos ou insuficientes',
+        matchesAudio: outcome.matchesAudio === false ? false : undefined,
+        syncedLines: outcome.matchesAudio === false ? [] : undefined,
+        reason: outcome.reason,
       })
       return
     }
 
-    writeCachedLines(artist, title, syncedLines)
     console.log(
-      `[AI-Sync] Concluído com sucesso (${syncedLines.length} versos)`,
+      `[AI-Sync] Concluído (${outcome.syncedLines.length} versos, last=${outcome.syncedLines.at(-1)?.time ?? 0}s / ${outcome.durationSeconds ?? '?'}s)`,
     )
 
     res.status(200).json({
-      syncedLines,
-      source: 'gemini',
+      syncedLines: outcome.syncedLines,
+      source: outcome.source,
       matchesAudio: true,
+      durationSeconds: outcome.durationSeconds,
+      expectedLineCount: lines.length,
     })
   } catch (error) {
     console.error('[AI-Sync] Erro interno:', error)
+    console.warn('[Azuri Lyrics]', 'gemini.sync', error)
     res.status(200).json({
       fallback: true,
       reason: 'Falha interna no alinhamento Gemini',

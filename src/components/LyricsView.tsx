@@ -2,33 +2,31 @@ import {
   CheckCircle2,
   ChevronDown,
   Clapperboard,
-  Crosshair,
   ExternalLink,
   Mic2,
-  Minus,
-  Plus,
   RefreshCw,
   Search,
   Sparkles,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { getPlayerAudioElement } from '../contexts/PlayerContext'
 import {
   buildExternalLyricsSearchUrl,
-  cleanTrackTitle,
+  buildLyricsTrackKey,
   clearLyricsCache,
+  clearLyricsSession,
   fetchLyrics,
   fetchLyricsFromCandidate,
   getPlainLyricLines,
-  primaryArtistName,
-  readLyricsTiming,
+  isAiSyncCoverageStale,
+  normalizeTrackQuery,
+  peekLyricsSession,
   recalculateSmartSyncWithAudio,
   saveCustomLrc,
   saveCustomLyrics,
   searchLyricsCandidates,
   shouldUpgradeWithGemini,
   syncLyricsWithGemini,
-  writeLyricsTiming,
   type LyricLine,
   type LyricsResult,
   type LyricsSearchCandidate,
@@ -38,16 +36,11 @@ import { usePlayerStore } from '../store/usePlayerStore'
 type AiSyncUiStatus = 'idle' | 'listening' | 'done' | 'error' | 'mismatch'
 
 const ICON_STROKE = 1.5
-const OFFSET_STEP = 0.5
-const OFFSET_FINE_STEP = 0.1
 
-function formatOffsetLabel(offset: number): string {
-  if (Math.abs(offset) < 0.05) return '0.00s'
-  const sign = offset > 0 ? '+' : ''
-  return `${sign}${offset.toFixed(2)}s`
-}
+/** Intervalo do relógio da letra (YouTube / <audio>) — destaque cravado na voz. */
+const LYRICS_CLOCK_MS = 120
 
-/** Busca binária — O(log n) para destacar o verso ativo a 60fps. */
+/** Busca binária — O(log n) para destacar o verso ativo. */
 function findActiveLineIndex(lines: LyricLine[], currentTime: number): number {
   if (lines.length === 0) return -1
   let lo = 0
@@ -74,9 +67,9 @@ function isActiveNativeAudio(
   return Boolean(
     audio &&
       !audio.paused &&
+      !audio.muted &&
       audio.readyState >= 2 &&
-      Number.isFinite(audio.currentTime) &&
-      audio.currentTime > 0,
+      Number.isFinite(audio.currentTime),
   )
 }
 
@@ -85,11 +78,14 @@ type StoreClockSample = {
   basePerf: number
   duration: number
   isPlaying: boolean
+  /** No Clipe + Letra o tempo vem do vídeo (store), não do <audio> silenciado. */
+  preferStoreClock: boolean
 }
 
 /**
- * Relógio híbrido: prioriza <audio> nativo; no fallback YouTube interpola o
- * currentTime do player (progress × duration) com performance.now() a 60fps.
+ * Relógio híbrido: prioriza <audio> nativo; no Clipe/YouTube interpola o
+ * currentTime do player (progress × duration) com performance.now().
+ * PreferStoreClock (Clipe / Clipe + Letra) sempre segue o vídeo ativo.
  */
 function readHybridClock(store: StoreClockSample): {
   currentTime: number
@@ -102,16 +98,21 @@ function readHybridClock(store: StoreClockSample): {
       ? audio.duration
       : 0
   const duration =
-    audioDuration > 0
-      ? audioDuration
-      : store.duration > 0
-        ? store.duration
+    store.duration > 0
+      ? store.duration
+      : audioDuration > 0
+        ? audioDuration
         : 0
 
-  if (isActiveNativeAudio(audio)) {
-    return { currentTime: audio.currentTime, duration }
+  // Modo padrão: <audio> real quando está tocando
+  if (!store.preferStoreClock && isActiveNativeAudio(audio)) {
+    return {
+      currentTime: audio.currentTime,
+      duration: audioDuration || duration,
+    }
   }
 
+  // Clipe / Clipe + Letra / áudio parado: clock do player store + interpolação
   let currentTime = store.baseTime
   if (store.isPlaying) {
     currentTime += (performance.now() - store.basePerf) / 1000
@@ -131,6 +132,7 @@ function readAudioClock(
   storeProgress: number,
   storeDuration: number,
   playing = false,
+  preferStoreClock = false,
 ): { currentTime: number; duration: number } {
   const baseTime =
     storeDuration > 0 && Number.isFinite(storeProgress)
@@ -141,6 +143,7 @@ function readAudioClock(
     basePerf: performance.now(),
     duration: storeDuration,
     isPlaying: playing,
+    preferStoreClock,
   })
 }
 
@@ -167,7 +170,6 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   const [pasteText, setPasteText] = useState('')
   const [tapSyncActive, setTapSyncActive] = useState(false)
   const [tapIndex, setTapIndex] = useState(0)
-  const [syncOffset, setSyncOffset] = useState(0)
   const [manualTitle, setManualTitle] = useState('')
   const [manualArtist, setManualArtist] = useState('')
   const [manualSearching, setManualSearching] = useState(false)
@@ -190,12 +192,11 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   const tappedLinesRef = useRef<LyricLine[]>([])
   const lyricsRef = useRef<LyricsResult | null>(null)
   const currentTimeRef = useRef(0)
-  const syncOffsetRef = useRef(0)
   const trackIdRef = useRef<string | null>(null)
   /** Faixa ativa para a qual a UI pode aplicar resultados de letra/AI-sync. */
   const activeTrackIdRef = useRef<string | null>(null)
-  const lyricsAbortRef = useRef<AbortController | null>(null)
-  const aiSyncAbortRef = useRef<AbortController | null>(null)
+  /** Garante uma busca automática por trackKey (não por currentTime/abas). */
+  const lastFetchedKeyRef = useRef<string | null>(null)
   const lastSmartDurationRef = useRef(0)
   const autoAiKeyRef = useRef<string | null>(null)
   const aiSyncInFlightRef = useRef(false)
@@ -204,13 +205,44 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     basePerf: performance.now(),
     duration: 0,
     isPlaying: false,
+    preferStoreClock: false,
   })
+  const [retryNonce, setRetryNonce] = useState(0)
+  const forceRefreshRef = useRef(false)
 
   const coverUrl = currentTrack?.album?.images?.[0]?.url
   const title = currentTrack?.name ?? 'Nenhuma música'
   const artistName =
     currentTrack?.artists?.map((a) => a.name).join(', ') ?? ''
   const localAudioUrl = usePlayerStore((s) => s.localAudioUrl)
+  // Chave de disparo: APENAS id + title + artist (nunca duration — evita 233↔234)
+  const trackId = currentTrack?.id ?? null
+  const trackName = currentTrack?.name ?? ''
+  const trackArtistKey = useMemo(
+    () => currentTrack?.artists?.map((a) => a.name).join(', ') ?? '',
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [currentTrack?.id, currentTrack?.name, artistName],
+  )
+  const trackKey = useMemo(
+    () =>
+      trackId
+        ? buildLyricsTrackKey(trackId, trackName, trackArtistKey)
+        : null,
+    [trackId, trackName, trackArtistKey],
+  )
+  /** Duração estável da metadata da faixa (não o clock YouTube que oscila 1s). */
+  const stableDurationMs = currentTrack?.duration_ms ?? 0
+  const lyricsRequestIdRef = useRef(0)
+
+  function applyManualQueryDefaults(
+    trackName: string,
+    trackArtist: string,
+  ) {
+    const query = normalizeTrackQuery(trackName, trackArtist)
+    // Título limpo (query.title): CORE//UNBREAKABLE → CORE UNBREAKABLE, sem truncar
+    setManualTitle(query.title || query.titleExact || trackName)
+    setManualArtist(query.artistExact || query.artist || trackArtist)
+  }
   const hasLiveSync = Boolean(lyrics?.synced && lyrics.lines.length > 0)
   const isAiSynced = Boolean(lyrics?.isAiSynced)
   const isExactSync =
@@ -224,7 +256,6 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   lyricsRef.current = lyrics
   tapIndexRef.current = tapIndex
   tapSyncActiveRef.current = tapSyncActive
-  syncOffsetRef.current = syncOffset
   currentTimeRef.current = clockTime
   trackIdRef.current = currentTrack?.id ?? null
 
@@ -236,24 +267,26 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       basePerf: performance.now(),
       duration: duration > 0 ? duration : 0,
       isPlaying,
+      // Clipe + Letra (embedded) ou modo vídeo: tempo do clipe via store
+      preferStoreClock: embedded || isVideoMode,
     }
-  }, [progress, duration, isPlaying, currentTrack?.id])
+  }, [progress, duration, isPlaying, currentTrack?.id, embedded, isVideoMode])
 
   useEffect(() => {
-    // Aborta buscas / AI-sync da faixa anterior imediatamente
-    lyricsAbortRef.current?.abort()
-    aiSyncAbortRef.current?.abort()
+    // Troca de faixa: libera flag local. NÃO aborta fetch/AI-Sync em voo —
+    // inFlightRequests / inFlightAiSync completam e o requestId descarta setState.
     aiSyncInFlightRef.current = false
 
-    if (!currentTrack) {
+    if (!currentTrack || !trackKey) {
+      lyricsRequestIdRef.current += 1
       activeTrackIdRef.current = null
+      lastFetchedKeyRef.current = null
       setLyrics(null)
       setError(null)
       setLoading(false)
       setShowPaste(false)
       setTapSyncActive(false)
       setTapIndex(0)
-      setSyncOffset(0)
       setActiveLineIndex(-1)
       setClockTime(0)
       setManualTitle('')
@@ -271,15 +304,18 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     }
 
     const targetTrackId = currentTrack.id
+    const targetTrackKey = trackKey
+    const targetTrackName = currentTrack.name
+    const targetArtistName =
+      currentTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
+      currentTrack.artists?.[0]?.name ||
+      ''
+    const targetAlbumName = currentTrack.album?.name
+    // Metadata estável — NÃO usar usePlayerStore.duration (oscila 233↔234)
+    const targetDurationMs =
+      stableDurationMs > 0 ? stableDurationMs : currentTrack.duration_ms
     activeTrackIdRef.current = targetTrackId
 
-    const controller = new AbortController()
-    lyricsAbortRef.current = controller
-
-    // Limpa versos antigos antes de carregar a nova música
-    setLyrics(null)
-    setError(null)
-    setLoading(true)
     setShowPaste(false)
     setPasteText('')
     setTapSyncActive(false)
@@ -290,73 +326,137 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     setAiSyncStatus('idle')
     setIsAiSyncing(false)
     setActiveLineIndex(-1)
-
-    setSyncOffset(readLyricsTiming(targetTrackId).offsetSeconds)
-    setManualTitle(cleanTrackTitle(currentTrack.name) || currentTrack.name)
-    setManualArtist(
-      primaryArtistName(
-        currentTrack.artists?.map((a) => a.name).join(', ') ?? '',
-      ),
-    )
+    applyManualQueryDefaults(targetTrackName, targetArtistName)
     setManualCandidates([])
     setManualError(null)
     autoAiKeyRef.current = null
 
-    async function load() {
-      const { duration: audioDuration } = readAudioClock(
-        usePlayerStore.getState().progress,
-        usePlayerStore.getState().duration,
-      )
-      const durationMs =
-        audioDuration > 0
-          ? Math.round(audioDuration * 1000)
-          : currentTrack!.duration_ms
+    const forceRefresh = forceRefreshRef.current
+    if (forceRefresh) {
+      forceRefreshRef.current = false
+      clearLyricsSession(targetTrackKey)
+      lastFetchedKeyRef.current = null
+    }
 
-      let result = await fetchLyrics({
-        trackId: targetTrackId,
-        trackName: currentTrack!.name,
-        artistName: currentTrack!.artists?.[0]?.name ?? '',
-        albumName: currentTrack!.album?.name,
-        durationMs,
-        signal: controller.signal,
-      })
-
-      if (activeTrackIdRef.current !== targetTrackId || controller.signal.aborted) {
+    // Hit de sessão → UI imediata (troca Clipe ↔ Letras sem nova rede)
+    if (!forceRefresh) {
+      const sessionHit = peekLyricsSession(targetTrackKey)
+      if (sessionHit === 'not_found') {
+        lastFetchedKeyRef.current = targetTrackKey
+        setLyrics(null)
+        setError('Letra indisponível para esta faixa')
+        setLoading(false)
+        return
+      }
+      if (sessionHit && sessionHit.lines.length > 0) {
+        lastFetchedKeyRef.current = targetTrackKey
+        setLyrics(sessionHit)
+        setError(null)
+        setLoading(false)
+        if (sessionHit.isAiSynced) setAiSyncStatus('done')
         return
       }
 
-      if (result?.isEstimated && audioDuration > 0) {
-        result = await recalculateSmartSyncWithAudio(result, audioDuration, {
-          audioUrl: usePlayerStore.getState().localAudioUrl,
-          audioElement: getPlayerAudioElement(),
+      // Já concluímos busca desta faixa (id+title+artist) — ignore duration flicker
+      if (lastFetchedKeyRef.current === targetTrackKey) {
+        setLoading(false)
+        return
+      }
+    }
+
+    const requestId = ++lyricsRequestIdRef.current
+    setLyrics(null)
+    setError(null)
+    setLoading(true)
+
+    async function load() {
+      try {
+        // Cascata sem AbortSignal do effect — search + /api/lyrics têm de correr
+        // mesmo se o React remountar ou a duration do player oscilar.
+        let result = await fetchLyrics({
+          trackId: targetTrackId,
+          trackName: targetTrackName,
+          artistName: targetArtistName,
+          albumName: targetAlbumName,
+          durationMs: targetDurationMs,
+          trackKey: targetTrackKey,
+          forceRefresh,
         })
-        if (activeTrackIdRef.current !== targetTrackId || controller.signal.aborted) {
+
+        if (
+          requestId !== lyricsRequestIdRef.current ||
+          activeTrackIdRef.current !== targetTrackId
+        ) {
           return
         }
-        lastSmartDurationRef.current = audioDuration
-      }
 
-      if (activeTrackIdRef.current !== targetTrackId || controller.signal.aborted) {
-        return
-      }
+        const liveDuration = usePlayerStore.getState().duration
+        const audioDuration =
+          liveDuration > 0
+            ? liveDuration
+            : targetDurationMs > 0
+              ? targetDurationMs / 1000
+              : 0
 
-      const hasVerses = Boolean(result && result.lines.length > 0)
-      setLyrics(hasVerses ? result : null)
-      setLoading(false)
-      if (!hasVerses) setError('Letra não encontrada')
-      else if (result?.isAiSynced) setAiSyncStatus('done')
+        if (result?.isEstimated && audioDuration > 0) {
+          result = await recalculateSmartSyncWithAudio(result, audioDuration, {
+            audioUrl: usePlayerStore.getState().localAudioUrl,
+            audioElement: getPlayerAudioElement(),
+          })
+          if (
+            requestId !== lyricsRequestIdRef.current ||
+            activeTrackIdRef.current !== targetTrackId
+          ) {
+            return
+          }
+          lastSmartDurationRef.current = audioDuration
+        }
+
+        if (
+          requestId !== lyricsRequestIdRef.current ||
+          activeTrackIdRef.current !== targetTrackId
+        ) {
+          return
+        }
+
+        const hasVerses = Boolean(result && result.lines.length > 0)
+        setLyrics(hasVerses ? result : null)
+        if (!hasVerses) {
+          setError('Letra indisponível para esta faixa')
+        } else if (result?.isAiSynced) {
+          setAiSyncStatus('done')
+        }
+        lastFetchedKeyRef.current = targetTrackKey
+      } catch (error) {
+        console.warn('[Azuri Lyrics]', 'LyricsView.load', error)
+        if (
+          requestId !== lyricsRequestIdRef.current ||
+          activeTrackIdRef.current !== targetTrackId
+        ) {
+          return
+        }
+        setLyrics(null)
+        setError('Letra indisponível para esta faixa')
+        lastFetchedKeyRef.current = targetTrackKey
+      } finally {
+        if (requestId === lyricsRequestIdRef.current) {
+          setLoading(false)
+        }
+      }
     }
 
     void load()
 
     return () => {
-      controller.abort()
+      // Não abortar a cascata — só invalidar setState via requestId na troca de faixa
     }
-  }, [currentTrack?.id])
+    // deps: apenas trackKey (id+title+artist) + retry — NUNCA duration
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trackKey, retryNonce])
 
-  // Clock 60fps: <audio> nativo OU interpolação do progresso do player (YouTube)
+  // Clock 120ms: <audio> nativo OU vídeo YouTube (Clipe / Clipe + Letra)
   useEffect(() => {
-    let raf = 0
+    let timer = 0
     let running = true
 
     const tick = () => {
@@ -373,36 +473,30 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
           ),
         )
       } else if (current?.synced && current.lines.length > 0) {
-        setActiveLineIndex(
-          findActiveLineIndex(
-            current.lines,
-            now - syncOffsetRef.current,
-          ),
-        )
+        setActiveLineIndex(findActiveLineIndex(current.lines, now))
       } else {
         setActiveLineIndex(-1)
-      }
-
-      if (isPlaying || tapSyncActiveRef.current) {
-        raf = window.requestAnimationFrame(tick)
       }
     }
 
     tick()
     if (isPlaying || tapSyncActive) {
-      raf = window.requestAnimationFrame(tick)
+      timer = window.setInterval(tick, LYRICS_CLOCK_MS)
     }
 
     return () => {
       running = false
-      if (raf) window.cancelAnimationFrame(raf)
+      if (timer) window.clearInterval(timer)
     }
-  }, [isPlaying, tapSyncActive, lyrics?.lines])
+  }, [isPlaying, tapSyncActive, lyrics?.lines, embedded, isVideoMode])
 
-  // Quando o player revela a duração real, recalcula smart sync com análise vocal
+  // Quando o player revela a duração real, recalcula smart sync (sem depender de progress)
   useEffect(() => {
     const targetTrackId = currentTrack?.id ?? null
-    const { duration: audioDuration } = readAudioClock(progress, duration)
+    const { duration: audioDuration } = readAudioClock(
+      usePlayerStore.getState().progress,
+      duration,
+    )
     if (audioDuration <= 0) return
     if (Math.abs(audioDuration - lastSmartDurationRef.current) < 0.5) return
 
@@ -430,7 +524,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     return () => {
       cancelled = true
     }
-  }, [duration, progress, currentTrack?.id, localAudioUrl])
+  }, [duration, currentTrack?.id, localAudioUrl])
 
   // Scroll suave para o verso ativo — apenas no container rolável das letras
   useEffect(() => {
@@ -453,49 +547,19 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     container.scrollTo({ top: nextTop, behavior: 'smooth' })
   }, [activeLineIndex, isPlaying, tapSyncActive])
 
-  function persistOffset(next: number) {
-    if (!currentTrack) return
-    writeLyricsTiming(currentTrack.id, { offsetSeconds: next })
-  }
-
-  function adjustSyncOffset(delta: number) {
-    if (!currentTrack) return
-    setSyncOffset((prev) => {
-      const next = Math.round((prev + delta) * 100) / 100
-      persistOffset(next)
-      lastActiveRef.current = -1
-      return next
-    })
-  }
-
-  function handleAnchorLine(line: LyricLine) {
-    if (!currentTrack) return
-    const { currentTime: now } = readAudioClock(progress, duration)
-    const newOffset = Math.round((now - line.time) * 100) / 100
-    setSyncOffset(newOffset)
-    persistOffset(newOffset)
-    lastActiveRef.current = -1
-    setActiveLineIndex(findActiveLineIndex(lyrics?.lines ?? [], now - newOffset))
-  }
-
-  async function handleRecalculateSync() {
-    if (!currentTrack || !lyrics?.plainText || !lyrics.isEstimated) return
-    const { duration: audioDuration } = readAudioClock(progress, duration)
-    const durationSec =
-      audioDuration > 0
-        ? audioDuration
-        : (currentTrack.duration_ms ?? 0) > 0
-          ? currentTrack.duration_ms! / 1000
-          : 0
-    lastSmartDurationRef.current = durationSec
-    lastActiveRef.current = -1
-    const next = await recalculateSmartSyncWithAudio(lyrics, durationSec, {
-      audioUrl: localAudioUrl,
-      audioElement: getPlayerAudioElement(),
-    })
-    setLyrics(next)
-    setSyncOffset(0)
-    persistOffset(0)
+  function resolveTrackDurationSec(): number {
+    const { duration: audioDuration } = readAudioClock(
+      progress,
+      duration,
+      isPlaying,
+      embedded || isVideoMode,
+    )
+    if (audioDuration > 0) return audioDuration
+    if (duration > 0) return duration
+    if ((currentTrack?.duration_ms ?? 0) > 0) {
+      return currentTrack!.duration_ms! / 1000
+    }
+    return 0
   }
 
   function resolveCurrentAudioSrc(): string | null {
@@ -528,7 +592,13 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   async function runAiSync(options?: { force?: boolean }) {
     if (!currentTrack || !lyrics) return
     if (aiSyncInFlightRef.current) return
-    if (!options?.force && lyrics.isAiSynced) return
+
+    const trackDurationSec = resolveTrackDurationSec()
+    const staleAi = isAiSyncCoverageStale(
+      lyrics,
+      trackDurationSec > 0 ? trackDurationSec : undefined,
+    )
+    if (!options?.force && lyrics.isAiSynced && !staleAi) return
 
     const targetTrackId = currentTrack.id
     const plainLines = getPlainLyricLines(lyrics)
@@ -537,45 +607,26 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       return
     }
 
-    aiSyncAbortRef.current?.abort()
-    const controller = new AbortController()
-    aiSyncAbortRef.current = controller
-
     const audioSrc = resolveCurrentAudioSrc()
-    const { duration: audioDuration } = readAudioClock(
-      progress,
-      duration,
-      isPlaying,
-    )
     aiSyncInFlightRef.current = true
     setIsAiSyncing(true)
     setAiSyncStatus('listening')
     setBackendOffline(false)
 
     try {
+      // Sem AbortSignal do React — timeout 40s interno em lyricsService
       const outcome = await syncLyricsWithGemini(
         currentTrack,
         plainLines,
         audioSrc,
         {
-          force: options?.force === true,
-          signal: controller.signal,
-          durationSec:
-            audioDuration > 0
-              ? audioDuration
-              : (currentTrack.duration_ms ?? 0) > 0
-                ? currentTrack.duration_ms! / 1000
-                : undefined,
+          force: options?.force === true || staleAi,
+          durationSec: trackDurationSec > 0 ? trackDurationSec : undefined,
         },
       )
 
-      if (
-        activeTrackIdRef.current !== targetTrackId ||
-        controller.signal.aborted ||
-        outcome.status === 'aborted'
-      ) {
-        return
-      }
+      // Faixa mudou: sync pode continuar em background (cache), só não atualiza UI
+      if (activeTrackIdRef.current !== targetTrackId) return
 
       if (outcome.status === 'mismatch') {
         setAiSyncStatus('mismatch')
@@ -591,13 +642,24 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         return
       }
 
-      if (activeTrackIdRef.current !== targetTrackId) return
-
-      // Atualiza versos + zera offset antigo para não desalinear a IA
-      setLyrics(outcome.lyrics)
-      setSyncOffset(0)
-      persistOffset(0)
-      lastActiveRef.current = -1
+      // Atualiza só timestamps — sem resetar scroll / sem piscar a lista
+      setLyrics((prev) => {
+        const next = outcome.lyrics
+        if (
+          prev &&
+          prev.lines.length === next.lines.length &&
+          prev.lines.every((line, i) => line.text === next.lines[i]?.text)
+        ) {
+          return {
+            ...next,
+            lines: next.lines.map((line, i) => ({
+              text: prev.lines[i]?.text ?? line.text,
+              time: line.time,
+            })),
+          }
+        }
+        return next
+      })
       setAiSyncStatus('done')
       setError(null)
     } catch (error) {
@@ -614,28 +676,40 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       }
       setAiSyncStatus('error')
     } finally {
+      aiSyncInFlightRef.current = false
       if (activeTrackIdRef.current === targetTrackId) {
         setIsAiSyncing(false)
-        aiSyncInFlightRef.current = false
       }
     }
   }
 
-  // Upgrade automático: mostra a letra na hora e sincroniza com Gemini em background
-  // (inclui caches antigos sem isAiSynced / sem LRC oficial)
+  // Upgrade automático: letra sem timestamps nativos (ex.: Genius) → Gemini 2.5 Flash
+  // Também re-sincroniza cache AI truncado / comprimido demais vs duração real
   useEffect(() => {
     if (!currentTrack || loading) return
-    if (!shouldUpgradeWithGemini(lyrics)) return
-    if (isExactSync) return
+    const trackDurationSec = resolveTrackDurationSec()
+    if (!shouldUpgradeWithGemini(lyrics, trackDurationSec || undefined)) return
+    if (isExactSync && !isAiSyncCoverageStale(lyrics, trackDurationSec || undefined)) {
+      return
+    }
 
-    const key = `${currentTrack.id}::${lyrics?.source ?? ''}::${lyrics?.lines[0]?.text ?? ''}`
+    const stale = isAiSyncCoverageStale(lyrics, trackDurationSec || undefined)
+    const key = `${currentTrack.id}::${lyrics?.source ?? ''}::${lyrics?.lines.length ?? 0}::${stale ? 'stale' : 'fresh'}::${Math.round(trackDurationSec || 0)}`
     if (autoAiKeyRef.current === key) return
     autoAiKeyRef.current = key
 
+    console.debug('[Azuri Lyrics]', 'gemini.sync', 'start', {
+      source: lyrics?.source,
+      lines: lyrics?.lines.length,
+      durationSec: trackDurationSec,
+      force: stale,
+    })
+
     let cancelled = false
     void (async () => {
-      await runAiSync()
+      await runAiSync({ force: stale })
       if (cancelled) return
+      console.debug('[Azuri Lyrics]', 'gemini.sync', 'done')
     })()
 
     return () => {
@@ -644,6 +718,8 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     currentTrack?.id,
+    // Metadata estável — não o clock YouTube (233↔234)
+    stableDurationMs,
     loading,
     lyrics?.isEstimated,
     lyrics?.isAiSynced,
@@ -679,9 +755,6 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         // Converte para LRC e persiste em azuri_custom_lrc_${trackId}
         const saved = saveCustomLrc(trackId, finalLines)
         if (saved) setLyrics(saved)
-        // Offset deixa de ser necessário — sync exacta
-        setSyncOffset(0)
-        writeLyricsTiming(trackId, { offsetSeconds: 0 })
       }
       tapSyncActiveRef.current = false
       setTapSyncActive(false)
@@ -734,22 +807,10 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
 
   function handleLineClick(line: LyricLine) {
     if (tapSyncActive || !hasLiveSync) return
-    const { duration: audioDuration } = readAudioClock(progress, duration)
+    const audioDuration = resolveTrackDurationSec()
     if (audioDuration <= 0) return
-    // Compensa o offset: linha T fica ativa quando currentTime = T + syncOffset
-    const targetTime = Math.max(0, line.time + syncOffset)
+    const targetTime = Math.max(0, line.time)
     seekTo(Math.min(1, Math.max(0, targetTime / audioDuration)))
-  }
-
-  function startTapSync() {
-    if (!lyrics?.lines.length) return
-    tappedLinesRef.current = []
-    tapIndexRef.current = 0
-    tapSyncActiveRef.current = true
-    setTapSyncActive(true)
-    setTapIndex(0)
-    lastActiveRef.current = -1
-    seekTo(0)
   }
 
   function cancelTapSync() {
@@ -780,19 +841,58 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       setManualError('Indica título e artista para pesquisar.')
       return
     }
+    if (!currentTrack) return
+
+    // Limpa not_found em memória + caches; força nova cascata de rede
+    if (trackKey) clearLyricsSession(trackKey)
+    clearLyricsCache(currentTrack.id, trackKey ?? undefined)
+    lastFetchedKeyRef.current = null
 
     setManualSearching(true)
     setManualError(null)
     setManualCandidates([])
+    setError(null)
+    setLoading(true)
+
+    const playerDuration = usePlayerStore.getState().duration
+    const durationMs =
+      playerDuration > 0
+        ? Math.round(playerDuration * 1000)
+        : currentTrack.duration_ms
+
+    const direct = await fetchLyrics({
+      trackId: currentTrack.id,
+      trackName: manualTitle.trim() || currentTrack.name,
+      artistName:
+        manualArtist.trim() ||
+        currentTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
+        '',
+      albumName: currentTrack.album?.name,
+      durationMs,
+      trackKey: trackKey ?? undefined,
+      forceRefresh: true,
+    })
+
+    if (direct && direct.lines.length > 0) {
+      setLyrics(direct)
+      setError(null)
+      setLoading(false)
+      lastFetchedKeyRef.current = trackKey
+      if (direct.isAiSynced) setAiSyncStatus('done')
+    } else {
+      setLyrics(null)
+      setLoading(false)
+    }
 
     const candidates = await searchLyricsCandidates(q)
     setManualCandidates(candidates)
     setManualSearching(false)
 
-    if (candidates.length === 0) {
+    if ((!direct || direct.lines.length === 0) && candidates.length === 0) {
       setManualError(
         'Nenhum resultado. Ajusta o nome ou tenta colar a letra manualmente.',
       )
+      setError('Letra indisponível para esta faixa')
     }
   }
 
@@ -825,13 +925,27 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     setError(null)
     setShowPaste(false)
     lastActiveRef.current = -1
+    setAiSyncStatus('idle')
+    autoAiKeyRef.current = null
     if (playerDuration > 0) lastSmartDurationRef.current = playerDuration
+  }
+
+  function handleRetryLyricsSearch() {
+    if (!currentTrack || !trackKey) return
+    clearLyricsCache(currentTrack.id, trackKey)
+    clearLyricsSession(trackKey)
+    lastFetchedKeyRef.current = null
+    forceRefreshRef.current = true
+    setError(null)
+    setLyrics(null)
+    setRetryNonce((value) => value + 1)
   }
 
   function handleSwapLyrics() {
     if (!currentTrack) return
 
-    clearLyricsCache(currentTrack.id)
+    clearLyricsCache(currentTrack.id, trackKey ?? undefined)
+    lastFetchedKeyRef.current = null
     setLyrics(null)
     setError('Escolhe outra versão da letra ou cola o texto correto.')
     setShowPaste(false)
@@ -844,11 +958,9 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     setManualError(null)
     setAiSyncStatus('idle')
     autoAiKeyRef.current = null
-    setManualTitle(cleanTrackTitle(currentTrack.name) || currentTrack.name)
-    setManualArtist(
-      primaryArtistName(
-        currentTrack.artists?.map((a) => a.name).join(', ') ?? '',
-      ),
+    applyManualQueryDefaults(
+      currentTrack.name,
+      currentTrack.artists?.map((a) => a.name).join(', ') ?? '',
     )
   }
 
@@ -859,6 +971,17 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   const showSyncToolbar = Boolean(hasSyncedVerses && !tapSyncActive)
   const showManualFallback =
     Boolean(currentTrack) && !loading && !hasSyncedVerses
+  const trackDurationSec = resolveTrackDurationSec()
+  const lastSyncedTime = syncedLines[syncedLines.length - 1]?.time ?? 0
+  const showInstrumentalOutro =
+    !tapSyncActive &&
+    hasLiveSync &&
+    hasSyncedVerses &&
+    activeLineIndex === syncedLines.length - 1 &&
+    clockTime >= lastSyncedTime &&
+    trackDurationSec > 0 &&
+    trackDurationSec - lastSyncedTime > 2.5 &&
+    clockTime < trackDurationSec - 0.25
 
   async function handleOpenVideoClip() {
     closeLyrics()
@@ -955,85 +1078,58 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         )}
 
         {showSyncToolbar && (
-          <div className="no-scrollbar mt-3 flex items-center gap-2 overflow-x-auto border-t border-white/5 pt-3">
-            {isExactSync ? (
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide whitespace-nowrap text-cyan-300">
-                <CheckCircle2
-                  className="size-3.5 text-cyan-400"
-                  strokeWidth={ICON_STROKE}
-                />
-                Sincronização salva (Exata)
-              </span>
-            ) : lyrics?.isEstimated && !isAiSynced ? (
-              <>
-                <span className="shrink-0 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide whitespace-nowrap text-cyan-300">
-                  Sincronização inteligente
+          <div className="mt-3 flex min-w-0 items-center justify-between gap-3 border-t border-white/5 pt-3">
+            <div className="min-w-0 flex-1 overflow-hidden">
+              {isAiSyncing || aiSyncStatus === 'listening' ? (
+                <span className="inline-flex max-w-full animate-pulse items-center gap-1.5 truncate rounded-full border border-violet-400/50 bg-gradient-to-r from-cyan-400/20 to-violet-500/25 px-3 py-1 text-[11px] font-semibold text-cyan-100">
+                  <Sparkles
+                    className="size-3.5 shrink-0 text-cyan-300"
+                    strokeWidth={ICON_STROKE}
+                  />
+                  <span className="truncate">Ouvindo faixa...</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={handleRecalculateSync}
-                  className="shrink-0 rounded-full border border-cyan-400/40 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-cyan-300 transition-colors hover:border-cyan-400 hover:bg-cyan-400/10 hover:text-cyan-200"
-                >
-                  Recalcular
-                </button>
-                <button
-                  type="button"
-                  onClick={startTapSync}
-                  className="shrink-0 rounded-full border border-white/15 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-[#F8FAFC] transition-colors hover:border-cyan-400/50 hover:text-cyan-400"
-                >
-                  Tap Sync
-                </button>
-              </>
-            ) : !isAiSynced ? (
-              <span className="shrink-0 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide whitespace-nowrap text-cyan-300">
-                Letra sincronizada
-              </span>
-            ) : null}
-
-            {isAiSyncing || aiSyncStatus === 'listening' ? (
-              <span className="inline-flex shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-violet-400/50 bg-gradient-to-r from-cyan-400/20 to-violet-500/25 px-3 py-1 text-[11px] font-semibold whitespace-nowrap text-cyan-100">
-                <Sparkles
-                  className="size-3.5 text-cyan-300"
-                  strokeWidth={ICON_STROKE}
-                />
-                Ouvindo faixa...
-              </span>
-            ) : aiSyncStatus === 'mismatch' ? (
-              <button
-                type="button"
-                onClick={handleSwapLyrics}
-                title="A letra não corresponde ao áudio — buscar outra versão"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-400/10 px-3 py-1 text-[11px] font-semibold whitespace-nowrap text-amber-200 transition-colors hover:border-amber-300/70 hover:bg-amber-400/20"
-              >
-                Letra ≠ áudio — trocar
-              </button>
-            ) : isAiSynced || aiSyncStatus === 'done' ? (
-              <button
-                type="button"
-                onClick={() => void runAiSync({ force: true })}
-                title="Reexecutar alinhamento Gemini"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-3 py-1 text-[11px] font-semibold tracking-wide whitespace-nowrap text-cyan-300 shadow-[0_0_14px_rgba(34,211,238,0.25)] transition-colors hover:border-cyan-300/70 hover:bg-cyan-400/20 hover:text-cyan-200"
-              >
-                <Sparkles
-                  className="size-3.5 text-cyan-300"
-                  strokeWidth={ICON_STROKE}
-                />
-                Sincronizado com Gemini
-              </button>
-            ) : shouldUpgradeWithGemini(lyrics) ? (
-              <button
-                type="button"
-                onClick={() => void runAiSync({ force: true })}
-                title="Alinhar versos ao áudio com Gemini"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-violet-400/40 bg-gradient-to-r from-cyan-400/10 to-violet-500/15 px-3 py-1 text-[11px] font-semibold whitespace-nowrap text-cyan-200 transition-colors hover:border-cyan-300/60 hover:text-white"
-              >
-                <Sparkles
-                  className="size-3.5 text-violet-300"
-                  strokeWidth={ICON_STROKE}
-                />
-                Sincronizar com IA
-              </button>
-            ) : null}
+              ) : aiSyncStatus === 'mismatch' ? (
+                <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-amber-400/50 bg-amber-400/10 px-3 py-1 text-[11px] font-semibold text-amber-200">
+                  <span className="truncate">Letra ≠ áudio</span>
+                </span>
+              ) : isAiSynced || aiSyncStatus === 'done' ? (
+                <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-cyan-400/40 bg-cyan-400/15 px-3 py-1 text-[11px] font-semibold tracking-wide text-cyan-300 shadow-[0_0_14px_rgba(34,211,238,0.25)]">
+                  <Sparkles
+                    className="size-3.5 shrink-0 text-cyan-300"
+                    strokeWidth={ICON_STROKE}
+                  />
+                  <span className="truncate">Sincronizado com Gemini</span>
+                </span>
+              ) : aiSyncStatus === 'error' ? (
+                <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide text-cyan-300">
+                  <span className="truncate">Letra sincronizada</span>
+                </span>
+              ) : isExactSync ? (
+                <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide text-cyan-300">
+                  <CheckCircle2
+                    className="size-3.5 shrink-0 text-cyan-400"
+                    strokeWidth={ICON_STROKE}
+                  />
+                  <span className="truncate">Letra sincronizada</span>
+                </span>
+              ) : shouldUpgradeWithGemini(lyrics, trackDurationSec || undefined) ? (
+                <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-violet-400/40 bg-gradient-to-r from-cyan-400/10 to-violet-500/15 px-3 py-1 text-[11px] font-semibold text-cyan-200">
+                  <Sparkles
+                    className="size-3.5 shrink-0 text-violet-300"
+                    strokeWidth={ICON_STROKE}
+                  />
+                  <span className="truncate">Sincronizando com IA...</span>
+                </span>
+              ) : (
+                <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide text-cyan-300">
+                  <CheckCircle2
+                    className="size-3.5 shrink-0 text-cyan-400"
+                    strokeWidth={ICON_STROKE}
+                  />
+                  <span className="truncate">Letra sincronizada</span>
+                </span>
+              )}
+            </div>
 
             <button
               type="button"
@@ -1044,55 +1140,6 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
               <RefreshCw className="size-3" strokeWidth={ICON_STROKE} />
               Trocar letra
             </button>
-
-            <div className="flex shrink-0 items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2 py-1 text-xs text-gray-300">
-              <button
-                type="button"
-                onClick={() => adjustSyncOffset(-OFFSET_STEP)}
-                title="Adiantar letra (−0.5s)"
-                aria-label="Adiantar letra 0.5 segundos"
-                className="rounded-full px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-cyan-400"
-              >
-                −0.5
-              </button>
-              <button
-                type="button"
-                onClick={() => adjustSyncOffset(-OFFSET_FINE_STEP)}
-                title="Adiantar letra (−0.1s)"
-                aria-label="Adiantar letra 0.1 segundos"
-                className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-cyan-400"
-              >
-                <Minus className="size-3" strokeWidth={ICON_STROKE} />
-                0.1
-              </button>
-              <span
-                className={`min-w-[3.5rem] text-center font-mono tabular-nums ${
-                  syncOffset === 0 ? 'text-gray-400' : 'text-cyan-400'
-                }`}
-                title="Deslocamento da letra"
-              >
-                {formatOffsetLabel(syncOffset)}
-              </span>
-              <button
-                type="button"
-                onClick={() => adjustSyncOffset(OFFSET_FINE_STEP)}
-                title="Atrasar letra (+0.1s)"
-                aria-label="Atrasar letra 0.1 segundos"
-                className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-cyan-400"
-              >
-                <Plus className="size-3" strokeWidth={ICON_STROKE} />
-                0.1
-              </button>
-              <button
-                type="button"
-                onClick={() => adjustSyncOffset(OFFSET_STEP)}
-                title="Atrasar letra (+0.5s)"
-                aria-label="Atrasar letra 0.5 segundos"
-                className="rounded-full px-1.5 py-0.5 transition-colors hover:bg-white/10 hover:text-cyan-400"
-              >
-                +0.5
-              </button>
-            </div>
           </div>
         )}
 
@@ -1124,10 +1171,10 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         )}
       </header>
 
-      {/* Só esta área rola */}
+      {/* Só esta área rola — pb-28 centraliza o último verso longe da borda */}
       <div
         ref={scrollContainerRef}
-        className="relative z-10 min-h-0 flex-1 overflow-y-auto scroll-smooth px-5 py-20 sm:px-12 sm:py-28 md:px-20"
+        className="relative z-10 min-h-0 flex-1 overflow-y-auto scroll-smooth px-5 py-20 pb-28 sm:px-12 sm:py-28 sm:pb-28 md:px-20"
         style={{
           maskImage:
             'linear-gradient(to bottom, transparent, black 10%, black 88%, transparent)',
@@ -1146,15 +1193,20 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         )}
 
         {currentTrack && !loading && hasSyncedVerses && (
-          <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6">
+          <div className="mx-auto max-w-3xl space-y-5 pb-4 sm:space-y-6">
             {syncedLines.map((line, index) => {
+              const isLastLine = index === syncedLines.length - 1
               const isActive = index === activeLineIndex && !tapSyncActive
               const isPendingTap = tapSyncActive && index === tapIndex
               const isTapped = tapSyncActive && index < tapIndex
+              const softLast =
+                Boolean(showInstrumentalOutro && isLastLine && isActive)
 
               const className =
                 isActive || isPendingTap
-                  ? 'min-w-0 flex-1 cursor-pointer text-left text-xl font-bold leading-relaxed text-cyan-400 opacity-100 drop-shadow-[0_0_12px_rgba(34,211,238,0.4)] transition-colors duration-100 sm:text-2xl md:text-3xl'
+                  ? softLast
+                    ? 'min-w-0 flex-1 cursor-pointer text-left text-xl font-bold leading-relaxed text-cyan-400/80 opacity-90 transition-colors duration-300 sm:text-2xl md:text-3xl'
+                    : 'min-w-0 flex-1 cursor-pointer text-left text-xl font-bold leading-relaxed text-cyan-400 opacity-100 drop-shadow-[0_0_12px_rgba(34,211,238,0.4)] transition-colors duration-100 sm:text-2xl md:text-3xl'
                   : isTapped
                     ? 'min-w-0 flex-1 cursor-pointer text-left text-xl font-bold leading-relaxed text-white/50 transition-colors duration-100 sm:text-2xl md:text-3xl'
                     : 'min-w-0 flex-1 cursor-pointer text-left text-xl font-bold leading-relaxed text-white/30 transition-colors duration-100 hover:text-white/70 sm:text-2xl md:text-3xl'
@@ -1162,7 +1214,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
               return (
                 <div
                   key={`${line.text}-${index}`}
-                  className="group relative flex items-center gap-2"
+                  className="relative flex flex-col items-stretch"
                 >
                   <button
                     type="button"
@@ -1178,19 +1230,17 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
                   >
                     {line.text}
                   </button>
-                  {!tapSyncActive && hasLiveSync && (
-                    <button
-                      type="button"
-                      title="Ancorar aqui — alinha a letra a este verso"
-                      aria-label="Ancorar sincronização neste verso"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        handleAnchorLine(line)
-                      }}
-                      className="shrink-0 rounded-full border border-white/10 bg-white/5 p-1.5 text-[#94A3B8] opacity-0 transition-all group-hover:opacity-100 hover:border-cyan-400/50 hover:text-cyan-300 focus:opacity-100 sm:opacity-0"
+                  {showInstrumentalOutro && isLastLine && (
+                    <div
+                      role="status"
+                      aria-label="Trecho instrumental"
+                      className="mt-5 inline-flex w-fit items-center gap-2 self-start rounded-full border border-white/10 bg-white/5 px-3.5 py-1.5 text-[11px] font-medium tracking-wide text-[#94A3B8] shadow-[0_8px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl"
                     >
-                      <Crosshair className="size-3.5" strokeWidth={ICON_STROKE} />
-                    </button>
+                      <span aria-hidden className="text-cyan-400/80">
+                        ♪
+                      </span>
+                      Instrumental
+                    </div>
                   )}
                 </div>
               )
@@ -1200,20 +1250,29 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
 
         {showManualFallback && (
           <div className="mx-auto flex w-full max-w-lg flex-col items-center gap-5 px-2 text-center">
-            <div className="flex h-16 w-16 items-center justify-center rounded-full border border-white/10 bg-white/5">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full border border-white/10 bg-white/5 backdrop-blur-xl">
               <Mic2
                 className="size-7 text-[#94A3B8]"
                 strokeWidth={ICON_STROKE}
               />
             </div>
-            <div>
+            <div className="rounded-2xl border border-white/10 bg-white/5 px-5 py-4 shadow-[0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-xl">
               <h3 className="mb-2 text-xl font-bold text-[#F8FAFC]">
-                Letra indisponível
+                Letra indisponível para esta faixa
               </h3>
               <p className="text-sm text-[#94A3B8]">
-                {error ??
-                  'Não encontrámos a letra automaticamente. Ajusta o título/artista e busca no Azuri.'}
+                {error && error !== 'Letra indisponível para esta faixa'
+                  ? error
+                  : 'Não encontrámos a letra automaticamente. Podes tentar de novo ou ajustar o título/artista.'}
               </p>
+              <button
+                type="button"
+                onClick={handleRetryLyricsSearch}
+                className="mt-4 inline-flex items-center justify-center gap-2 rounded-full border border-cyan-400/40 bg-cyan-400/10 px-4 py-2 text-sm font-semibold text-cyan-300 transition-colors hover:border-cyan-400/70 hover:bg-cyan-400/20"
+              >
+                <RefreshCw className="size-4" strokeWidth={ICON_STROKE} />
+                Tentar novamente
+              </button>
             </div>
 
             <div className="w-full rounded-2xl border border-white/10 bg-white/5 p-4 text-left shadow-[0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-xl sm:p-5">

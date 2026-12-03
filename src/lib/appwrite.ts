@@ -14,6 +14,25 @@ function envOr(value: unknown, fallback: string): string {
   return trimmed || fallback
 }
 
+/**
+ * Aceita só IDs reais do Appwrite.
+ * Ignora vazio, placeholders (`[COLE_AQUI...]`) e lixo tipo `::: 6b0ede...`.
+ */
+export function isValidAppwriteTableId(
+  value: string | null | undefined,
+): boolean {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed) return false
+  if (/[\[\]]|COLE_AQUI|:::/i.test(trimmed)) return false
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,35}$/.test(trimmed)
+}
+
+function envTableId(value: unknown, fallback: string): string {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (isValidAppwriteTableId(trimmed)) return trimmed
+  return fallback
+}
+
 export const APPWRITE_ENDPOINT = envOr(
   import.meta.env.VITE_APPWRITE_ENDPOINT,
   'https://nyc.cloud.appwrite.io/v1',
@@ -58,10 +77,12 @@ export const APPWRITE_LIKED_TRACKS_TABLE_ID = LIKED_TRACKS_TABLE_ID
 /**
  * Tabela followed_artists (azuri_db).
  * Override: VITE_APPWRITE_FOLLOWED_ARTISTS_TABLE_ID
+ * IDs placeholder / inválidos caem no fallback real do painel.
  */
-export const FOLLOWED_ARTISTS_TABLE_ID =
-  import.meta.env.VITE_APPWRITE_FOLLOWED_ARTISTS_TABLE_ID ||
-  '6b0ede3e0013bfab68a3'
+export const FOLLOWED_ARTISTS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_FOLLOWED_ARTISTS_TABLE_ID,
+  '6b0ede3e0013bfab68a3',
+)
 
 export const APPWRITE_FOLLOWED_ARTISTS_TABLE_ID = FOLLOWED_ARTISTS_TABLE_ID
 

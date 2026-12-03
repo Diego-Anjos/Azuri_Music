@@ -10,15 +10,21 @@ import {
   type RefObject,
 } from 'react'
 import {
+  applySettingsToGraph,
+  audioContextRef,
+  ensureMasterGain,
+  getExistingGraph,
+  unlockAudioContext,
+  type AudioGraph,
+} from '../services/audioEngine'
+import {
   getAudioSettings,
-  getEffectiveEqGains,
   subscribeAudioSettings,
-  type AudioSettings,
-  type EqBands,
 } from '../services/audioSettingsService'
 import type { VideoKind } from '../services/videoService'
 import {
   usePlayerStore,
+  clampVolume,
   type VideoDisplayMode,
 } from '../store/usePlayerStore'
 import {
@@ -34,27 +40,10 @@ import {
 } from '../services/listeningHistory'
 import { appendListeningSeconds } from '../services/listeningStats'
 
-type FilterBank = {
-  subBass: BiquadFilterNode
-  bass: BiquadFilterNode
-  mid: BiquadFilterNode
-  presence: BiquadFilterNode
-  treble: BiquadFilterNode
-}
-
-type AudioGraph = {
-  context: AudioContext
-  source: MediaElementAudioSourceNode
-  filters: FilterBank
-  compressor: DynamicsCompressorNode
-  /** Master gain — sempre conectado a destination com valor finito em [0, 1+]. */
-  gain: GainNode
-}
-
 type PlayerContextValue = {
   /** true quando MediaElementSource conectou sem bloqueio CORS. */
   isEqActive: boolean
-  /** Garante audioCtx.resume() na interação de play. */
+  /** Garante audioCtx.resume() na interação de play (cria grafo se preciso). */
   resumeAudioContext: () => Promise<void>
   /** Marca faixa atual como fallback externo (iframe / CORS). */
   markExternalFallback: () => void
@@ -81,9 +70,6 @@ type PlayerContextValue = {
 
 const PlayerContext = createContext<PlayerContextValue | null>(null)
 
-/** Um MediaElementSource por elemento — sobrevive a remounts do StrictMode. */
-const graphByElement = new WeakMap<HTMLAudioElement, AudioGraph>()
-
 /** Ponte global — LyricsView fica fora do Provider no App.tsx. */
 let sharedAudioElement: HTMLAudioElement | null = null
 
@@ -96,131 +82,6 @@ export function registerPlayerAudioElement(el: HTMLAudioElement | null) {
   registerPlaybackAudioElement(el)
 }
 
-function applyEqGains(filters: FilterBank, gains: EqBands) {
-  filters.subBass.gain.value = gains.subBass
-  filters.bass.gain.value = gains.bass
-  filters.mid.gain.value = gains.mid
-  filters.presence.gain.value = gains.presence
-  filters.treble.gain.value = gains.treble
-}
-
-function applySettingsToGraph(graph: AudioGraph, settings: AudioSettings) {
-  applyEqGains(graph.filters, getEffectiveEqGains(settings))
-
-  const { compressor } = graph
-  if (settings.normalizeVolume) {
-    compressor.threshold.value = -18
-    compressor.knee.value = 12
-    compressor.ratio.value = 8
-    compressor.attack.value = 0.003
-    compressor.release.value = 0.2
-  } else {
-    // Limiter leve anti-clipping mesmo com normalize off
-    compressor.threshold.value = -3
-    compressor.knee.value = 0
-    compressor.ratio.value = 20
-    compressor.attack.value = 0.001
-    compressor.release.value = 0.1
-  }
-}
-
-function createEqFilter(
-  context: AudioContext,
-  type: BiquadFilterType,
-  frequency: number,
-  Q = 1,
-): BiquadFilterNode {
-  const filter = context.createBiquadFilter()
-  filter.type = type
-  filter.frequency.value = frequency
-  filter.Q.value = Q
-  filter.gain.value = 0
-  return filter
-}
-
-function buildGraph(
-  context: AudioContext,
-  audio: HTMLAudioElement,
-): AudioGraph {
-  const source = context.createMediaElementSource(audio)
-
-  const filters: FilterBank = {
-    subBass: createEqFilter(context, 'lowshelf', 60),
-    bass: createEqFilter(context, 'peaking', 230, 1.1),
-    mid: createEqFilter(context, 'peaking', 910, 1.1),
-    presence: createEqFilter(context, 'peaking', 3600, 1.1),
-    treble: createEqFilter(context, 'highshelf', 14000),
-  }
-
-  const compressor = context.createDynamicsCompressor()
-  const gain = context.createGain()
-  // Unity por padrão — volume fino fica em audio.volume / syncGainFromStore
-  gain.gain.value = 1
-
-  // source → EQ → compressor → gain → destination
-  source.connect(filters.subBass)
-  filters.subBass.connect(filters.bass)
-  filters.bass.connect(filters.mid)
-  filters.mid.connect(filters.presence)
-  filters.presence.connect(filters.treble)
-  filters.treble.connect(compressor)
-  compressor.connect(gain)
-  gain.connect(context.destination)
-
-  const graph = { context, source, filters, compressor, gain }
-  applySettingsToGraph(graph, getAudioSettings())
-  return graph
-}
-
-function ensureMasterGain(graph: AudioGraph): void {
-  if (graph.gain && Number.isFinite(graph.gain.gain.value)) {
-    if (graph.gain.gain.value < 0) graph.gain.gain.value = 0
-    return
-  }
-
-  try {
-    const gain = graph.context.createGain()
-    gain.gain.value = 1
-    try {
-      graph.compressor.disconnect()
-    } catch {
-      // já desconectado
-    }
-    graph.compressor.connect(gain)
-    gain.connect(graph.context.destination)
-    graph.gain = gain
-  } catch (error) {
-    console.warn('[Azuri EQ] falha ao anexar GainNode:', error)
-  }
-}
-
-function getOrCreateGraph(audio: HTMLAudioElement): AudioGraph | null {
-  const existing = graphByElement.get(audio)
-  if (existing && existing.context.state !== 'closed') {
-    ensureMasterGain(existing)
-    return existing
-  }
-
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext
-    if (!AudioCtx) return null
-
-    const context = new AudioCtx()
-    const graph = buildGraph(context, audio)
-    graphByElement.set(audio, graph)
-    return graph
-  } catch (error) {
-    console.warn(
-      '[Azuri EQ] Web Audio indisponível (CORS / elemento já conectado):',
-      error,
-    )
-    return null
-  }
-}
-
 type PlayerProviderProps = {
   children: ReactNode
   audioRef: RefObject<HTMLAudioElement | null>
@@ -231,6 +92,7 @@ type PlayerProviderProps = {
 /**
  * Grafo Web Audio + status isEqActive.
  * Envolve o player que possui o elemento <audio>.
+ * AudioContext só é criado sob gesto do usuário (lazy).
  */
 export function PlayerProvider({
   children,
@@ -286,30 +148,46 @@ export function PlayerProvider({
   }, [syncEqFlag])
 
   const resumeAudioContext = useCallback(async () => {
-    const graph = graphRef.current
-    if (!graph) {
-      const audio = audioRef.current
-      if (audio) {
-        const created = getOrCreateGraph(audio)
-        graphRef.current = created
-        if (created) syncEqFlag(true)
-      }
-    }
-    const active = graphRef.current
-    if (!active) return
+    const audio = audioRef.current
     try {
+      // Lazy create + resume síncrono no stack do gesto (sem await antes do resume)
+      const created = unlockAudioContext(audio)
+      graphRef.current = created
+      syncEqFlag(Boolean(created))
+
+      const active = graphRef.current
+      if (!active) return
+
       ensureMasterGain(active)
-      // Garante gain finito (evita grafo mudo por NaN)
       if (!active.gain || !Number.isFinite(active.gain.gain.value)) {
         if (active.gain) active.gain.gain.value = 1
       }
+
+      // Se ainda suspenso, aguarda o resume já disparado de forma sync
       if (active.context.state === 'suspended') {
         await active.context.resume()
       }
     } catch (error) {
       console.warn('[Azuri] AudioContext.resume() falhou:', error)
+      syncEqFlag(false)
     }
   }, [audioRef, syncEqFlag])
+
+  // Primeira interação da página: resume se o ctx já existir e estiver suspenso
+  useEffect(() => {
+    const onFirstGesture = () => {
+      if (audioContextRef.current?.state === 'suspended') {
+        void audioContextRef.current.resume()
+      }
+    }
+
+    window.addEventListener('pointerdown', onFirstGesture, { once: true })
+    window.addEventListener('keydown', onFirstGesture, { once: true })
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture)
+      window.removeEventListener('keydown', onFirstGesture)
+    }
+  }, [])
 
   // Media Session — controles do SO / teclas multimídia com o browser minimizado
   useEffect(() => {
@@ -462,9 +340,44 @@ export function PlayerProvider({
           // ignore seek race
         }
       }
-      audio.muted = volume <= 0
+
+      const safeVol = clampVolume(volume)
+      audio.volume = safeVol
+      // Força saída limpa do mute residual do clipe
+      audio.muted = false
+      if (safeVol <= 0) audio.muted = true
+
       if (isPlaying) {
-        void audio.play().catch(() => undefined)
+        const requestId = playRequestIdRef.current
+        const resume = async () => {
+          if (requestId !== playRequestIdRef.current) return
+          if (audio.readyState < 2) {
+            await new Promise<void>((resolve) => {
+              audio.addEventListener('canplay', () => resolve(), { once: true })
+            })
+          }
+          if (requestId !== playRequestIdRef.current) return
+          if (!usePlayerStore.getState().isPlaying) return
+          if (usePlayerStore.getState().isVideoMode) return
+
+          const vol = clampVolume(usePlayerStore.getState().volume)
+          audio.volume = vol
+          audio.muted = false
+          if (vol <= 0) audio.muted = true
+
+          try {
+            await unlockAudioContext(audio)
+            await audio.play()
+          } catch (error) {
+            const name =
+              error && typeof error === 'object' && 'name' in error
+                ? String((error as { name: unknown }).name)
+                : ''
+            // AbortError: deixa o MusicPlayer recuperar via canplay/retry
+            if (name === 'AbortError') return
+          }
+        }
+        void resume()
       }
     }
   }, [audioRef, isVideoMode, isPlaying, progress, volume])
@@ -484,9 +397,22 @@ export function PlayerProvider({
         state.isPlaying &&
         !state.isVideoMode &&
         state.localAudioUrl &&
-        audio.paused
+        audio.paused &&
+        audio.readyState >= 2
       ) {
-        void audio.play().catch(() => undefined)
+        const requestId = playRequestIdRef.current
+        const vol = clampVolume(state.volume)
+        audio.volume = vol
+        audio.muted = false
+        if (vol <= 0) audio.muted = true
+        void audio.play().catch((error) => {
+          if (requestId !== playRequestIdRef.current) return
+          const name =
+            error && typeof error === 'object' && 'name' in error
+              ? String((error as { name: unknown }).name)
+              : ''
+          if (name === 'AbortError') return
+        })
       }
     }
 
@@ -512,7 +438,8 @@ export function PlayerProvider({
     )
   }, [])
 
-  // Sem stream: limpa o <audio> nativo para não continuar tocando faixa anterior
+  // Stream URL: NÃO cria AudioContext aqui (evita suspended no load).
+  // Só reaplica EQ se o grafo já existir de uma interação anterior.
   useEffect(() => {
     registerPlayerAudioElement(audioRef.current)
     if (!streamUrl) {
@@ -525,7 +452,7 @@ export function PlayerProvider({
     let cancelled = false
     let raf = 0
 
-    const connect = (): boolean => {
+    const syncExisting = (): boolean => {
       if (cancelled) return false
       const audio = audioRef.current
       if (!audio) return false
@@ -534,13 +461,13 @@ export function PlayerProvider({
 
       try {
         if (audio.crossOrigin !== 'anonymous') {
-          // Só força CORS em URLs http(s); data/blob não precisam
           if (/^https?:\/\//i.test(streamUrl)) {
             audio.crossOrigin = 'anonymous'
           }
         }
 
-        const graph = getOrCreateGraph(audio)
+        // Lazy: só usa grafo se já foi criado sob gesto do usuário
+        const graph = getExistingGraph(audio)
         graphRef.current = graph
 
         if (!graph) {
@@ -548,27 +475,28 @@ export function PlayerProvider({
           return true
         }
 
+        applySettingsToGraph(graph, getAudioSettings())
         if (graph.context.state === 'suspended') {
+          // Não cria — só tenta resume se já existir (pode falhar sem gesto)
           void graph.context.resume().catch(() => undefined)
         }
-        applySettingsToGraph(graph, getAudioSettings())
         if (!cancelled) syncEqFlag(true)
       } catch (error) {
-        console.warn('[Azuri EQ] falha ao conectar grafo:', error)
+        console.warn('[Azuri EQ] falha ao sincronizar grafo:', error)
         if (!cancelled) syncEqFlag(false)
       }
 
       return true
     }
 
-    if (!connect()) {
+    if (!syncExisting()) {
       raf = window.requestAnimationFrame(() => {
-        connect()
+        syncExisting()
       })
     }
 
     const unsubscribe = subscribeAudioSettings(() => {
-      const graph = graphRef.current
+      const graph = graphRef.current ?? getExistingGraph(audioRef.current)
       if (!graph) return
       try {
         applySettingsToGraph(graph, getAudioSettings())
