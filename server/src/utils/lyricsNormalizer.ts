@@ -4,6 +4,9 @@ export type LyricsSearchVariant = {
   query: string
 }
 
+/** Confiança mínima (0–100) para aceitar/exibir letra automaticamente. */
+export const MIN_LYRICS_CONFIDENCE = 80
+
 /**
  * Remove tags de produção / MV — NUNCA trunca palavras do título.
  * CORE//UNBREAKABLE → CORE UNBREAKABLE (nome integral).
@@ -13,6 +16,9 @@ export function cleanLyricsTitle(rawTitle: string): string {
     .replace(/\/\/+/g, ' ')
     .replace(/[\/|｜]+/g, ' ')
     .replace(/【[^】]*】/g, ' ')
+    // Aspas japonesas: Not Tonight「ほんとに」 → Not Tonight (original fica na 1ª tentativa)
+    .replace(/「[^」]*」/g, ' ')
+    .replace(/『[^』]*』/g, ' ')
     .replace(
       /\s*[([{]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+[^)\]}]*[)\]}]?/gi,
       ' ',
@@ -63,8 +69,8 @@ function variantKey(title: string, artist: string): string {
 }
 
 /**
- * Gera pares de busca do mais específico ao mais amplo,
- * cobrindo remixes, feat., barras no título e underground.
+ * Gera pares de busca do mais específico ao mais amplo.
+ * Nunca gera variantes titleOnly (artista vazio) — evita homônimos.
  */
 export function buildSearchVariants(
   rawTitle: string,
@@ -75,23 +81,22 @@ export function buildSearchVariants(
 
   const push = (title: string, artist: string) => {
     const cleanTitle = title.trim()
-    if (!cleanTitle) return
     const cleanArtist = artist.trim()
+    if (!cleanTitle || !cleanArtist) return
     const key = variantKey(cleanTitle, cleanArtist)
     if (seen.has(key)) return
     seen.add(key)
     variants.push({
       title: cleanTitle,
       artist: cleanArtist,
-      query: cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle,
+      query: `${cleanArtist} ${cleanTitle}`,
     })
   }
 
   const originalTitle = rawTitle.trim()
   const titleFull = cleanLyricsTitle(rawTitle)
   const artistPrimary = cleanLyricsArtist(rawArtist)
-  // NÃO usar só o segmento antes de // (ex.: "CORE" de CORE//UNBREAKABLE) —
-  // isso gera falso negativo / match errado. Título integral sempre.
+  if (!artistPrimary) return variants
 
   // Genius: título original primeiro (CORE//UNBREAKABLE), depois limpo
   if (
@@ -101,23 +106,22 @@ export function buildSearchVariants(
     push(originalTitle, artistPrimary)
   }
 
-  // Mais específico → mais amplo
   push(titleFull, artistPrimary)
 
   // Artista bruto limpo só de hashtags (pode ajudar Genius/SoundCloud)
   const artistLoose = rawArtist.replace(/#\w+/g, ' ').replace(/\s{2,}/g, ' ').trim()
   if (artistLoose && artistLoose.toLowerCase() !== artistPrimary.toLowerCase()) {
-    if (
-      originalTitle &&
-      originalTitle.toLowerCase() !== titleFull.toLowerCase()
-    ) {
-      push(originalTitle, cleanLyricsArtist(artistLoose))
+    const loosePrimary = cleanLyricsArtist(artistLoose)
+    if (loosePrimary) {
+      if (
+        originalTitle &&
+        originalTitle.toLowerCase() !== titleFull.toLowerCase()
+      ) {
+        push(originalTitle, loosePrimary)
+      }
+      push(titleFull, loosePrimary)
     }
-    push(titleFull, cleanLyricsArtist(artistLoose))
   }
-
-  // Só título
-  push(titleFull, '')
 
   // Fallback: barras → espaço sem truncar, se limpeza esvaziou
   if (variants.length === 0) {
@@ -128,7 +132,6 @@ export function buildSearchVariants(
       .trim()
     const fallbackArtist = artistPrimary || rawArtist.trim()
     push(fallbackTitle, fallbackArtist)
-    push(fallbackTitle, '')
   }
 
   return variants
@@ -166,7 +169,23 @@ export function durationClose(
   return Math.abs(candidateSec - targetSec) <= tolerance
 }
 
-/** Normaliza artista para comparação: minúsculas, sem acentos/feat/#tags/sufixos. */
+/**
+ * Duration Gatekeeper para letras:
+ * rejeita se |track − candidate| > max(20s, 15% da duração da faixa).
+ * Sem duração em um dos lados → não bloqueia (fonte sem metadado).
+ */
+export function isLyricsDurationMatch(
+  trackDurationSec: number | null | undefined,
+  candidateDurationSec: number | null | undefined,
+): boolean {
+  if (trackDurationSec == null || trackDurationSec <= 0) return true
+  if (candidateDurationSec == null || candidateDurationSec <= 0) return true
+  const diff = Math.abs(trackDurationSec - candidateDurationSec)
+  const maxDiff = Math.max(20, trackDurationSec * 0.15)
+  return diff <= maxDiff
+}
+
+/** Normaliza artista para comparação: minúsculas, sem acentos/#tags/sufixos técnicos. */
 export function normalizeArtistForMatch(name: string): string {
   return name
     .normalize('NFD')
@@ -174,9 +193,9 @@ export function normalizeArtistForMatch(name: string): string {
     .toLowerCase()
     .replace(/#\w+/g, ' ')
     .replace(/\b(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\b/gi, ' ')
-    // Sufixos de canal/grupo (YouTube Topic, Official, VEVO, collectives)
+    // Apenas sufixos técnicos de canal (NÃO remove "band" de nomes como bandxz)
     .replace(
-      /\b(-?\s*)?(topic|official|vevo|records|music|channel|band|group|hololive|nijisanji)\b/gi,
+      /\b(-?\s*)?(topic|official|vevo|records|music|channel)\b/gi,
       ' ',
     )
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -184,50 +203,82 @@ export function normalizeArtistForMatch(name: string): string {
     .trim()
 }
 
+const ARTIST_SPLIT_RE = /\s*(?:,|&| feat\.?| ft\.?| featuring|\sx\s|\sX\s)\s+/i
+
+/** Separa colaborações em artistas individuais já normalizados. */
+export function splitArtistList(raw: string): string[] {
+  return raw
+    .split(ARTIST_SPLIT_RE)
+    .map((part) => normalizeArtistForMatch(part))
+    .filter(Boolean)
+}
+
+/** Nome completo do artista como token contíguo (evita 'ann' ⊂ 'shannon'). */
+function containsFullArtistName(haystack: string, artist: string): boolean {
+  if (!haystack || !artist) return false
+  if (haystack === artist) return true
+  const escaped = artist.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`)
+  return re.test(haystack)
+}
+
 /**
- * Exige que o artista candidato seja compatível com o esperado.
- * Pelo menos uma palavra-chave principal OU similaridade de tokens ≥ 0.5.
+ * Artist Gatekeeper: exige o artista principal da faixa no candidato.
+ * Igualdade exata após limpeza, ou substring completa do nome
+ * (ex.: 'koseki bijou' dentro de 'koseki bijou topic').
+ * Sem fuzzy por token isolado — 'remilia bandxz' ≠ 'fly by midnight'.
  */
 export function isArtistMatch(
   expectedArtist: string,
   candidateArtist: string,
 ): boolean {
-  const expected = normalizeArtistForMatch(expectedArtist)
-  const candidate = normalizeArtistForMatch(candidateArtist)
-  if (!expected || !candidate) return false
-  if (expected === candidate) return true
-  if (candidate.includes(expected) || expected.includes(candidate)) return true
+  const expectedParts = splitArtistList(expectedArtist)
+  const candidateParts = splitArtistList(candidateArtist)
+  const candidateFull = normalizeArtistForMatch(candidateArtist)
 
-  const expectedTokens = expected.split(/\s+/).filter(Boolean)
-  const candidateTokens = new Set(candidate.split(/\s+/).filter(Boolean))
-  const significant = expectedTokens.filter(
-    (token) => token.length >= 3 || expectedTokens.length === 1,
-  )
+  if (expectedParts.length === 0 || !candidateFull) return false
 
-  const hasKeyword = significant.some(
-    (token) => candidateTokens.has(token) || candidate.includes(token),
-  )
-  if (hasKeyword) return true
+  const primary = expectedParts[0]
+  if (!primary) return false
 
-  return tokenSimilarity(expected, candidate) >= 0.5
+  if (candidateParts.some((part) => part === primary)) return true
+  if (candidateFull === primary) return true
+  if (containsFullArtistName(candidateFull, primary)) return true
+
+  // Candidato cujo nome completo cabe no esperado (canal mais curto / primary)
+  if (
+    candidateParts.some(
+      (part) => part.length >= 3 && containsFullArtistName(primary, part),
+    )
+  ) {
+    return true
+  }
+
+  return false
 }
 
 /**
  * Normalização estrita de título para match de letras:
  * equaliza pontuação (//, /, -, :, colchetes) — CORE//UNBREAKABLE ≡ CORE UNBREAKABLE;
  * remove só tags técnicas (Official Audio, Visualizer, prod…);
- * mantém Pt. 2, Remix, anos e números relevantes.
+ * mantém Pt. 2, Remix, anos e números relevantes quando fazem parte do nome.
  */
 export function normalizeStrictTitle(raw: string): string {
   return raw
     .normalize('NFD')
     .replace(/\p{M}/gu, '')
     .toLowerCase()
-    // Símbolos → espaço nos dois lados do match (esperado e Genius)
     .replace(/\/\/+/g, ' ')
     .replace(/[\/|｜]+/g, ' ')
     .replace(/[-–—:_]+/g, ' ')
-    .replace(/[()[\]{}【】]/g, ' ')
+    // Remove tags entre parênteses/colchetes (Official Audio, MV, Remix tag…)
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(/「[^」]*」/g, ' ')
+    .replace(/『[^』]*』/g, ' ')
+    .replace(/[()[\]{}【】「」『』]/g, ' ')
     .replace(
       /\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+.+$/gi,
       ' ',
@@ -288,8 +339,8 @@ export function isTranslationMetadata(
 }
 
 /**
- * Match rigoroso título (≥85% tokens ou exato) + artista principal confirmado.
- * Impede puxar outra faixa parecida do mesmo artista ou página de tradução.
+ * Match rigoroso título (≥90% tokens ou exato) + artista principal confirmado.
+ * Impede puxar outra faixa parecida / homônima de outro artista.
  */
 export function isStrictTrackMatch(
   expectedTitle: string,
@@ -311,7 +362,69 @@ export function isStrictTrackMatch(
   const candidate = normalizeStrictTitle(candidateTitle)
   if (!expected || !candidate) return false
   if (expected === candidate) return true
-  return tokenSimilarity(expected, candidate) >= 0.85
+  return tokenSimilarity(expected, candidate) >= 0.9
+}
+
+/**
+ * Pontuação de confiança 0–100 para um candidato de letra.
+ * Artista/duração/título inválidos → 0. Exibir só se >= MIN_LYRICS_CONFIDENCE.
+ */
+export function lyricsMatchConfidence(options: {
+  expectedTitle: string
+  expectedArtist: string
+  candidateTitle: string
+  candidateArtist: string
+  trackDurationSec?: number | null
+  candidateDurationSec?: number | null
+}): number {
+  const {
+    expectedTitle,
+    expectedArtist,
+    candidateTitle,
+    candidateArtist,
+    trackDurationSec,
+    candidateDurationSec,
+  } = options
+
+  if (!expectedTitle?.trim() || !candidateTitle?.trim()) return 0
+  if (!expectedArtist?.trim() || !candidateArtist?.trim()) return 0
+  if (!isArtistMatch(expectedArtist, candidateArtist)) return 0
+  if (!isLyricsDurationMatch(trackDurationSec, candidateDurationSec)) return 0
+
+  if (
+    isTranslationMetadata(candidateTitle, expectedTitle) ||
+    isTranslationMetadata(candidateArtist, expectedTitle)
+  ) {
+    return 0
+  }
+
+  const expected = normalizeStrictTitle(expectedTitle)
+  const candidate = normalizeStrictTitle(candidateTitle)
+  if (!expected || !candidate) return 0
+
+  const titleSim =
+    expected === candidate ? 1 : tokenSimilarity(expected, candidate)
+  if (titleSim < 0.9) return 0
+
+  let score = Math.round(titleSim * 50)
+  score += 40 // artist gate já passou
+
+  if (
+    trackDurationSec != null &&
+    trackDurationSec > 0 &&
+    candidateDurationSec != null &&
+    candidateDurationSec > 0
+  ) {
+    const diff = Math.abs(trackDurationSec - candidateDurationSec)
+    if (diff <= 5) score += 10
+    else if (diff <= 12) score += 7
+    else score += 4
+  } else {
+    // Sem duração: não pune, mas não dá o bônus cheio
+    score += 5
+  }
+
+  return Math.max(0, Math.min(100, score))
 }
 
 /**

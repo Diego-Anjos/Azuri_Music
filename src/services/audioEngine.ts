@@ -26,6 +26,8 @@ export type AudioGraph = {
   compressor: DynamicsCompressorNode
   /** Master gain — sempre conectado a destination com valor finito em [0, 1+]. */
   gain: GainNode
+  /** Tap de análise (LED / ritmo) — opcional, conectado a partir do gain. */
+  analyser?: AnalyserNode
 }
 
 /** Um MediaElementSource por elemento — sobrevive a remounts do StrictMode. */
@@ -105,16 +107,41 @@ function buildGraph(
   filters.presence.connect(filters.treble)
   filters.treble.connect(compressor)
   compressor.connect(gain)
+  // Saída inicial; getOrCreateAnalyser reinsere analyser na cadeia gain → analyser → destination
   gain.connect(context.destination)
 
-  const graph = { context, source, filters, compressor, gain }
+  const graph: AudioGraph = { context, source, filters, compressor, gain }
   applySettingsToGraph(graph, getAudioSettings())
   return graph
+}
+
+function connectGainToOutput(graph: AudioGraph, gain: GainNode) {
+  try {
+    gain.disconnect()
+  } catch {
+    // já desconectado
+  }
+  if (graph.analyser) {
+    gain.connect(graph.analyser)
+    try {
+      graph.analyser.connect(graph.context.destination)
+    } catch {
+      // já conectado
+    }
+    return
+  }
+  gain.connect(graph.context.destination)
 }
 
 export function ensureMasterGain(graph: AudioGraph): void {
   if (graph.gain && Number.isFinite(graph.gain.gain.value)) {
     if (graph.gain.gain.value < 0) graph.gain.gain.value = 0
+    // Um único caminho até os alto-falantes (gain → analyser? → destination)
+    try {
+      connectGainToOutput(graph, graph.gain)
+    } catch {
+      // ignore
+    }
     return
   }
 
@@ -127,7 +154,7 @@ export function ensureMasterGain(graph: AudioGraph): void {
       // já desconectado
     }
     graph.compressor.connect(gain)
-    gain.connect(graph.context.destination)
+    connectGainToOutput(graph, gain)
     graph.gain = gain
   } catch (error) {
     console.warn('[Azuri EQ] falha ao anexar GainNode:', error)
@@ -185,6 +212,52 @@ export function getExistingGraph(
   const graph = graphByElement.get(audio)
   if (!graph || graph.context.state === 'closed') return null
   return graph
+}
+
+/**
+ * AnalyserNode compartilhado (fftSize 128) na cadeia principal:
+ * … → gain → analyser → destination
+ * Sem analyser.connect(destination) o navegador silencia o MediaElementSource.
+ * Retorna null se o grafo Web Audio não existir (YouTube iframe / CORS).
+ */
+export function getOrCreateAnalyser(
+  audio: HTMLAudioElement | null | undefined,
+): AnalyserNode | null {
+  const graph = getExistingGraph(audio)
+  if (!graph) return null
+
+  ensureMasterGain(graph)
+
+  if (graph.analyser && graph.analyser.context === graph.context) {
+    graph.analyser.fftSize = 128
+    graph.analyser.smoothingTimeConstant = 0.65
+    // Reafirma saída aos alto-falantes (StrictMode / remounts)
+    try {
+      graph.analyser.connect(graph.context.destination)
+    } catch {
+      // já conectado
+    }
+    return graph.analyser
+  }
+
+  try {
+    const analyser = graph.context.createAnalyser()
+    analyser.fftSize = 128
+    analyser.smoothingTimeConstant = 0.65
+    graph.analyser = analyser
+    // … → gain → analyser → destination (sem isso o MediaElementSource fica mudo)
+    connectGainToOutput(graph, graph.gain)
+    return analyser
+  } catch (error) {
+    console.warn('[Azuri] AnalyserNode indisponível:', error)
+    graph.analyser = undefined
+    try {
+      connectGainToOutput(graph, graph.gain)
+    } catch {
+      // ignore
+    }
+    return null
+  }
 }
 
 /**

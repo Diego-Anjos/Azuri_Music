@@ -11,20 +11,29 @@ const CACHE_DIR = resolve(SERVER_ROOT, 'cache')
 const CACHE_FILE = resolve(CACHE_DIR, 'ai-lyrics.json')
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024
 const MIN_AUDIO_BYTES = 10_000
-const MIN_GAP_SEC = 0.15
+const MIN_GAP_SEC = 0.25
 /** Último verso deve chegar pelo menos até ~75% da duração. */
 const MIN_END_COVERAGE = 0.75
+/** Salto máximo aceitável entre versos consecutivos (anomalia Gemini). */
+const MAX_LINE_JUMP_SEC = 35
+/** Fração máxima de linhas amontoadas nos últimos 10s da faixa. */
+const MAX_TAIL_CRAM_RATIO = 0.3
+const TAIL_WINDOW_SEC = 10
 const MAX_GEMINI_ATTEMPTS = 2
-/** Sync texto→timestamps sem áudio (legado / fallback rápido). */
+/** Sync texto→timestamps sem áudio (legado / fallback rápido ~3s). */
 const GEMINI_SYNC_TIMEOUT_MS = 8_000
-/** Alinhamento real com áudio (POST /api/lyrics/ai-sync) — cabe no timeout 40s do frontend. */
+/** Alinhamento real com áudio (POST /api/lyrics/ai-sync) — cabe no timeout 60s do frontend. */
 const GEMINI_AUDIO_SYNC_TIMEOUT_MS = 35_000
+/** Orçamento rígido: download/preparo de áudio para análise. */
+const AUDIO_CAPTURE_TIMEOUT_MS = 15_000
 const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000
 const GEMINI_PRIMARY_MODEL = 'gemini-2.5-flash'
 const GEMINI_FALLBACK_MODELS = [
   'gemini-2.0-flash',
   'gemini-2.5-flash-lite',
 ] as const
+/** yt-dlp: leve para AI-Sync, com fallback flexível (evita "format is not available"). */
+const AI_SYNC_YTDLP_FORMAT = 'bestaudio[abr<=64]/worstaudio/bestaudio/best'
 
 function serverPort() {
   return Number(process.env.PORT) || 3001
@@ -67,8 +76,13 @@ const audioBufferCache = new Map<
 >()
 
 function cacheKey(artist: string, title: string): string {
-  // v6 — só cache de sync com áudio real conta como AI-Sync
-  return `v6::${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}`
+  // v7 — invalida syncs antigos de letras erradas / match frouxo
+  return `v7::${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}`
+}
+
+/** Cache permanente por trackId — nunca reprocessa a mesma faixa. */
+function trackIdCacheKey(trackId: string): string {
+  return `v7::track::${trackId.trim()}`
 }
 
 function readAudioBufferCache(trackId?: string): CapturedAudio | null {
@@ -118,18 +132,18 @@ function isCacheCoverageValid(
   if (syncedLines.length < expectedLineCount) return false
   if (!durationSeconds || durationSeconds <= 0) return true
   const lastTime = syncedLines[syncedLines.length - 1]?.time ?? 0
-  return lastTime >= durationSeconds * MIN_END_COVERAGE
+  if (lastTime < durationSeconds * MIN_END_COVERAGE) return false
+  // Invalida caches antigos com stretch/amontoamento (freeze no meio da faixa)
+  if (hasTimestampAnomalies(syncedLines, durationSeconds)) return false
+  return true
 }
 
-function readCachedLines(
-  artist: string,
-  title: string,
+function readCacheEntry(
+  key: string,
   expectedLineCount: number,
   durationSeconds: number | null,
-  /** Se true, só aceita cache gerado com áudio real. */
-  requireAudioSynced = false,
+  requireAudioSynced: boolean,
 ): AiSyncedLine[] | null {
-  const key = cacheKey(artist, title)
   const mem = memoryCache.get(key)
   if (mem?.syncedLines?.length) {
     if (requireAudioSynced && mem.audioSynced !== true) {
@@ -171,7 +185,6 @@ function readCachedLines(
       })
       return disk.syncedLines
     } else {
-      // Invalida entrada incompleta / truncada
       const store = loadDiskCache()
       delete store[key]
       persistDiskCache(store)
@@ -183,6 +196,37 @@ function readCachedLines(
   return null
 }
 
+function readCachedLines(
+  artist: string,
+  title: string,
+  expectedLineCount: number,
+  durationSeconds: number | null,
+  /** Se true, só aceita cache gerado com áudio real. */
+  requireAudioSynced = false,
+  trackId?: string,
+): AiSyncedLine[] | null {
+  // Preferir cache por trackId — nunca reprocessa a mesma música
+  if (trackId?.trim()) {
+    const byTrack = readCacheEntry(
+      trackIdCacheKey(trackId),
+      expectedLineCount,
+      durationSeconds,
+      requireAudioSynced,
+    )
+    if (byTrack) {
+      console.debug('[AI-Sync] Cache hit por trackId', trackId)
+      return byTrack
+    }
+  }
+
+  return readCacheEntry(
+    cacheKey(artist, title),
+    expectedLineCount,
+    durationSeconds,
+    requireAudioSynced,
+  )
+}
+
 function writeCachedLines(
   artist: string,
   title: string,
@@ -190,20 +234,31 @@ function writeCachedLines(
   durationSeconds: number | null,
   expectedLineCount: number,
   audioSynced = false,
+  trackId?: string,
 ) {
-  // Duration/proporcional NÃO envenena o cache de AI-Sync com áudio
-  if (!audioSynced) return
-
-  const key = cacheKey(artist, title)
   const entry = {
     syncedLines,
     durationSeconds: durationSeconds ?? undefined,
     expectedLineCount,
-    audioSynced: true as const,
+    audioSynced,
   }
-  memoryCache.set(key, entry)
+
+  // Sempre grava por trackId (áudio ou duration-sync) — evita reprocessar
+  if (trackId?.trim()) {
+    const tKey = trackIdCacheKey(trackId)
+    memoryCache.set(tKey, entry)
+    const store = loadDiskCache()
+    store[tKey] = { ...entry, cachedAt: Date.now() }
+    persistDiskCache(store)
+  }
+
+  // Cache artist+title só para sync com áudio real (não envenena com duration)
+  if (!audioSynced) return
+
+  const key = cacheKey(artist, title)
+  memoryCache.set(key, { ...entry, audioSynced: true })
   const store = loadDiskCache()
-  store[key] = { ...entry, cachedAt: Date.now() }
+  store[key] = { ...entry, audioSynced: true, cachedAt: Date.now() }
   persistDiskCache(store)
 }
 
@@ -259,11 +314,13 @@ function isValidAudioBuffer(
 
 async function downloadUrlToAudio(
   url: string,
+  signal?: AbortSignal,
 ): Promise<{ base64: string; mimeType: string; bytes: number } | null> {
   if (!url) return null
 
   console.log(`[AI-Sync] Baixando áudio: ${url.slice(0, 120)}…`)
   const response = await fetch(url, {
+    signal,
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
@@ -299,10 +356,12 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
       '-m',
       'yt_dlp',
       '-f',
-      'bestaudio[abr<=160]/bestaudio',
+      AI_SYNC_YTDLP_FORMAT,
       '-g',
       '--no-playlist',
       '--no-warnings',
+      '--extractor-args',
+      'youtube:player_client=android,web',
       videoUrl,
     ]
 
@@ -348,11 +407,12 @@ function stripAiSyncQuerySuffixes(query: string): string {
     .trim()
 }
 
-/** Mesma cascata interna do /api/stream: play-dl search → yt-dlp → bytes. */
+/** Cascata interna leve: /api/stream quality=ai → yt-dlp abr≤64. */
 async function fetchInternalTrackAudio(
   title: string,
   artist: string,
   trackId?: string,
+  signal?: AbortSignal,
 ): Promise<{ base64: string; mimeType: string; bytes: number } | null> {
   const baseQuery = [artist, title].filter(Boolean).join(' ').trim()
   if (!baseQuery) return null
@@ -370,20 +430,22 @@ async function fetchInternalTrackAudio(
   ].filter((item): item is string => Boolean(item))
 
   for (const variant of searchVariants) {
+    if (signal?.aborted) return null
     const params = new URLSearchParams({
       query: variant,
-      // low = download rápido para AI-Sync (abr≤96)
-      quality: 'low',
+      // ai = stream mais leve (bestaudio[abr<=64]/worstaudio)
+      quality: 'ai',
     })
     if (title) params.set('title', title)
     if (artist) params.set('artist', artist)
     if (trackId) params.set('trackId', trackId)
     const proxyUrl = `${localOrigin()}/api/stream?${params.toString()}`
-    const viaProxy = await downloadUrlToAudio(proxyUrl)
+    const viaProxy = await downloadUrlToAudio(proxyUrl, signal)
     if (viaProxy) return viaProxy
   }
 
   for (const variant of searchVariants) {
+    if (signal?.aborted) return null
     try {
       const results = await play.search(variant, {
         limit: 1,
@@ -394,9 +456,10 @@ async function fetchInternalTrackAudio(
 
       const videoUrl = `https://www.youtube.com/watch?v=${first.id}`
       const directUrl = await resolveDirectAudioUrl(videoUrl)
-      const downloaded = await downloadUrlToAudio(directUrl)
+      const downloaded = await downloadUrlToAudio(directUrl, signal)
       if (downloaded) return downloaded
     } catch (error) {
+      if (signal?.aborted) return null
       console.warn(
         `[AI-Sync] Fallback YouTube/yt-dlp falhou para "${variant}":`,
         error,
@@ -413,40 +476,97 @@ async function captureAudio(options: {
   title: string
   artist: string
   trackId?: string
+  /** Mesmo vídeo/stream já resolvido no player — evita intro diferente. */
+  videoId?: string
   /** Só baixa /api/stream quando explicitamente permitido (POST /api/lyrics/ai-sync). */
   allowInternalStream?: boolean
+  signal?: AbortSignal
 }): Promise<CapturedAudio | null> {
   const cached = readAudioBufferCache(options.trackId)
   if (cached) return cached
 
   const resolved = resolveAudioFetchUrl(options.audioUrl)
   if (resolved) {
-    const downloaded = await downloadUrlToAudio(resolved)
+    console.log(
+      '[AI-Sync] Reutilizando audioUrl do player (mesmo stream da reprodução)',
+    )
+    const downloaded = await downloadUrlToAudio(resolved, options.signal)
     if (downloaded) {
       writeAudioBufferCache(options.trackId, downloaded)
       return downloaded
     }
-    console.warn('[AI-Sync] Download de audioUrl falhou')
+    console.warn('[AI-Sync] Download de audioUrl do player falhou')
   } else if (options.audioUrl) {
     console.warn(
       `[AI-Sync] audioUrl inválido/blob ("${options.audioUrl.slice(0, 40)}")`,
     )
   } else {
-    console.warn('[AI-Sync] audioUrl vazio — tentando stream interno se permitido')
+    console.warn('[AI-Sync] audioUrl vazio — tentando vídeo do player / stream interno')
+  }
+
+  // Mesmo videoId do player atual (Clipe / resolução YT) antes de nova busca
+  const videoId = options.videoId?.trim()
+  if (videoId && /^[\w-]{6,20}$/.test(videoId)) {
+    try {
+      console.log(
+        `[AI-Sync] Reutilizando videoId do player: ${videoId}`,
+      )
+      const videoUrl = `https://www.youtube.com/watch?v=${videoId}`
+      const directUrl = await resolveDirectAudioUrl(videoUrl)
+      const downloaded = await downloadUrlToAudio(directUrl, options.signal)
+      if (downloaded) {
+        writeAudioBufferCache(options.trackId, downloaded)
+        return downloaded
+      }
+    } catch (error) {
+      console.warn(
+        '[AI-Sync] Falha ao baixar videoId do player:',
+        error instanceof Error ? error.message : error,
+      )
+    }
   }
 
   if (!options.allowInternalStream) {
     return null
   }
 
-  console.warn('[AI-Sync] Fallback interno de stream (quality=low)')
+  console.warn('[AI-Sync] Fallback interno de stream (quality=ai, abr≤64)')
   const internal = await fetchInternalTrackAudio(
     options.title,
     options.artist,
     options.trackId,
+    options.signal,
   )
   if (internal) writeAudioBufferCache(options.trackId, internal)
   return internal
+}
+
+/**
+ * Captura áudio com orçamento rígido de 15s.
+ * Em timeout/falha retorna null para o caller cair no duration-sync Gemini.
+ */
+async function captureAudioWithBudget(
+  options: Parameters<typeof captureAudio>[0],
+): Promise<CapturedAudio | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), AUDIO_CAPTURE_TIMEOUT_MS)
+  try {
+    return await withTimeout(
+      captureAudio({ ...options, signal: controller.signal }),
+      AUDIO_CAPTURE_TIMEOUT_MS,
+      'audio.capture',
+    )
+  } catch (err) {
+    controller.abort()
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn(
+      `[AI-Sync] Download/preparo de áudio abortado (${AUDIO_CAPTURE_TIMEOUT_MS}ms):`,
+      message,
+    )
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function parseDuration(body: Record<string, unknown>): number | null {
@@ -578,46 +698,61 @@ async function generateContentWithModelFallback(
     : new Error(`${label} falhou em todos os modelos`)
 }
 
+/** Detecta saltos absurdos ou amontoamento no final (causa do “freeze” no meio). */
+function hasTimestampAnomalies(
+  synced: AiSyncedLine[],
+  durationSec: number | null,
+): boolean {
+  if (synced.length < 2) return false
+
+  for (let i = 1; i < synced.length; i++) {
+    const jump = synced[i].time - synced[i - 1].time
+    if (jump > MAX_LINE_JUMP_SEC) return true
+    if (jump < MIN_GAP_SEC - 1e-6) return true
+  }
+
+  if (durationSec && durationSec > 0) {
+    const hardCap = Math.max(0, durationSec - 0.5)
+    if (synced.some((line) => line.time > hardCap + 1e-6)) return true
+
+    const tailStart = Math.max(0, durationSec - TAIL_WINDOW_SEC)
+    const inTail = synced.filter((line) => line.time >= tailStart).length
+    if (inTail / synced.length > MAX_TAIL_CRAM_RATIO) return true
+  }
+
+  return false
+}
+
 /**
- * Se os timestamps ficarem comprimidos nos primeiros 75%, redistribui
- * preservando a ordem relativa até perto do fim vocal da faixa.
+ * Força ordem estritamente crescente (gap ≥ 0.25s) e teto duration-0.5.
+ * Não faz stretch global — evita jogar versos para o fim da faixa.
  */
-function stretchTimestampsToDuration(
+function enforceMonotonicTimestamps(
   synced: AiSyncedLine[],
   durationSec: number | null,
 ): AiSyncedLine[] {
-  if (!durationSec || durationSec <= 0 || synced.length < 2) return synced
+  if (synced.length === 0) return synced
 
-  const first = synced[0].time
-  const last = synced[synced.length - 1].time
-  if (last >= durationSec * MIN_END_COVERAGE) return synced
-  if (last <= first) return synced
+  const hardCap =
+    durationSec && durationSec > 0
+      ? Math.max(0, durationSec - 0.5)
+      : Number.POSITIVE_INFINITY
 
-  // Alvo: último verso perto do encerramento vocal (~92% ou duration-3s)
-  const targetEnd = Math.min(
-    Math.max(durationSec * 0.92, durationSec - 3),
-    Math.max(0, durationSec - 1.5),
-  )
-  if (targetEnd <= first) return synced
-
-  const span = last - first
-  const targetSpan = targetEnd - first
-  if (span <= 0 || targetSpan <= span * 1.02) return synced
-
-  const scale = targetSpan / span
   let prev = -MIN_GAP_SEC
   return synced.map((line, idx) => {
-    let time =
-      idx === 0
-        ? first
-        : first + (line.time - first) * scale
+    const remaining = synced.length - idx - 1
+    let time = Number(line.time)
+    if (!Number.isFinite(time) || time < 0) time = prev + MIN_GAP_SEC
     if (time < prev + MIN_GAP_SEC) time = prev + MIN_GAP_SEC
-    if (time > durationSec - (synced.length - idx - 1) * MIN_GAP_SEC) {
-      time = Math.max(
-        prev + MIN_GAP_SEC,
-        durationSec - (synced.length - idx - 1) * MIN_GAP_SEC,
-      )
+
+    if (Number.isFinite(hardCap)) {
+      const maxAllowed = hardCap - remaining * MIN_GAP_SEC
+      if (time > maxAllowed) {
+        time = Math.max(prev + MIN_GAP_SEC, maxAllowed)
+      }
+      if (time > hardCap) time = hardCap
     }
+
     time = Number(time.toFixed(2))
     prev = time
     return { ...line, time }
@@ -625,8 +760,77 @@ function stretchTimestampsToDuration(
 }
 
 /**
+ * Interpola trechos com salto > 35s entre âncoras vizinhas válidas.
+ * Se ainda houver anomalia → distribuição proporcional limpa (sem stretch).
+ */
+function sanitizeSyncedTimestamps(
+  synced: AiSyncedLine[],
+  durationSec: number | null,
+): AiSyncedLine[] {
+  if (synced.length === 0) return synced
+
+  let next = enforceMonotonicTimestamps(synced, durationSec)
+
+  if (!hasTimestampAnomalies(next, durationSec)) return next
+
+  console.warn(
+    '[AI-Sync] Timestamps anômalos detectados — interpolando trechos inválidos',
+  )
+
+  const times = next.map((line) => line.time)
+  for (let i = 1; i < times.length; i++) {
+    const jump = times[i] - times[i - 1]
+    if (jump <= MAX_LINE_JUMP_SEC) continue
+
+    // Procura a próxima âncora “estável” (salto seguinte ok ou fim)
+    let j = i
+    while (
+      j + 1 < times.length &&
+      times[j + 1] - times[j] > MAX_LINE_JUMP_SEC
+    ) {
+      j++
+    }
+
+    const left = times[i - 1]
+    const rightIdx = Math.min(j + 1, times.length - 1)
+    const right = times[rightIdx]
+    const span = rightIdx - (i - 1)
+    if (span <= 0) continue
+
+    // Se o lado direito também é absurdo em relação à duração, abandona
+    if (
+      durationSec &&
+      durationSec > 0 &&
+      (right - left > durationSec * 0.6 || right > durationSec - 0.5)
+    ) {
+      continue
+    }
+
+    for (let k = i; k < rightIdx; k++) {
+      times[k] = left + ((right - left) * (k - (i - 1))) / span
+    }
+    i = rightIdx
+  }
+
+  next = enforceMonotonicTimestamps(
+    next.map((line, idx) => ({ ...line, time: times[idx] })),
+    durationSec,
+  )
+
+  if (!hasTimestampAnomalies(next, durationSec)) return next
+
+  console.warn(
+    '[AI-Sync] Timestamps ainda distorcidos — fallback proporcional limpo (sem stretch)',
+  )
+  return buildProportionalSyncedLines(
+    synced.map((line) => line.text),
+    durationSec,
+  )
+}
+
+/**
  * Reconstrói syncedLines 1-para-1 com o texto original.
- * Interpola índices ausentes e força ordem crescente (gap ≥ 0.15s).
+ * Interpola índices ausentes, valida anomalias e evita stretch agressivo.
  */
 function rebuildSyncedLines(
   inputLines: string[],
@@ -648,8 +852,6 @@ function rebuildSyncedLines(
 
   if (byIndex.size === 0) return null
 
-  const maxTime =
-    durationSec && durationSec > 0 ? durationSec : Number.POSITIVE_INFINITY
   const times: Array<number | null> = inputLines.map((_, i) =>
     byIndex.has(i) ? byIndex.get(i)! : null,
   )
@@ -682,25 +884,12 @@ function rebuildSyncedLines(
     i = j
   }
 
-  const synced: AiSyncedLine[] = []
-  let prev = -MIN_GAP_SEC
+  const synced: AiSyncedLine[] = inputLines.map((text, idx) => ({
+    time: Number(times[idx] ?? 0),
+    text,
+  }))
 
-  for (let idx = 0; idx < inputLines.length; idx++) {
-    let time = Number(times[idx] ?? 0)
-    if (!Number.isFinite(time) || time < 0) time = prev + MIN_GAP_SEC
-    if (time < prev + MIN_GAP_SEC) time = prev + MIN_GAP_SEC
-
-    const remaining = inputLines.length - idx - 1
-    if (Number.isFinite(maxTime) && time > maxTime) {
-      time = Math.max(prev + MIN_GAP_SEC, maxTime - remaining * MIN_GAP_SEC)
-    }
-
-    time = Number(time.toFixed(2))
-    synced.push({ time, text: inputLines[idx] })
-    prev = time
-  }
-
-  return stretchTimestampsToDuration(synced, durationSec)
+  return sanitizeSyncedTimestamps(synced, durationSec)
 }
 
 function buildAlignmentPrompt(
@@ -850,8 +1039,8 @@ export type GeminiSyncResult =
 
 /**
  * Alinha letra plain → timestamps via Gemini 2.5 Flash (maxOutputTokens: 8192).
- * POST /api/lyrics/ai-sync: requireAudio=true → ouve áudio real (quality=low).
- * Sem áudio / requireAudio=false: sync por durationSeconds ou proporcional.
+ * POST /api/lyrics/ai-sync: tenta áudio real (quality=ai, ≤15s); se falhar →
+ * sync rápido Gemini por durationSeconds (~3s). Cache por trackId.
  */
 function resolveGeminiKey(): string {
   const key = (
@@ -891,11 +1080,13 @@ export async function trySyncPlainLyricsWithGemini(input: {
   lines: string[]
   durationSeconds?: number | null
   audioUrl?: string
+  /** videoId já resolvido no player — evita sync em outro upload/intro. */
+  videoId?: string
   trackId?: string
   force?: boolean
   /**
-   * true (POST /api/lyrics/ai-sync): obrigatório ouvir áudio real
-   * (audioUrl ou /api/stream quality=low por trackId).
+   * true (POST /api/lyrics/ai-sync): tenta áudio real primeiro
+   * (audioUrl do player ou /api/stream quality=ai); se >15s → Gemini duration.
    */
   requireAudio?: boolean
 }): Promise<GeminiSyncResult> {
@@ -920,6 +1111,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
       ? input.durationSeconds
       : null
   const requireAudio = input.requireAudio === true
+  const trackId = input.trackId?.trim() || undefined
 
   if (!title || !artist || lines.length === 0) {
     return {
@@ -934,21 +1126,24 @@ export async function trySyncPlainLyricsWithGemini(input: {
     lines: lines.length,
     durationSeconds,
     requireAudio,
-    trackId: input.trackId ?? null,
+    trackId: trackId ?? null,
+    hasAudioUrl: Boolean(input.audioUrl?.trim()),
   })
 
   if (!input.force) {
+    // Cache por trackId aceita áudio OU duration-sync (nunca reprocessa)
     const cached = readCachedLines(
       artist,
       title,
       lines.length,
       durationSeconds,
-      requireAudio,
+      false,
+      trackId,
     )
     if (cached) {
       console.debug('[Azuri Lyrics]', 'gemini.sync', 'cache-hit', {
         lines: cached.length,
-        audioSynced: requireAudio,
+        trackId: trackId ?? null,
       })
       return {
         ok: true,
@@ -959,7 +1154,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
     }
   }
 
-  // Sem exigir áudio e sem URL → sync rápido por duração (não usado no ai-sync)
+  // Sem exigir áudio e sem URL → sync rápido por duração
   const resolvedAudioUrl = resolveAudioFetchUrl(input.audioUrl ?? '')
   if (!requireAudio && !resolvedAudioUrl) {
     console.warn(
@@ -971,33 +1166,35 @@ export async function trySyncPlainLyricsWithGemini(input: {
       artist,
       lines,
       durationSeconds,
+      trackId,
     })
   }
 
-  const audio = await captureAudio({
+  // Orçamento rígido 15s no download/preparo — depois cai no duration-sync
+  const audio = await captureAudioWithBudget({
     audioUrl: input.audioUrl ?? '',
     title,
     artist,
-    trackId: input.trackId,
-    allowInternalStream: requireAudio || !resolvedAudioUrl,
+    trackId,
+    videoId: input.videoId,
+    // Só busca outro stream se o player não mandou áudio/vídeo resolvido
+    allowInternalStream:
+      requireAudio && !resolvedAudioUrl && !input.videoId?.trim(),
   })
 
   if (!audio) {
-    console.warn('[Azuri Lyrics]', 'gemini.sync', 'audio-capture-failed')
-    if (requireAudio) {
-      // AI-Sync sem áudio: proporcional (não inventa timestamps "de Gemini")
-      return proportionalSyncResult(
-        lines,
-        durationSeconds,
-        'Falha ao obter áudio para AI-Sync',
-      )
-    }
+    console.warn(
+      '[Azuri Lyrics]',
+      'gemini.sync',
+      'audio-capture-failed→duration-sync',
+    )
     return trySyncPlainLyricsByDuration({
       apiKey,
       title,
       artist,
       lines,
       durationSeconds,
+      trackId,
     })
   }
 
@@ -1042,20 +1239,14 @@ export async function trySyncPlainLyricsWithGemini(input: {
     }
 
     if (!parsed || parsed.matchesAudio === false) {
-      console.warn('[Azuri Lyrics]', 'gemini.sync', 'empty→fallback')
-      if (requireAudio) {
-        return proportionalSyncResult(
-          lines,
-          durationSeconds,
-          'Gemini não retornou alignments',
-        )
-      }
+      console.warn('[Azuri Lyrics]', 'gemini.sync', 'empty→duration-sync')
       return trySyncPlainLyricsByDuration({
         apiKey,
         title,
         artist,
         lines,
         durationSeconds,
+        trackId,
       })
     }
 
@@ -1068,21 +1259,15 @@ export async function trySyncPlainLyricsWithGemini(input: {
       console.warn(
         '[Azuri Lyrics]',
         'gemini.sync',
-        'incomplete→fallback',
+        'incomplete→duration-sync',
       )
-      if (requireAudio) {
-        return proportionalSyncResult(
-          lines,
-          durationSeconds,
-          'Alignments incompletos após áudio',
-        )
-      }
       return trySyncPlainLyricsByDuration({
         apiKey,
         title,
         artist,
         lines,
         durationSeconds,
+        trackId,
       })
     }
 
@@ -1093,12 +1278,14 @@ export async function trySyncPlainLyricsWithGemini(input: {
       durationSeconds,
       lines.length,
       true,
+      trackId,
     )
     console.debug('[Azuri Lyrics]', 'gemini.sync', 'hit', {
       lines: syncedLines.length,
       last: syncedLines.at(-1)?.time,
       durationSeconds,
       audioSynced: true,
+      trackId: trackId ?? null,
     })
 
     return {
@@ -1108,24 +1295,28 @@ export async function trySyncPlainLyricsWithGemini(input: {
       durationSeconds,
     }
   } catch (err) {
-    console.warn('[Azuri Lyrics]', 'gemini.sync', 'error→proportional', err)
-    return proportionalSyncResult(
+    console.warn('[Azuri Lyrics]', 'gemini.sync', 'error→duration-sync', err)
+    return trySyncPlainLyricsByDuration({
+      apiKey,
+      title,
+      artist,
       lines,
       durationSeconds,
-      err instanceof Error ? err.message : 'gemini.align falhou',
-    )
+      trackId,
+    })
   }
 }
 
-/** Sync texto→timestamps via Gemini sem áudio (âncora = durationSeconds, ≤8s). */
+/** Sync texto→timestamps via Gemini sem áudio (âncora = durationSeconds, ~3s). */
 async function trySyncPlainLyricsByDuration(input: {
   apiKey: string
   title: string
   artist: string
   lines: string[]
   durationSeconds: number | null
+  trackId?: string
 }): Promise<GeminiSyncResult> {
-  const { apiKey, title, artist, lines, durationSeconds } = input
+  const { apiKey, title, artist, lines, durationSeconds, trackId } = input
   if (!durationSeconds || durationSeconds <= 0) {
     return proportionalSyncResult(
       lines,
@@ -1139,6 +1330,7 @@ async function trySyncPlainLyricsByDuration(input: {
     artist,
     lines: lines.length,
     durationSeconds,
+    trackId: trackId ?? null,
   })
 
   try {
@@ -1216,10 +1408,20 @@ Responda apenas JSON: { "alignments": [{ "index": number, "startTime": number }]
       )
     }
 
-    writeCachedLines(artist, title, syncedLines, durationSeconds, lines.length)
+    // Cache por trackId mesmo sem áudio — evita reprocessar
+    writeCachedLines(
+      artist,
+      title,
+      syncedLines,
+      durationSeconds,
+      lines.length,
+      false,
+      trackId,
+    )
     console.debug('[Azuri Lyrics]', 'gemini.duration-sync', 'hit', {
       lines: syncedLines.length,
       last: syncedLines.at(-1)?.time,
+      trackId: trackId ?? null,
     })
 
     return {
@@ -1303,26 +1505,29 @@ export async function tryReconstructKnownLyricsWithGemini(input: {
       : 'desconhecida (~3–4 min se omitir)'
 
   try {
-    const prompt = `Você conhece letras oficiais de músicas publicadas (pop, hip-hop, rock, Hololive/VTuber, indie, etc.).
+    const prompt = `Você recupera APENAS a letra oficial EXATA da faixa pedida (artista + título juntos).
 
-Faixa solicitada:
+Faixa solicitada (obrigatório casar os dois):
 - Título original: "${originalTitle}"
 - Título normalizado: "${title}"
-- Artista: "${artist}"
+- Artista EXATO: "${artist}"
 - Duração alvo (durationSeconds): ${durationLabel}
 
 LRCLIB e Genius falharam. Sua tarefa:
-1. Se você CONHECE a letra desta música (incluindo originais Hololive/VTuber como CORE//UNBREAKABLE de Koseki Bijou, e hits populares), devolva known: true com a letra COMPLETA e timestamps aproximados (time em segundos) cobrindo a duração.
-2. Devolva known: false SOMENTE se você genuinamente NÃO souber nenhuma letra desta faixa específica — NÃO marque VTuber/Hololive como unknown só por serem VTubers.
+1. Se você tem CERTEZA da letra oficial desta faixa DESTE artista específico, devolva found: true com a letra COMPLETA e timestamps aproximados (time em segundos) cobrindo a duração.
+2. Se NÃO conhece com certeza a letra exata dessa combinação artista+título — inclusive faixas independentes/SoundCloud sem letra publicada — devolva EXATAMENTE: { "found": false }
 
-REGRAS:
-- NUNCA invente letra de OUTRA música.
-- NUNCA misture traduções.
-- Se known: true: inclua refrões repetidos, ponte e outro; timestamps crescentes; último verso perto do fim (~90% da duração).
-- maxOutputTokens alto — não truncar.
+REGRAS ABSOLUTAS:
+- NUNCA invente versos, preencha lacunas ou "adivinhe" a letra.
+- NUNCA use a letra de outra música com título igual/parecido (homônimo). Ex.: se pedirem "Again" de remilia bandxz, NÃO devolva "Again" de Fly By Midnight (nem de Aaliyah, etc.).
+- NUNCA misture traduções, covers, remixes ou versões de outro artista.
+- Se houver qualquer dúvida sobre artista ou título → found: false.
+- Se found: true: inclua refrões repetidos, ponte e outro; timestamps crescentes; último verso perto do fim (~90% da duração); maxOutputTokens alto — não truncar.
 
 Responda apenas JSON:
-{ "known": boolean, "lines": [{ "time": number, "text": string }] }`
+{ "found": false }
+ou
+{ "found": true, "lines": [{ "time": number, "text": string }] }`
 
     let rawText = ''
     try {
@@ -1336,7 +1541,7 @@ Responda apenas JSON:
             responseSchema: {
               type: Type.OBJECT,
               properties: {
-                known: { type: Type.BOOLEAN },
+                found: { type: Type.BOOLEAN },
                 lines: {
                   type: Type.ARRAY,
                   items: {
@@ -1349,7 +1554,7 @@ Responda apenas JSON:
                   },
                 },
               },
-              required: ['known', 'lines'],
+              required: ['found'],
             },
           },
         },
@@ -1375,15 +1580,18 @@ Responda apenas JSON:
     }
 
     const parsed = JSON.parse(rawText) as {
+      found?: boolean
       known?: boolean
       lines?: Array<{ time?: unknown; text?: unknown }>
     }
 
-    if (parsed.known === false) {
-      console.debug('[Azuri Lyrics]', 'gemini.reconstruct', 'unknown')
+    const found =
+      parsed.found === true || (parsed.found == null && parsed.known === true)
+    if (!found) {
+      console.debug('[Azuri Lyrics]', 'gemini.reconstruct', 'found:false')
       return {
         ok: false,
-        reason: 'Gemini não conhece a letra desta faixa',
+        reason: 'Gemini não conhece com certeza a letra desta faixa/artista',
         unknown: true,
       }
     }
@@ -1407,7 +1615,7 @@ Responda apenas JSON:
       return {
         ok: false,
         reason: 'Gemini devolveu letra insuficiente',
-        unknown: parsed.known !== true,
+        unknown: true,
       }
     }
 
@@ -1450,6 +1658,8 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
     const title = typeof body.title === 'string' ? body.title.trim() : ''
     const artist = typeof body.artist === 'string' ? body.artist.trim() : ''
     const audioUrl = typeof body.audioUrl === 'string' ? body.audioUrl.trim() : ''
+    const videoId =
+      typeof body.videoId === 'string' ? body.videoId.trim() : undefined
     const trackId =
       typeof body.trackId === 'string' ? body.trackId.trim() : undefined
     const lines = Array.isArray(body.lines)
@@ -1460,8 +1670,12 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
     const durationSeconds = parseDuration(body)
     const force = body.force === true
 
+    console.log('[Azuri Server Lyrics] ai-sync.request', {
+      title,
+      lines: lines?.length,
+    })
     console.log(
-      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'})…`,
+      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'}, audioUrl=${audioUrl ? 'yes' : 'no'}, videoId=${videoId ?? 'n/a'})…`,
     )
 
     const outcome = await trySyncPlainLyricsWithGemini({
@@ -1470,9 +1684,10 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
       lines,
       durationSeconds,
       audioUrl,
+      videoId,
       trackId,
       force,
-      // Sempre ouvir áudio real neste endpoint (quality=low / cache trackId)
+      // Tenta áudio real (≤15s); fallback Gemini duration-sync; cache por trackId
       requireAudio: true,
     })
 

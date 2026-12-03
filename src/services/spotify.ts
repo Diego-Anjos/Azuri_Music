@@ -711,6 +711,17 @@ async function fetchSoundCloudArtistTracks(
   }
 }
 
+/** ID Spotify real (22 chars alfanuméricos). Bloqueia name: / sc- / lixo. */
+function isValidSpotifyId(id: string | null | undefined): boolean {
+  if (!id?.trim()) return false
+  return /^[a-zA-Z0-9]{22}$/.test(id.trim())
+}
+
+function artistNameFromSyntheticId(id: string): string {
+  if (id.startsWith('name:')) return id.slice('name:'.length).trim()
+  return ''
+}
+
 async function fetchSpotifyArtistAlbums(
   token: string,
   artistId: string,
@@ -722,8 +733,8 @@ async function fetchSpotifyArtistAlbums(
 
   if (isSpotifyCoolingDown()) return albums
 
-  // 1) Discografia oficial — só com ID Spotify real (nunca sc-*)
-  if (!artistId.startsWith('sc-')) {
+  // 1) Discografia oficial — só com ID Spotify real (nunca name: / sc-*)
+  if (isValidSpotifyId(artistId)) {
     try {
       const res = await spotifyApiFetch(
         `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&limit=10&market=US`,
@@ -1780,14 +1791,47 @@ export async function getArtistProfile(
 ): Promise<ArtistProfile | null> {
   if (!id?.trim()) return null
 
-  // SoundCloud / IDs externos (ex.: sc-user-282118053) — nunca chamar Spotify.
-  if (id.startsWith('sc-')) {
-    return getArtistProfileFromCacheOrFallback(id, artistName)
+  const resolvedNameHint =
+    artistName?.trim() || artistNameFromSyntheticId(id) || undefined
+
+  // SoundCloud / name: / IDs inválidos — nunca GET /v1/artists/{id} (evita 400).
+  if (id.startsWith('sc-') || id.startsWith('name:') || !isValidSpotifyId(id)) {
+    if (
+      resolvedNameHint &&
+      !isSpotifyInCooldown() &&
+      !isSpotifyCoolingDown()
+    ) {
+      try {
+        const token = await getAccessToken()
+        const searchRes = await spotifyApiFetch(
+          `https://api.spotify.com/v1/search?q=${encodeURIComponent(resolvedNameHint)}&type=artist&limit=1`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        )
+        if (searchRes?.ok) {
+          const searchData =
+            (await searchRes.json()) as SpotifyArtistSearchApiPayload
+          const found = (searchData.artists?.items ?? []).find(
+            (item): item is SpotifyArtistApiPayload =>
+              item != null && Boolean(item.id) && Boolean(item.name),
+          )
+          if (found?.id && isValidSpotifyId(found.id)) {
+            // Continua o fluxo normal com o ID Spotify real
+            return getArtistProfile(found.id, found.name || resolvedNameHint)
+          }
+        }
+      } catch (error) {
+        console.warn(
+          '[spotify] Busca por nome (ID sintético) falhou:',
+          error,
+        )
+      }
+    }
+    return getArtistProfileFromCacheOrFallback(id, resolvedNameHint)
   }
 
   // Nunca quebrar no cooldown: cache → multi-fonte local/backend
   if (isSpotifyInCooldown()) {
-    return getArtistProfileFromCacheOrFallback(id, artistName)
+    return getArtistProfileFromCacheOrFallback(id, resolvedNameHint)
   }
 
   try {
@@ -1795,7 +1839,7 @@ export async function getArtistProfile(
     const headers = { Authorization: `Bearer ${token}` }
     let artistData: SpotifyArtistApiPayload | null = null
 
-    // 1. Tentar buscar pelo ID direto
+    // 1. Tentar buscar pelo ID Spotify válido
     const artistRes = await spotifyApiFetch(
       `https://api.spotify.com/v1/artists/${id}`,
       { headers },
@@ -1803,10 +1847,10 @@ export async function getArtistProfile(
 
     if (artistRes?.ok) {
       artistData = (await artistRes.json()) as SpotifyArtistApiPayload
-    } else if (artistName?.trim() && !isSpotifyCoolingDown()) {
+    } else if (resolvedNameHint && !isSpotifyCoolingDown()) {
       // 2. Fallback: se o ID falhar (ex.: mock), pesquisar pelo nome
       const searchRes = await spotifyApiFetch(
-        `https://api.spotify.com/v1/search?q=${encodeURIComponent(artistName.trim())}&type=artist&limit=1`,
+        `https://api.spotify.com/v1/search?q=${encodeURIComponent(resolvedNameHint)}&type=artist&limit=1`,
         { headers },
       )
       if (searchRes?.ok) {
@@ -1825,7 +1869,7 @@ export async function getArtistProfile(
 
     if (!artistData) {
       // Spotify sem resultado (ou 429 no meio) → cache / multi-fonte
-      return getArtistProfileFromCacheOrFallback(id, artistName)
+      return getArtistProfileFromCacheOrFallback(id, resolvedNameHint)
     }
 
     // 3. ESTRATÉGIA DE BUSCA — catalog + artist:"Nome" + discografia

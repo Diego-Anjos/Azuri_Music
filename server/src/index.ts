@@ -18,9 +18,13 @@ import {
   cleanLyricsTitle,
   durationClose,
   isArtistMatch,
+  isLyricsDurationMatch,
   isStrictTrackMatch,
   isTranslationMetadata,
   isValidLyricsText,
+  lyricsMatchConfidence,
+  MIN_LYRICS_CONFIDENCE,
+  normalizeStrictTitle,
   tokenSimilarity,
   type LyricsSearchVariant,
 } from './utils/lyricsNormalizer.js'
@@ -486,12 +490,20 @@ async function resolveArtistMeta(name: string): Promise<ArtistMetaPayload> {
   return { ...EMPTY_ARTIST_META }
 }
 
-type StreamQuality = 'low' | 'normal' | 'medium' | 'high' | 'ultra' | 'hifi'
+type StreamQuality =
+  | 'ai'
+  | 'low'
+  | 'normal'
+  | 'medium'
+  | 'high'
+  | 'ultra'
+  | 'hifi'
 
 function parseStreamQuality(value: unknown): StreamQuality {
   const raw =
     typeof value === 'string' ? value.trim().toLowerCase() : ''
   if (
+    raw === 'ai' ||
     raw === 'low' ||
     raw === 'normal' ||
     raw === 'medium' ||
@@ -504,20 +516,23 @@ function parseStreamQuality(value: unknown): StreamQuality {
   return 'high'
 }
 
-/** Seleção de bitrate via yt-dlp (abr ≈ kbps). Aceita low/normal/high/ultra/hifi. */
+/** Seleção de bitrate via yt-dlp (abr ≈ kbps). Sempre cai em bestaudio/best. */
 function qualityToYtDlpFormat(quality: StreamQuality): string {
   switch (quality) {
+    case 'ai':
+      // Stream leve para AI-Sync — fallback flexível evita "Requested format is not available"
+      return 'bestaudio[abr<=64]/worstaudio/bestaudio/best'
     case 'low':
-      return 'bestaudio[abr<=96]/bestaudio[abr<=128]/bestaudio'
+      return 'bestaudio[abr<=96]/bestaudio[abr<=128]/bestaudio/best'
     case 'normal':
     case 'medium':
-      return 'bestaudio[abr<=160]/bestaudio'
+      return 'bestaudio[abr<=160]/bestaudio/best'
     case 'hifi':
     case 'ultra':
       return 'bestaudio/best'
     case 'high':
     default:
-      return 'bestaudio[abr<=256]/bestaudio'
+      return 'bestaudio[abr<=256]/bestaudio/best'
   }
 }
 
@@ -670,6 +685,7 @@ function audioContextPenalty(
 function titleKeywordsPresent(
   expectedTitle: string,
   candidateTitle: string,
+  ratio = 0.7,
 ): boolean {
   const expectedTokens = streamTitleTokens(expectedTitle)
   if (expectedTokens.length === 0) return true
@@ -682,37 +698,113 @@ function titleKeywordsPresent(
   const hits = significant.filter(
     (token) => candidateSet.has(token) || candidateNorm.includes(token),
   )
-  // Exige a maioria das palavras-chave do título
-  return hits.length >= Math.ceil(significant.length * 0.7)
+  return hits.length >= Math.ceil(significant.length * ratio)
+}
+
+/**
+ * Duração padrão/placeholder (ex.: 120s do cliente) ou ausente:
+ * não usar como filtro rígido de diferença em segundos.
+ */
+function isEstimatedExpectedDuration(expectedDuration: number): boolean {
+  return (
+    !Number.isFinite(expectedDuration) ||
+    expectedDuration <= 0 ||
+    expectedDuration === 120
+  )
+}
+
+/** Artista com escrita japonesa / cirílica / hangul / etc. (não só latino). */
+function hasNonLatinScript(value: string): boolean {
+  return /[^\u0000-\u024F\u1E00-\u1EFF\s\d\p{P}\p{S}]/u.test(value.trim())
+}
+
+/**
+ * Aceita repost/archive/prod. de terceiros quando artista + título
+ * aparecem no título completo (ignora case, pontuação e tags ()/[]).
+ */
+function artistAndTitleAppearInFullTitle(
+  expectedArtist: string,
+  expectedTitle: string,
+  candidateTitle: string,
+): boolean {
+  const artist = expectedArtist.trim()
+  const title = expectedTitle.trim()
+  if (!artist || !title || !candidateTitle.trim()) return false
+
+  const artistOk =
+    isArtistMatch(artist, candidateTitle) ||
+    titleKeywordsPresent(artist, candidateTitle, 1)
+  const titleOk = titleKeywordsPresent(title, candidateTitle, 0.55)
+  return artistOk && titleOk
+}
+
+type StreamScoreResult = {
+  score: number
+  discardReason?: string
 }
 
 /**
  * Pontua candidato YouTube/SoundCloud para mode=audio (áudio oficial).
- * Prioriza Topic / Official Audio; penaliza videoclipes e versões alternativas.
+ * soft=true: aceita independentes/SoundCloud (prod., repost, ±35s).
  */
-function scoreStreamCandidate(
+function evaluateStreamCandidate(
   candidate: StreamCandidate,
   expectedTitle: string,
   expectedArtist: string,
   expectedDuration: number,
-): number {
-  if (!candidate.title?.trim() || !candidate.url) return Number.NEGATIVE_INFINITY
+  soft = false,
+): StreamScoreResult {
+  if (!candidate.title?.trim() || !candidate.url) {
+    return {
+      score: Number.NEGATIVE_INFINITY,
+      discardReason: 'sem título ou URL',
+    }
+  }
 
-  if (expectedTitle && !titleKeywordsPresent(expectedTitle, candidate.title)) {
-    return Number.NEGATIVE_INFINITY
+  const identityInTitle = artistAndTitleAppearInFullTitle(
+    expectedArtist,
+    expectedTitle,
+    candidate.title,
+  )
+
+  if (expectedTitle) {
+    if (soft) {
+      const sim = tokenSimilarity(expectedTitle, candidate.title)
+      const looseOk = titleKeywordsPresent(expectedTitle, candidate.title, 0.4)
+      if (!looseOk && sim < 0.35 && !identityInTitle) {
+        return {
+          score: Number.NEGATIVE_INFINITY,
+          discardReason: `título fraco (sim=${sim.toFixed(2)})`,
+        }
+      }
+    } else if (
+      !titleKeywordsPresent(expectedTitle, candidate.title) &&
+      !identityInTitle
+    ) {
+      return {
+        score: Number.NEGATIVE_INFINITY,
+        discardReason: 'título sem keywords da faixa',
+      }
+    }
   }
 
   const penalty = expectedTitle
     ? audioContextPenalty(candidate.title, expectedTitle)
     : 0
   // Descarte duro se a penalidade for aplicada e o match de título for fraco
-  if (penalty <= -150 && expectedTitle) {
+  if (penalty <= -150 && expectedTitle && !identityInTitle) {
     const sim = tokenSimilarity(expectedTitle, candidate.title)
-    if (sim < 0.55) return Number.NEGATIVE_INFINITY
+    const minSim = soft ? 0.35 : 0.55
+    if (sim < minSim) {
+      return {
+        score: Number.NEGATIVE_INFINITY,
+        discardReason: `contexto indesejado (clipe/remix) + título fraco (sim=${sim.toFixed(2)})`,
+      }
+    }
   }
 
   let score = 0
-  if (penalty !== 0) score += penalty
+  if (penalty !== 0) score += soft ? penalty * 0.55 : penalty
 
   if (expectedTitle) {
     score += tokenSimilarity(expectedTitle, candidate.title) * 40
@@ -725,13 +817,19 @@ function scoreStreamCandidate(
     expectedArtist && candidate.channel
       ? isArtistMatch(expectedArtist, candidate.channel)
       : false
+  // Repost/archive: artista+faixa no título completo contam como match de artista
+  const artistMatched = inTitle || inChannel || identityInTitle
 
   if (expectedArtist) {
-    if (inTitle || inChannel) {
-      score += inTitle && inChannel ? 35 : 25
-    } else {
-      score -= 20
+    if (!artistMatched) {
+      // Evita "Official Audio" genérico de outro artista (ex.: BROKEASF - Automatic)
+      return {
+        score: Number.NEGATIVE_INFINITY,
+        discardReason:
+          'artista ausente no título/canal (sem identity artist+title no título)',
+      }
     }
+    score += inTitle && inChannel ? 35 : identityInTitle && !inChannel ? 28 : 25
   }
 
   const titleLower = candidate.title.toLowerCase()
@@ -741,7 +839,8 @@ function scoreStreamCandidate(
   const hasAudioMarker =
     hasOfficialAudio ||
     /(?:^|[\s\-–—(])audio(?:$|[\s\-–—)])/.test(titleLower) ||
-    /\baudio only\b/.test(titleLower)
+    /\baudio only\b/.test(titleLower) ||
+    /\bprod\.?\b/i.test(titleLower)
   const topic = isTopicChannel(candidate.channel)
   const vevo = isVevoChannel(candidate.channel)
 
@@ -752,6 +851,13 @@ function scoreStreamCandidate(
     score += 55
   } else if (hasAudioMarker) {
     score += 30
+  } else if (
+    identityInTitle &&
+    /\b(archive|reupload|repost|prod\.?)\b/i.test(
+      `${candidate.title} ${candidate.channel ?? ''}`,
+    )
+  ) {
+    score += soft ? 18 : 10
   }
 
   // Videoclipe no título em mode=audio já penalizado; reforço se canal VEVO de clipe
@@ -761,32 +867,65 @@ function scoreStreamCandidate(
       titleLower,
     )
   ) {
-    score -= 80
+    score -= soft ? 40 : 80
   }
 
-  if (expectedDuration > 0) {
+  const estimatedDuration = isEstimatedExpectedDuration(expectedDuration)
+  if (estimatedDuration) {
+    // Placeholder (120s) / desconhecida: janela ampla de faixa musical
     const candDur = candidate.duration > 0 ? candidate.duration : 0
     if (candDur <= 0) {
-      score -= 8
+      score += 2
+    } else if (candDur >= 45 && candDur <= 420) {
+      score += 10
+    } else {
+      return {
+        score: Number.NEGATIVE_INFINITY,
+        discardReason: `duração fora da janela 45–420s (cand=${candDur}s, expected estimada=${expectedDuration || 'n/a'})`,
+      }
+    }
+  } else if (expectedDuration > 0) {
+    const candDur = candidate.duration > 0 ? candidate.duration : 0
+    if (candDur <= 0) {
+      score -= soft ? 4 : 8
     } else {
       const diff = Math.abs(candDur - expectedDuration)
-      // Prioriza ±6s (evita intros cinematográficas de clipe)
-      if (diff <= 6) score += 45
-      else if (diff <= 10) score += 20
-      else if (diff <= 15) score += 6
-      else if (diff <= 25) score -= 30
-      else return Number.NEGATIVE_INFINITY
+      if (soft) {
+        // Independentes / SC: tolerância ±35s
+        if (diff <= 6) score += 45
+        else if (diff <= 15) score += 22
+        else if (diff <= 35) score += 8
+        else if (diff <= 50) score -= 12
+        else {
+          return {
+            score: Number.NEGATIVE_INFINITY,
+            discardReason: `duração soft fora (±50s): cand=${candDur}s expected=${expectedDuration}s diff=${diff}s`,
+          }
+        }
+      } else {
+        // Prioriza ±6s (evita intros cinematográficas de clipe)
+        if (diff <= 6) score += 45
+        else if (diff <= 10) score += 20
+        else if (diff <= 15) score += 6
+        else if (diff <= 25) score -= 30
+        else {
+          return {
+            score: Number.NEGATIVE_INFINITY,
+            discardReason: `duração estrita fora (±25s): cand=${candDur}s expected=${expectedDuration}s diff=${diff}s`,
+          }
+        }
+      }
     }
   }
 
-  if (expectedDuration <= 0 && candidate.duration > 0) {
+  if (estimatedDuration && candidate.duration > 0) {
     if (candidate.duration > 60 * 12) score -= 30
     else if (candidate.duration <= 60 * 8) score += 4
   }
 
-  if (candidate.source === 'soundcloud') score += 2
+  if (candidate.source === 'soundcloud') score += soft ? 6 : 2
 
-  return score
+  return { score }
 }
 
 function streamCacheKey(input: StreamResolveInput): string {
@@ -843,29 +982,195 @@ function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
   }
 }
 
+type YoutubeSearchResult = {
+  candidates: StreamCandidate[]
+  failed: boolean
+}
+
 async function searchYoutubeCandidates(
   searchQuery: string,
-): Promise<StreamCandidate[]> {
+): Promise<YoutubeSearchResult> {
   try {
     const results = await play.search(searchQuery, {
       limit: 5,
       source: { youtube: 'video' },
     })
-    if (!Array.isArray(results)) return []
-    return results
-      .filter((item) => item?.id)
-      .map((item) => ({
-        id: String(item.id),
-        title: item.title ?? '',
-        url: `https://www.youtube.com/watch?v=${item.id}`,
-        duration: Number(item.durationInSec) || 0,
-        channel: item.channel?.name ?? undefined,
-        source: 'youtube' as const,
-      }))
+    if (!Array.isArray(results) || results.length === 0) {
+      return { candidates: [], failed: false }
+    }
+    return {
+      candidates: results
+        .filter((item) => item?.id)
+        .map((item) => ({
+          id: String(item.id),
+          title: item.title ?? '',
+          url: `https://www.youtube.com/watch?v=${item.id}`,
+          duration: Number(item.durationInSec) || 0,
+          channel: item.channel?.name ?? undefined,
+          source: 'youtube' as const,
+        })),
+      failed: false,
+    }
   } catch (error) {
-    console.warn(`[stream] ytsearch5 falhou para "${searchQuery}":`, error)
-    return []
+    console.warn(`[stream] play-dl ytsearch falhou para "${searchQuery}":`, error)
+    return { candidates: [], failed: true }
   }
+}
+
+/**
+ * Fallback de busca via yt-dlp (ytsearchN: / scsearchN:) quando play-dl
+ * retorna vazio ou falha — cobre artistas independentes / SoundCloud.
+ */
+function searchYtDlpCandidates(
+  searchQuery: string,
+  source: 'youtube' | 'soundcloud',
+  limit = 5,
+): Promise<StreamCandidate[]> {
+  const trimmed = searchQuery.trim()
+  if (!trimmed) return Promise.resolve([])
+
+  const safeLimit = Math.max(1, Math.min(Math.round(limit) || 5, 20))
+  const prefix =
+    source === 'soundcloud' ? `scsearch${safeLimit}` : `ytsearch${safeLimit}`
+
+  return new Promise((resolve) => {
+    const args = [
+      '-m',
+      'yt_dlp',
+      '--flat-playlist',
+      '--dump-json',
+      '--no-warnings',
+      `${prefix}:${trimmed}`,
+    ]
+
+    const child = spawn('python', args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8')
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+    child.on('error', (error) => {
+      console.warn(
+        `[stream] yt-dlp ${prefix} spawn falhou para "${trimmed}":`,
+        error,
+      )
+      resolve([])
+    })
+    child.on('close', (code) => {
+      const lines = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+
+      if (lines.length === 0) {
+        if (code !== 0) {
+          console.warn(
+            `[stream] yt-dlp ${prefix} vazio para "${trimmed}" (code=${code}): ${stderr.trim().slice(0, 200)}`,
+          )
+        }
+        resolve([])
+        return
+      }
+
+      const results: StreamCandidate[] = []
+      for (const line of lines) {
+        try {
+          const item = JSON.parse(line) as {
+            id?: string | number
+            title?: string
+            duration?: number
+            uploader?: string
+            channel?: string
+            creator?: string
+            webpage_url?: string
+            url?: string
+            original_url?: string
+          }
+          const rawId = item.id != null ? String(item.id) : ''
+          if (!rawId && !item.webpage_url && !item.url) continue
+
+          const duration =
+            typeof item.duration === 'number' && item.duration > 0
+              ? Math.round(item.duration)
+              : 0
+          const channel = item.uploader || item.channel || item.creator
+
+          if (source === 'soundcloud') {
+            const url =
+              item.webpage_url || item.url || item.original_url || ''
+            if (!url) continue
+            results.push({
+              id: `sc-${rawId || url}`,
+              title: item.title ?? '',
+              url,
+              duration,
+              channel,
+              source: 'soundcloud',
+            })
+          } else {
+            const url =
+              item.webpage_url ||
+              (rawId ? `https://www.youtube.com/watch?v=${rawId}` : '') ||
+              item.url ||
+              ''
+            if (!rawId && !url) continue
+            results.push({
+              id: rawId || url,
+              title: item.title ?? '',
+              url,
+              duration,
+              channel,
+              source: 'youtube',
+            })
+          }
+        } catch {
+          // linha JSON inválida — ignora
+        }
+      }
+
+      resolve(results)
+    })
+  })
+}
+
+/** Descarta preview (SNIP), DRM/BLOCK e faixas não streamáveis antes do yt-dlp. */
+function isPlayableSoundCloudTrack(track: {
+  title?: string
+  permalink_url?: string
+  duration?: number
+  policy?: string
+  streamable?: boolean
+  media?: { transcodings?: unknown[] }
+}): boolean {
+  if (!track.permalink_url || !track.title) return false
+  if (track.streamable === false) return false
+
+  const policy = String(track.policy ?? '').toUpperCase()
+  if (policy === 'SNIP' || policy === 'BLOCK' || policy === 'DRM') {
+    return false
+  }
+
+  if (/\b(preview|snippet|drm)\b/i.test(track.title)) return false
+
+  // SNIP/preview costuma vir com ~30s mesmo quando policy falta
+  if (
+    typeof track.duration === 'number' &&
+    track.duration > 0 &&
+    track.duration <= 35_000 &&
+    (!track.media?.transcodings || track.media.transcodings.length === 0)
+  ) {
+    return false
+  }
+
+  return true
 }
 
 async function searchSoundCloudCandidates(
@@ -883,11 +1188,14 @@ async function searchSoundCloudCandidates(
         title?: string
         duration?: number
         permalink_url?: string
+        policy?: string
+        streamable?: boolean
+        media?: { transcodings?: unknown[] }
         user?: { username?: string }
       }> | null
     }
     return (data.collection ?? [])
-      .filter((track) => track.permalink_url && track.title)
+      .filter((track) => isPlayableSoundCloudTrack(track))
       .map((track) => ({
         id: `sc-${track.id ?? track.permalink_url}`,
         title: track.title ?? '',
@@ -924,19 +1232,55 @@ function rankStreamCandidates(
   expectedTitle: string,
   expectedArtist: string,
   expectedDuration: number,
+  soft = false,
+  logDiscards = false,
 ): ResolvedStream[] {
   const scored: ResolvedStream[] = []
+  const durationKnown = !isEstimatedExpectedDuration(expectedDuration)
+  const minScore = soft
+    ? durationKnown
+      ? 4
+      : 0
+    : durationKnown
+      ? 20
+      : 5
 
   for (const candidate of candidates) {
-    const score = scoreStreamCandidate(
+    const { score, discardReason } = evaluateStreamCandidate(
       candidate,
       expectedTitle,
       expectedArtist,
       expectedDuration,
+      soft,
     )
-    if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) continue
-    if (expectedDuration > 0 && score < 20) continue
-    if (expectedDuration <= 0 && score < 5) continue
+    if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) {
+      if (logDiscards) {
+        console.log('[stream.debug]', {
+          event: 'discard',
+          soft,
+          title: candidate.title,
+          duration: candidate.duration,
+          source: candidate.source,
+          channel: candidate.channel ?? null,
+          reason: discardReason ?? 'score inválido',
+        })
+      }
+      continue
+    }
+    if (score < minScore) {
+      if (logDiscards) {
+        console.log('[stream.debug]', {
+          event: 'discard',
+          soft,
+          title: candidate.title,
+          duration: candidate.duration,
+          source: candidate.source,
+          channel: candidate.channel ?? null,
+          reason: `score ${score.toFixed(1)} < minScore ${minScore}`,
+        })
+      }
+      continue
+    }
     scored.push(toResolvedStream(candidate, score))
   }
 
@@ -950,14 +1294,35 @@ function pickBestStreamCandidate(
   expectedArtist: string,
   expectedDuration: number,
 ): ResolvedStream | null {
+  const strict = rankStreamCandidates(
+    candidates,
+    expectedTitle,
+    expectedArtist,
+    expectedDuration,
+    false,
+  )
+  if (strict[0]) return strict[0]
   return (
     rankStreamCandidates(
       candidates,
       expectedTitle,
       expectedArtist,
       expectedDuration,
+      true,
     )[0] ?? null
   )
+}
+
+function pushUniqueCandidates(
+  target: StreamCandidate[],
+  seenIds: Set<string>,
+  incoming: StreamCandidate[],
+) {
+  for (const candidate of incoming) {
+    if (seenIds.has(candidate.id)) continue
+    seenIds.add(candidate.id)
+    target.push(candidate)
+  }
 }
 
 async function collectStreamCandidates(
@@ -1000,26 +1365,256 @@ async function collectStreamCandidates(
   const seenIds = new Set<string>()
   const candidates: StreamCandidate[] = []
 
+  let playDlCount = 0
+  let playDlFailed = false
+  let soundCloudApiCount = 0
+  let ytDlpYoutubeCount = 0
+  let ytDlpSoundCloudCount = 0
+  let ytDlpRan = false
+
+  const countIdentityHits = (pool: StreamCandidate[]) =>
+    pool.filter((c) => {
+      if (
+        expectedArtist &&
+        expectedTitle &&
+        artistAndTitleAppearInFullTitle(
+          expectedArtist,
+          expectedTitle,
+          c.title,
+        )
+      ) {
+        return true
+      }
+      const channelHit =
+        Boolean(expectedArtist) &&
+        Boolean(c.channel) &&
+        isArtistMatch(expectedArtist, c.channel as string)
+      const titleHit = expectedTitle
+        ? titleKeywordsPresent(expectedTitle, c.title, 0.55)
+        : true
+      return channelHit && titleHit
+    }).length
+
+  const runYtDlpFallback = async (reason: string) => {
+    const ytDlpJobs: Array<Promise<StreamCandidate[]>> = []
+    if (expectedArtist && expectedTitle) {
+      ytDlpJobs.push(
+        searchYtDlpCandidates(
+          `${expectedArtist} ${expectedTitle}`,
+          'youtube',
+          6,
+        ),
+        searchYtDlpCandidates(
+          `${expectedTitle} ${expectedArtist}`,
+          'youtube',
+          5,
+        ),
+        searchYtDlpCandidates(
+          `${expectedArtist} ${expectedTitle}`,
+          'soundcloud',
+          6,
+        ),
+      )
+    } else if (primaryQuery) {
+      ytDlpJobs.push(
+        searchYtDlpCandidates(primaryQuery, 'youtube', 6),
+        searchYtDlpCandidates(primaryQuery, 'soundcloud', 6),
+      )
+    }
+
+    if (ytDlpJobs.length === 0) return
+
+    ytDlpRan = true
+    console.log(
+      `[stream] Fallback yt-dlp (ytsearch6/ytsearch5/scsearch6) para "${primaryQuery}" (${reason})`,
+    )
+    const batches = await Promise.all(ytDlpJobs)
+    for (const batch of batches) {
+      for (const item of batch) {
+        if (item.source === 'youtube') ytDlpYoutubeCount += 1
+        else ytDlpSoundCloudCount += 1
+      }
+      pushUniqueCandidates(candidates, seenIds, batch)
+    }
+  }
+
   for (const q of uniqueQueries) {
-    const [yt, sc] = await Promise.all([
+    const [ytResult, sc] = await Promise.all([
       searchYoutubeCandidates(q),
       searchSoundCloudCandidates(q),
     ])
-    for (const candidate of [...yt, ...sc]) {
-      if (seenIds.has(candidate.id)) continue
-      seenIds.add(candidate.id)
-      candidates.push(candidate)
-    }
+    if (ytResult.failed) playDlFailed = true
+    playDlCount += ytResult.candidates.length
+    soundCloudApiCount += sc.length
+    pushUniqueCandidates(candidates, seenIds, [
+      ...ytResult.candidates,
+      ...sc,
+    ])
     // Já temos candidatos suficientes para pontuar
     if (candidates.length >= 10) break
   }
 
-  const ranked = rankStreamCandidates(
+  const identityHits = countIdentityHits(candidates)
+  // play-dl falhou / <3 resultados / ou só lixo sem artista+faixa → yt-dlp
+  const needsYtDlpFallback =
+    playDlFailed || playDlCount < 3 || identityHits < 1
+
+  if (needsYtDlpFallback) {
+    await runYtDlpFallback(
+      `play-dl failed=${playDlFailed}, count=${playDlCount}, identityHits=${identityHits}`,
+    )
+  }
+
+  console.log('[stream.debug]', {
+    event: 'raw_candidates',
+    query: primaryQuery,
+    expectedTitle,
+    expectedArtist,
+    expectedDuration,
+    estimatedDuration: isEstimatedExpectedDuration(expectedDuration),
+    playDlCount,
+    playDlFailed,
+    soundCloudApiCount,
+    ytDlpYoutubeCount,
+    ytDlpSoundCloudCount,
+    identityHits: countIdentityHits(candidates),
+    uniqueTotal: candidates.length,
+    samples: candidates.slice(0, 12).map((c) => ({
+      title: c.title,
+      duration: c.duration,
+      source: c.source,
+      channel: c.channel ?? null,
+    })),
+  })
+
+  let ranked = rankStreamCandidates(
     candidates,
     expectedTitle,
     expectedArtist,
     expectedDuration,
+    false,
+    true,
   )
+
+  // Segunda passagem flexível — independentes / prod. / ±35s / reposts
+  if (ranked.length === 0 && candidates.length > 0) {
+    console.warn(
+      `[stream] Filtro estrito zerou candidatos (${candidates.length} brutos) — soft pass para "${primaryQuery}"`,
+    )
+    ranked = rankStreamCandidates(
+      candidates,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+      true,
+      true,
+    )
+  }
+
+  // Último recurso: se ainda vazio e yt-dlp não rodou, força busca rápida
+  if (ranked.length === 0 && !ytDlpRan) {
+    await runYtDlpFallback('ranked vazio após play-dl/SC')
+    console.log('[stream.debug]', {
+      event: 'raw_candidates_after_ytdlp',
+      query: primaryQuery,
+      ytDlpYoutubeCount,
+      ytDlpSoundCloudCount,
+      uniqueTotal: candidates.length,
+      identityHits: countIdentityHits(candidates),
+    })
+    ranked = rankStreamCandidates(
+      candidates,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+      false,
+      true,
+    )
+    if (ranked.length === 0 && candidates.length > 0) {
+      ranked = rankStreamCandidates(
+        candidates,
+        expectedTitle,
+        expectedArtist,
+        expectedDuration,
+        true,
+        true,
+      )
+    }
+  }
+
+  // Artistas com escrita não-latina (ex.: 古石ビジュー): busca só pelo título
+  if (
+    ranked.length === 0 &&
+    expectedTitle &&
+    expectedArtist &&
+    hasNonLatinScript(expectedArtist)
+  ) {
+    console.log(
+      `[stream] Fallback título-only (artista não-latino) para "${expectedTitle}"`,
+    )
+    const titleOnlyBatches = await Promise.all([
+      searchYtDlpCandidates(`${expectedTitle} official`, 'youtube', 6),
+      searchYtDlpCandidates(`${expectedTitle} audio`, 'youtube', 6),
+      searchYoutubeCandidates(`${expectedTitle} Official Audio`),
+      searchYoutubeCandidates(`${expectedTitle} Audio`),
+    ])
+    for (const batch of titleOnlyBatches) {
+      const list = Array.isArray(batch)
+        ? batch
+        : (batch as YoutubeSearchResult).candidates
+      for (const item of list) {
+        if (item.source === 'youtube') ytDlpYoutubeCount += 1
+      }
+      pushUniqueCandidates(candidates, seenIds, list)
+    }
+
+    // Validação por duração: soft ranking prioriza match temporal da faixa
+    ranked = rankStreamCandidates(
+      candidates,
+      expectedTitle,
+      '', // sem exigir artista no canal (nome não-latino raramente aparece)
+      expectedDuration,
+      false,
+      true,
+    )
+    if (ranked.length === 0 && candidates.length > 0) {
+      ranked = rankStreamCandidates(
+        candidates,
+        expectedTitle,
+        '',
+        expectedDuration,
+        true,
+        true,
+      )
+    }
+
+    console.log('[stream.debug]', {
+      event: 'non_latin_title_fallback',
+      query: primaryQuery,
+      expectedTitle,
+      expectedArtist,
+      uniqueTotal: candidates.length,
+      rankedCount: ranked.length,
+      top: ranked.slice(0, 5).map((r) => ({
+        title: r.title,
+        duration: r.duration,
+        source: r.source,
+        score: Number(r.score.toFixed(1)),
+      })),
+    })
+  }
+
+  console.log('[stream.debug]', {
+    event: 'ranked_summary',
+    query: primaryQuery,
+    rankedCount: ranked.length,
+    top: ranked.slice(0, 5).map((r) => ({
+      title: r.title,
+      duration: r.duration,
+      source: r.source,
+      score: Number(r.score.toFixed(1)),
+    })),
+  })
 
   return { primaryQuery, expectedDuration, ranked }
 }
@@ -1104,9 +1699,102 @@ async function resolvePlayableStream(
   return null
 }
 
+/**
+ * Resolve + proxy com fallback imediato no próximo candidato (e SoundCloud)
+ * quando o googlevideo devolve HTTP 403 — evita atrasar o início da reprodução.
+ */
+async function resolveAndProxyPlayableStream(
+  req: express.Request,
+  res: express.Response,
+  input: StreamResolveInput,
+  quality: StreamQuality,
+): Promise<boolean> {
+  const cacheKey = streamCacheKey(input)
+  const cached = streamResolveCache.get(cacheKey)
+
+  const tryProxyCandidate = async (
+    candidate: ResolvedStream,
+  ): Promise<'ok' | 'forbidden' | 'failed'> => {
+    try {
+      console.log(
+        `[stream] Tentando score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
+      )
+      const directUrl = await resolveDirectAudioUrl(candidate.url, quality)
+      try {
+        await proxyAudioFromUrl(req, res, directUrl)
+        streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
+        return 'ok'
+      } catch (proxyError) {
+        if (isUpstreamForbiddenError(proxyError) && !res.headersSent) {
+          console.warn(
+            `[stream] Upstream 403 (${candidate.source}) — fallback imediato para próximo candidato`,
+          )
+          return 'forbidden'
+        }
+        throw proxyError
+      }
+    } catch (error) {
+      console.warn(
+        `[stream] Candidato falhou (${candidate.source}):`,
+        error instanceof Error ? error.message : error,
+      )
+      return 'failed'
+    }
+  }
+
+  if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
+    const cachedResult = await tryProxyCandidate(cached.value)
+    if (cachedResult === 'ok') return true
+    if (cachedResult === 'forbidden' || cachedResult === 'failed') {
+      streamResolveCache.delete(cacheKey)
+      if (res.headersSent) return false
+    }
+  }
+
+  const { primaryQuery, ranked } = await collectStreamCandidates(input)
+  if (ranked.length === 0) {
+    console.warn(`[stream] Sem candidatos para "${primaryQuery}"`)
+    return false
+  }
+
+  const attempts = ranked.slice(0, 5)
+  for (const candidate of attempts) {
+    if (res.headersSent) return false
+    // SoundCloud preview/DRM: nunca tentar baixar
+    if (
+      candidate.source === 'soundcloud' &&
+      (candidate.duration > 0 && candidate.duration <= 35)
+    ) {
+      console.warn(
+        `[stream] Ignorando SoundCloud preview/DRM (${candidate.duration}s) → "${candidate.title}"`,
+      )
+      continue
+    }
+    const result = await tryProxyCandidate(candidate)
+    if (result === 'ok') return true
+    // 403 / falha de yt-dlp → tenta YouTube seguinte ou SoundCloud na fila
+  }
+
+  console.warn(
+    `[stream] Todos os ${attempts.length} candidatos falharam no proxy para "${primaryQuery}"`,
+  )
+  return false
+}
+
 /** @deprecated nome legado — usa resolveStreamResult com score multi-candidato. */
 async function resolveYoutubeResult(query: string) {
   return resolveStreamResult({ query, mode: 'audio' })
+}
+
+/** Clientes YT que geram URLs mais amigáveis ao proxy (evita 403 do web signed). */
+const YT_DLP_PLAYER_CLIENT_ARGS = [
+  '--extractor-args',
+  'youtube:player_client=android,web',
+] as const
+
+function isUpstreamForbiddenError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return /\bUpstream HTTP 403\b/i.test(error.message) || /\bHTTP 403\b/i.test(error.message)
 }
 
 /** Resolve URL direta de áudio com yt-dlp (play-dl cipher está quebrado no YT atual). */
@@ -1123,6 +1811,7 @@ function resolveDirectAudioUrl(
       '-g',
       '--no-playlist',
       '--no-warnings',
+      ...YT_DLP_PLAYER_CLIENT_ARGS,
       videoUrl,
     ]
 
@@ -1166,9 +1855,10 @@ async function proxyAudioFromUrl(
   res: express.Response,
   sourceUrl: string,
 ) {
+  // UA mobile combina melhor com player_client=android (menos 403 no googlevideo)
   const headers: Record<string, string> = {
     'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
     Accept: '*/*',
   }
 
@@ -1296,6 +1986,8 @@ async function handleStreamRequest(
   req: express.Request,
   res: express.Response,
 ) {
+  // CORS cedo — MediaElementSource / AnalyserNode exigem Access-Control-Allow-Origin
+  setStreamCorsHeaders(res)
   try {
     const input = readStreamQueryInput(req)
     if (!input) {
@@ -1336,14 +2028,11 @@ async function handleStreamRequest(
       return
     }
 
-    const playable = await resolvePlayableStream(input, quality)
-    if (!playable) {
+    const streamed = await resolveAndProxyPlayableStream(req, res, input, quality)
+    if (!streamed && !res.headersSent) {
       setStreamCorsHeaders(res)
       res.status(404).json({ error: 'Stream de áudio indisponível' })
-      return
     }
-
-    await proxyAudioFromUrl(req, res, playable.directUrl)
   } catch (error) {
     console.error('Erro detalhado:', error)
     if (!res.headersSent) {
@@ -2376,8 +3065,8 @@ const lyricsMemoryCache = new Map<
   { at: number; payload: LyricsAggregateResult }
 >()
 const LYRICS_CACHE_TTL_MS = 1000 * 60 * 45
-/** v4 — descarta caches com traduções intercaladas / match frouxo. */
-const LYRICS_MEMORY_CACHE_VERSION = 'v4'
+/** v7 — artist/duration/title gates rígidos; invalida letras erradas (homônimos). */
+const LYRICS_MEMORY_CACHE_VERSION = 'v7'
 
 // Descarta entradas antigas em memória ao recarregar o servidor
 lyricsMemoryCache.clear()
@@ -2417,7 +3106,7 @@ function setCachedLyrics(
   })
 }
 
-/** Só aceita resultados com match rigoroso título+artista, duração próxima e texto limpo. */
+/** Só aceita resultados com artista+título+duração+confiança ≥ 80 e texto limpo. */
 function gateLyricsResult(
   result: LyricsAggregateResult | null,
   options: {
@@ -2427,62 +3116,84 @@ function gateLyricsResult(
     candidateTitle?: string | null
     candidateDuration?: number | null
     targetDuration?: number | null
-    requireArtist?: boolean
-    requireStrictTitle?: boolean
   },
 ): LyricsAggregateResult | null {
   if (!result) return null
 
-  const requireArtist = options.requireArtist !== false
-  const requireStrictTitle = options.requireStrictTitle !== false
+  const expectedTitle = options.expectedTitle?.trim() || ''
+  const candidateTitle = options.candidateTitle?.trim() || ''
+  const candidateArtist = options.candidateArtist?.trim() || ''
+  const expectedArtist = options.expectedArtist.trim()
 
-  if (
-    options.candidateTitle &&
-    isTranslationMetadata(
-      options.candidateTitle,
-      options.expectedTitle ?? undefined,
-    )
-  ) {
+  if (!expectedArtist || !candidateArtist || !expectedTitle || !candidateTitle) {
     return null
   }
+
   if (
-    options.candidateArtist &&
-    isTranslationMetadata(
-      options.candidateArtist,
-      options.expectedTitle ?? undefined,
-    )
+    isTranslationMetadata(candidateTitle, expectedTitle) ||
+    isTranslationMetadata(candidateArtist, expectedTitle)
   ) {
     return null
   }
 
-  if (requireStrictTitle && options.expectedTitle?.trim()) {
-    if (!options.candidateTitle?.trim() || !options.candidateArtist?.trim()) {
-      return null
-    }
-    if (
-      !isStrictTrackMatch(
-        options.expectedTitle,
-        options.expectedArtist,
-        options.candidateTitle,
-        options.candidateArtist,
-      )
-    ) {
-      return null
-    }
-  } else if (requireArtist && options.expectedArtist.trim()) {
-    if (!options.candidateArtist?.trim()) return null
-    if (!isArtistMatch(options.expectedArtist, options.candidateArtist)) {
-      return null
-    }
+  // Artist Gatekeeper — nunca aceitar só por título
+  if (!isArtistMatch(expectedArtist, candidateArtist)) {
+    serverLyricsLog('gate', 'reject-artist', {
+      expectedArtist,
+      candidateArtist,
+      expectedTitle,
+      candidateTitle,
+    })
+    return null
+  }
+
+  // Duration Gatekeeper
+  if (
+    !isLyricsDurationMatch(options.targetDuration, options.candidateDuration)
+  ) {
+    serverLyricsLog('gate', 'reject-duration', {
+      track: options.targetDuration,
+      candidate: options.candidateDuration,
+      expectedTitle,
+      candidateTitle,
+    })
+    return null
   }
 
   if (
-    options.candidateDuration != null &&
-    options.candidateDuration > 0 &&
-    options.targetDuration != null &&
-    options.targetDuration > 0 &&
-    !durationClose(options.candidateDuration, options.targetDuration, 15)
+    !isStrictTrackMatch(
+      expectedTitle,
+      expectedArtist,
+      candidateTitle,
+      candidateArtist,
+    )
   ) {
+    serverLyricsLog('gate', 'reject-title', {
+      expectedTitle,
+      candidateTitle,
+      expectedArtist,
+      candidateArtist,
+    })
+    return null
+  }
+
+  const confidence = lyricsMatchConfidence({
+    expectedTitle,
+    expectedArtist,
+    candidateTitle,
+    candidateArtist,
+    trackDurationSec: options.targetDuration,
+    candidateDurationSec: options.candidateDuration,
+  })
+  if (confidence < MIN_LYRICS_CONFIDENCE) {
+    serverLyricsLog('gate', 'reject-confidence', {
+      confidence,
+      min: MIN_LYRICS_CONFIDENCE,
+      expectedTitle,
+      candidateTitle,
+      expectedArtist,
+      candidateArtist,
+    })
     return null
   }
 
@@ -2627,32 +3338,38 @@ async function fetchLrclibExact(
       const data = (await res.json()) as LrclibHit
       const hitTitle = data.trackName || data.name || title
       const hitArtist = data.artistName || artist
-      if (!isStrictTrackMatch(title, artist, hitTitle, hitArtist)) continue
+      if (!hitTitle || !hitArtist) continue
+      if (
+        !isLyricsDurationMatch(
+          durationSec,
+          typeof data.duration === 'number' ? data.duration : null,
+        )
+      ) {
+        continue
+      }
+      if (
+        lyricsMatchConfidence({
+          expectedTitle: title,
+          expectedArtist: artist,
+          candidateTitle: hitTitle,
+          candidateArtist: hitArtist,
+          trackDurationSec: durationSec,
+          candidateDurationSec: data.duration,
+        }) < MIN_LYRICS_CONFIDENCE
+      ) {
+        continue
+      }
 
-      if (data.syncedLyrics?.trim()) {
-        return {
-          syncedLyrics: data.syncedLyrics.trim(),
-          plainLyrics: data.plainLyrics?.trim() || null,
-          source: 'lrclib-synced',
-          found: true,
-        }
-      }
-      if (data.plainLyrics?.trim()) {
-        return {
-          syncedLyrics: null,
-          plainLyrics: data.plainLyrics.trim(),
-          source: 'lrclib',
-          found: true,
-        }
-      }
-      if (data.instrumental) {
-        return {
-          syncedLyrics: null,
-          plainLyrics: '♪ Instrumental ♪',
-          source: 'lrclib',
-          found: true,
-        }
-      }
+      const raw = lrclibHitToResult(data)
+      const gated = gateLyricsResult(raw, {
+        expectedArtist: artist,
+        expectedTitle: title,
+        candidateArtist: hitArtist,
+        candidateTitle: hitTitle,
+        candidateDuration: data.duration,
+        targetDuration: durationSec,
+      })
+      if (gated) return gated
     } catch (error) {
       console.error('LRCLIB get falhou:', error)
     }
@@ -2665,17 +3382,21 @@ function scoreLrclibHit(
   hit: LrclibHit,
   variant: LyricsSearchVariant,
   durationSec: number | null,
+  expectedArtist: string,
 ): number {
   const hitTitle = hit.trackName || hit.name || ''
   const hitArtist = hit.artistName || ''
-  const titleScore = tokenSimilarity(hitTitle, variant.title)
-  const artistScore = variant.artist
-    ? tokenSimilarity(hitArtist, variant.artist)
-    : 0
-  // Duração é bônus suave — NÃO penalizar forte (clipe ≠ áudio oficial)
-  const durationBonus = durationClose(hit.duration, durationSec, 20) ? 0.1 : 0
-  const syncedBonus = hit.syncedLyrics?.trim() ? 0.2 : 0
-  return titleScore * 0.45 + artistScore * 0.4 + durationBonus + syncedBonus
+  const confidence = lyricsMatchConfidence({
+    expectedTitle: variant.title,
+    expectedArtist: expectedArtist || variant.artist,
+    candidateTitle: hitTitle,
+    candidateArtist: hitArtist,
+    trackDurationSec: durationSec,
+    candidateDurationSec: hit.duration,
+  })
+  if (confidence < MIN_LYRICS_CONFIDENCE) return -1
+  // Pequeno bônus por LRC nativo (não passa do teto 100 no gate)
+  return confidence + (hit.syncedLyrics?.trim() ? 1 : 0)
 }
 
 function lrclibHitToResult(hit: LrclibHit): LyricsAggregateResult | null {
@@ -2707,24 +3428,31 @@ function lrclibHitToResult(hit: LrclibHit): LyricsAggregateResult | null {
 }
 
 /**
- * Busca aberta LRCLIB `?q=` — usada como resgate após Genius 403/vazio,
- * mesmo quando a query veio com provider=genius.
+ * Busca aberta LRCLIB `?q=` — resgate após Genius 403/vazio.
+ * Sempre exige artista + título + duração + confiança ≥ 80 (nunca titleOnly).
  */
 async function fetchLrclibOpenSearch(
   title: string,
   artist: string,
   cleanTitle?: string,
+  durationSec: number | null = null,
 ): Promise<LyricsAggregateResult | null> {
   const resolvedClean =
     (cleanTitle?.trim() || cleanLyricsTitle(title) || title.trim()).trim()
   const cleanArtist = cleanLyricsArtist(artist) || artist.trim()
+  if (!cleanArtist || !resolvedClean) {
+    serverLyricsLog('lrclib.open-search', 'skip-missing-artist-or-title')
+    return null
+  }
+
+  // Nunca buscar só pelo título — homônimos (Again, Home, Stay…)
   const queries = [
-    [resolvedClean, cleanArtist].filter(Boolean).join(' ').trim(),
-    resolvedClean,
-    title.trim(),
+    `${cleanArtist} ${resolvedClean}`.trim(),
+    `${resolvedClean} ${cleanArtist}`.trim(),
+    `${cleanArtist} ${title.trim()}`.trim(),
   ].filter((q, i, list) => q && list.indexOf(q) === i)
 
-  serverLyricsLog('lrclib.open-search', 'start', { queries })
+  serverLyricsLog('lrclib.open-search', 'start', { queries, durationSec })
 
   let best: { hit: LrclibHit; score: number } | null = null
 
@@ -2748,67 +3476,20 @@ async function fetchLrclibOpenSearch(
       for (const hit of results) {
         const hitTitle = hit.trackName || hit.name || ''
         const hitArtist = hit.artistName || ''
+        if (!hitTitle || !hitArtist) continue
 
-        // Match flexível: normaliza // / - colchetes
-        const norm = (v: string) =>
-          v
-            .normalize('NFD')
-            .replace(/\p{M}/gu, '')
-            .toLowerCase()
-            .replace(/\/\/+/g, ' ')
-            .replace(/[\/|｜]+/g, ' ')
-            .replace(/[-–—:_]+/g, ' ')
-            .replace(/[()[\]{}【】]/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
+        const score = lyricsMatchConfidence({
+          expectedTitle: resolvedClean || title,
+          expectedArtist: cleanArtist,
+          candidateTitle: hitTitle,
+          candidateArtist: hitArtist,
+          trackDurationSec: durationSec,
+          candidateDurationSec: hit.duration,
+        })
+        if (score < MIN_LYRICS_CONFIDENCE) continue
 
-        const wantTitle = norm(resolvedClean || title)
-        const wantArtist = norm(cleanArtist)
-        // Strip canal/grupo no artistName do hit (Topic, hololive, Official…)
-        const gotTitle = norm(hitTitle)
-        const gotArtistRaw = norm(hitArtist)
-        const gotArtist = gotArtistRaw
-          .replace(
-            /\b(topic|official|vevo|records|music|channel|band|group|hololive|nijisanji)\b/gi,
-            ' ',
-          )
-          .replace(/\s+/g, ' ')
-          .trim()
-        if (!wantTitle || !gotTitle) continue
-
-        const titleTokens = wantTitle.split(/\s+/).filter(Boolean)
-        const strongTitle =
-          gotTitle === wantTitle ||
-          (titleTokens.length > 0 &&
-            titleTokens.every((t) => gotTitle.includes(t)))
-        const titleOk =
-          strongTitle ||
-          gotTitle.includes(wantTitle) ||
-          wantTitle.includes(gotTitle) ||
-          tokenSimilarity(wantTitle, gotTitle) >= 0.7
-        if (!titleOk) continue
-
-        let score = strongTitle ? 3 : 2
-        if (wantArtist) {
-          const artistOk =
-            !gotArtist ||
-            !gotArtistRaw ||
-            gotArtist.includes(wantArtist) ||
-            wantArtist.includes(gotArtist) ||
-            gotArtistRaw.includes(wantArtist) ||
-            isArtistMatch(cleanArtist, hitArtist)
-          if (artistOk) {
-            score += 2
-          } else if (strongTitle) {
-            // Título normalizado bateu (ex.: CORE UNBREAKABLE) — aceita
-            // mesmo com artistName "… - Topic" / "… hololive"
-            score += 0.5
-          } else {
-            continue
-          }
-        }
-        if (hit.syncedLyrics?.trim()) score += 1
-        if (!best || score > best.score) best = { hit, score }
+        const ranked = score + (hit.syncedLyrics?.trim() ? 1 : 0)
+        if (!best || ranked > best.score) best = { hit, score: ranked }
       }
 
       if (best) {
@@ -2840,12 +3521,12 @@ async function fetchLrclibOpenSearch(
     expectedTitle: resolvedClean || title,
     candidateArtist: best.hit.artistName,
     candidateTitle: best.hit.trackName || best.hit.name,
-    requireArtist: false,
-    requireStrictTitle: false,
+    candidateDuration: best.hit.duration,
+    targetDuration: durationSec,
   })
 }
 
-/** Camada 2 — LRCLIB /api/search (sem travar na duração — clipe ≠ áudio oficial). */
+/** Camada 2 — LRCLIB /api/search com artist+title+duration+confiança ≥ 80. */
 async function fetchLrclibFuzzy(
   variants: LyricsSearchVariant[],
   expectedArtist: string,
@@ -2858,7 +3539,6 @@ async function fetchLrclibFuzzy(
 
   for (const variant of variants) {
     if (!variant.artist || !variant.title) continue
-    // Preferir track_name + artist_name (API oficial) — sem duration
     const params = new URLSearchParams({
       track_name: variant.title,
       artist_name: variant.artist,
@@ -2891,19 +3571,15 @@ async function fetchLrclibFuzzy(
 
         const hitTitle = hit.trackName || hit.name || ''
         const hitArtist = hit.artistName || ''
-        if (
-          !isStrictTrackMatch(
-            variant.title,
-            expectedArtist || variant.artist,
-            hitTitle,
-            hitArtist,
-          )
-        ) {
-          continue
-        }
-        // NÃO rejeitar por duração aqui — get com duration já falhou (404 comum)
+        if (!hitTitle || !hitArtist) continue
 
-        const score = scoreLrclibHit(hit, variant, durationSec)
+        const score = scoreLrclibHit(
+          hit,
+          variant,
+          durationSec,
+          expectedArtist || variant.artist,
+        )
+        if (score < 0) continue
         if (!best || score > best.score) best = { hit, score }
       }
     } catch (error) {
@@ -2911,19 +3587,18 @@ async function fetchLrclibFuzzy(
     }
   }
 
-  if (!best || best.score < 0.55) return null
+  if (!best || best.score < MIN_LYRICS_CONFIDENCE) return null
 
   const expectedTitle =
     variants.find((v) => v.artist)?.title || variants[0]?.title || ''
 
-  // gate sem targetDuration — evita falso negativo por mismatch clipe/áudio
   return gateLyricsResult(lrclibHitToResult(best.hit), {
     expectedArtist,
     expectedTitle,
     candidateArtist: best.hit.artistName,
     candidateTitle: best.hit.trackName || best.hit.name,
     candidateDuration: best.hit.duration,
-    targetDuration: null,
+    targetDuration: durationSec,
   })
 }
 
@@ -2966,80 +3641,88 @@ type GeniusSearchOutcome = {
   hits: GeniusHit[]
   /** Cloudflare/HTML block — abortar todas as variações de busca. */
   blocked: boolean
+  /** GENIUS_ACCESS_TOKEN ausente — não tentar endpoints web (403 certo). */
+  skipped?: boolean
 }
 
+function resolveGeniusAccessToken(): string {
+  return String(process.env.GENIUS_ACCESS_TOKEN || '').trim()
+}
+
+function isGeniusOfficialApiConfigured(): boolean {
+  return resolveGeniusAccessToken().length > 0
+}
+
+/**
+ * Busca Genius via API oficial (api.genius.com) com Bearer token.
+ * Sem GENIUS_ACCESS_TOKEN não usa genius.com/api/* (Cloudflare 403 no server).
+ */
 async function searchGeniusHits(q: string): Promise<GeniusSearchOutcome> {
-  const headers = {
-    ...LYRICS_HEADERS,
-    Referer: 'https://genius.com/',
-    Origin: 'https://genius.com',
+  const token = resolveGeniusAccessToken()
+  if (!token) {
+    serverLyricsLog('genius', 'skip-no-token', {
+      hint: 'Defina GENIUS_ACCESS_TOKEN para usar api.genius.com',
+    })
+    return { hits: [], blocked: false, skipped: true }
   }
 
-  const endpoints = [
-    `https://genius.com/api/search/multi?per_page=5&q=${encodeURIComponent(q)}`,
-    `https://genius.com/api/search?q=${encodeURIComponent(q)}`,
-  ]
-
-  for (const searchUrl of endpoints) {
-    try {
-      const searchRes = await fetch(searchUrl, { headers })
-      if (!searchRes.ok) {
-        const preview = (await searchRes.text().catch(() => '')).slice(0, 120)
-        const blocked = searchRes.status === 403
-        serverLyricsLog('genius.http', {
-          status: searchRes.status,
-          endpoint: searchUrl.includes('/multi') ? 'multi' : 'search',
-          blocked,
-          preview: preview.replace(/\s+/g, ' '),
-        })
-        // 403 Cloudflare → não insiste no outro endpoint nem nas demais queries
-        if (blocked) return { hits: [], blocked: true }
-        continue
+  const searchUrl = `https://api.genius.com/search?q=${encodeURIComponent(q)}`
+  try {
+    const searchRes = await fetch(searchUrl, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'User-Agent': LYRICS_HEADERS['User-Agent'],
+      },
+    })
+    if (!searchRes.ok) {
+      const preview = (await searchRes.text().catch(() => '')).slice(0, 120)
+      serverLyricsLog('genius.http', {
+        status: searchRes.status,
+        endpoint: 'api.genius.com/search',
+        blocked: searchRes.status === 401 || searchRes.status === 403,
+        preview: preview.replace(/\s+/g, ' '),
+      })
+      // Token inválido / rate limit — não cair no endpoint web (403 Cloudflare)
+      return {
+        hits: [],
+        blocked: searchRes.status === 401 || searchRes.status === 403,
       }
-
-      const searchData = (await searchRes.json()) as {
-        response?: {
-          hits?: GeniusHit[]
-          sections?: Array<{
-            type?: string
-            hits?: GeniusHit[]
-          }>
-        }
-      }
-
-      const hits: GeniusHit[] = []
-      if (Array.isArray(searchData.response?.hits)) {
-        for (const hit of searchData.response.hits) {
-          if (!hit.type || hit.type === 'song') hits.push(hit)
-        }
-      }
-      for (const section of searchData.response?.sections ?? []) {
-        for (const hit of section.hits ?? []) {
-          if (
-            hit.type === 'song' ||
-            section.type === 'song' ||
-            section.type === 'top_hit'
-          ) {
-            hits.push(hit)
-          }
-        }
-      }
-      if (hits.length > 0) return { hits, blocked: false }
-    } catch (err) {
-      console.warn('[Azuri Lyrics]', 'genius.http', err)
     }
+
+    const searchData = (await searchRes.json()) as {
+      response?: {
+        hits?: GeniusHit[]
+      }
+    }
+
+    const hits: GeniusHit[] = []
+    if (Array.isArray(searchData.response?.hits)) {
+      for (const hit of searchData.response.hits) {
+        if (!hit.type || hit.type === 'song') hits.push(hit)
+      }
+    }
+    if (hits.length > 0) {
+      serverLyricsLog('genius.http', {
+        status: 200,
+        endpoint: 'api.genius.com/search',
+        hits: hits.length,
+      })
+      return { hits, blocked: false }
+    }
+  } catch (err) {
+    console.warn('[Azuri Lyrics]', 'genius.http', err)
   }
 
   return { hits: [], blocked: false }
 }
 
-/** Match de título Genius flexível (ignora - Topic / Official no artista). */
+/** Match Genius: artista obrigatório + título ≥90% (sem titleOnly). */
 function isFlexibleGeniusTitleMatch(
   expectedTitle: string,
   expectedArtist: string,
   hitTitle: string,
   hitArtist: string,
-  titleOnlyQuery: boolean,
 ): boolean {
   if (
     isTranslationMetadata(hitTitle, expectedTitle) ||
@@ -3048,56 +3731,30 @@ function isFlexibleGeniusTitleMatch(
     return false
   }
 
-  // Título deve bater (≥85% ou inclusivo após normalização)
-  if (
-    isStrictTrackMatch(expectedTitle, expectedArtist, hitTitle, hitArtist)
-  ) {
+  if (!hitArtist?.trim()) return false
+  if (!isArtistMatch(expectedArtist, hitArtist)) return false
+
+  if (isStrictTrackMatch(expectedTitle, expectedArtist, hitTitle, hitArtist)) {
     return true
   }
 
-  // Query só-título: exige título forte; artista flexível (Topic/Official já normalizado)
-  if (titleOnlyQuery) {
-    const expected = expectedTitle
-      .normalize('NFD')
-      .replace(/\p{M}/gu, '')
-      .toLowerCase()
-      .replace(/\/\/+/g, ' ')
-      .replace(/[\/|｜]+/g, ' ')
-      .replace(/[-–—:_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    const candidate = hitTitle
-      .normalize('NFD')
-      .replace(/\p{M}/gu, '')
-      .toLowerCase()
-      .replace(/\/\/+/g, ' ')
-      .replace(/[\/|｜]+/g, ' ')
-      .replace(/[-–—:_]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (!expected || !candidate) return false
-    const titleOk =
-      expected === candidate ||
-      candidate.includes(expected) ||
-      expected.includes(candidate) ||
-      tokenSimilarity(expected, candidate) >= 0.85
-    if (!titleOk) return false
-    // Artista opcional mas preferível
-    if (!hitArtist?.trim()) return true
-    return isArtistMatch(expectedArtist, hitArtist)
-  }
-
-  // Artista flexível + título por similaridade
-  if (!isArtistMatch(expectedArtist, hitArtist)) return false
-  return tokenSimilarity(expectedTitle, hitTitle) >= 0.75
+  const expected = normalizeStrictTitle(expectedTitle)
+  const candidate = normalizeStrictTitle(hitTitle)
+  if (!expected || !candidate) return false
+  return tokenSimilarity(expected, candidate) >= 0.9
 }
 
-/** Camada 3 — Genius search + scrape (anti-tradução + match flexível). */
+/** Camada 3 — Genius search + scrape (só com GENIUS_ACCESS_TOKEN). */
 async function fetchFromGenius(
   variants: LyricsSearchVariant[],
   expectedArtist: string,
   options?: { originalTitle?: string; cleanTitle?: string },
 ): Promise<LyricsAggregateResult | null> {
+  if (!isGeniusOfficialApiConfigured()) {
+    serverLyricsLog('genius', 'skip-no-token')
+    return null
+  }
+
   const triedUrls = new Set<string>()
   const triedQueries = new Set<string>()
 
@@ -3127,30 +3784,18 @@ async function fetchFromGenius(
     pushVariant(variant.title, variant.artist || expectedArtist)
   }
 
-  // Queries: `${title} ${artist}`, `${cleanTitle} ${artist}`, só `${cleanTitle}`
-  const prioritizedQueries: Array<{ q: string; titleOnly: boolean }> = []
-  const pushQuery = (
-    title: string | undefined,
-    artistName: string,
-    titleOnly = false,
-  ) => {
+  // Queries sempre com artista — nunca titleOnly (homônimos)
+  const prioritizedQueries: string[] = []
+  const pushQuery = (title: string | undefined, artistName: string) => {
     const t = title?.trim()
-    if (!t) return
     const a = artistName.trim()
-    if (titleOnly || !a) {
-      const key = t.toLowerCase()
-      if (prioritizedQueries.some((existing) => existing.q.toLowerCase() === key)) {
-        return
-      }
-      prioritizedQueries.push({ q: t, titleOnly: true })
-      return
-    }
+    if (!t || !a) return
     for (const q of [`${t} ${a}`, `${a} ${t}`]) {
       const key = q.toLowerCase()
-      if (prioritizedQueries.some((existing) => existing.q.toLowerCase() === key)) {
+      if (prioritizedQueries.some((existing) => existing.toLowerCase() === key)) {
         continue
       }
-      prioritizedQueries.push({ q, titleOnly: false })
+      prioritizedQueries.push(q)
     }
   }
   pushQuery(options?.originalTitle, expectedArtist)
@@ -3158,18 +3803,12 @@ async function fetchFromGenius(
   for (const variant of searchVariants) {
     pushQuery(variant.title, variant.artist || expectedArtist)
   }
-  // Só cleanTitle (SoundCloud / Topic / nomes de grupo)
-  pushQuery(options?.cleanTitle, '', true)
-  pushQuery(options?.originalTitle, '', true)
 
-  for (const { q, titleOnly } of prioritizedQueries) {
+  for (const q of prioritizedQueries) {
     if (!q.trim()) continue
 
     try {
-      console.debug('[Azuri Lyrics]', 'genius.search', 'start', {
-        q,
-        titleOnly,
-      })
+      console.debug('[Azuri Lyrics]', 'genius.search', 'start', { q })
       const { hits, blocked } = await searchGeniusHits(q)
       if (blocked) {
         serverLyricsLog('genius', 'blocked-403-abort', { q })
@@ -3191,14 +3830,12 @@ async function fetchFromGenius(
         const hitFullTitle = result?.full_title || hitTitle
         const hitArtist = result?.primary_artist?.name || ''
 
-        // Match contra original e limpo (CORE//UNBREAKABLE ≡ CORE UNBREAKABLE)
         const expectedTitles = [
           options?.originalTitle,
           options?.cleanTitle,
           ...searchVariants.map((v) => v.title),
         ].filter((value): value is string => Boolean(value?.trim()))
 
-        // Bloqueia páginas de tradução / adaptação (Genius Japanese Translations etc.)
         if (
           expectedTitles.some(
             (expected) =>
@@ -3217,14 +3854,27 @@ async function fetchFromGenius(
             expectedArtist,
             hitTitle,
             hitArtist,
-            titleOnly,
           ),
         )
         if (!matchedExpected) {
           console.debug('[Azuri Lyrics]', 'genius.match', 'reject', {
             hitTitle,
             hitArtist,
-            titleOnly,
+          })
+          continue
+        }
+
+        const confidence = lyricsMatchConfidence({
+          expectedTitle: matchedExpected,
+          expectedArtist,
+          candidateTitle: hitTitle,
+          candidateArtist: hitArtist,
+        })
+        if (confidence < MIN_LYRICS_CONFIDENCE) {
+          console.debug('[Azuri Lyrics]', 'genius.match', 'low-confidence', {
+            confidence,
+            hitTitle,
+            hitArtist,
           })
           continue
         }
@@ -3254,9 +3904,6 @@ async function fetchFromGenius(
             expectedTitle: matchedExpected,
             candidateArtist: hitArtist,
             candidateTitle: hitTitle,
-            // Já validado por isFlexibleGeniusTitleMatch (Topic/Official/só-título)
-            requireArtist: !titleOnly,
-            requireStrictTitle: !titleOnly,
           },
         )
       }
@@ -3270,14 +3917,25 @@ async function fetchFromGenius(
   return null
 }
 
-/** Camada 4 — Lyrics.ovh fallback. */
+/** Camada 4 — Lyrics.ovh fallback (sempre com artista; rejeita texto curto/sujo). */
 async function fetchFromLyricsOvh(
   variants: LyricsSearchVariant[],
   expectedArtist: string,
 ): Promise<LyricsAggregateResult | null> {
   for (const variant of variants) {
     if (!variant.title || !variant.artist) continue
+    // Nunca chamar ovh sem artista real da faixa
     if (!isArtistMatch(expectedArtist, variant.artist)) continue
+    if (
+      lyricsMatchConfidence({
+        expectedTitle: variant.title,
+        expectedArtist,
+        candidateTitle: variant.title,
+        candidateArtist: variant.artist,
+      }) < MIN_LYRICS_CONFIDENCE
+    ) {
+      continue
+    }
 
     try {
       const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(variant.artist)}/${encodeURIComponent(variant.title)}`
@@ -3287,6 +3945,8 @@ async function fetchFromLyricsOvh(
       const data = (await res.json()) as { lyrics?: string }
       const lyrics = data.lyrics?.trim()
       if (!lyrics || !isValidLyricsText(lyrics)) continue
+      // ovh às vezes devolve stub/erro como "lyrics" — exige corpo mínimo
+      if (countNonEmptyLines(lyrics) < 4) continue
 
       return gateLyricsResult(
         {
@@ -3430,17 +4090,9 @@ async function aggregateLyrics(
         expectedArtist,
         durationSec,
       )
-      const gatedExact = gateLyricsResult(exact, {
-        expectedArtist,
-        expectedTitle: lrclibTitle,
-        candidateArtist: expectedArtist,
-        candidateTitle: lrclibTitle,
-        targetDuration: durationSec,
-        requireArtist: true,
-      })
-      if (gatedExact) {
-        serverLyricsLog('lrclib.exact', 'hit', { source: gatedExact.source })
-        return gatedExact
+      if (exact) {
+        serverLyricsLog('lrclib.exact', 'hit', { source: exact.source })
+        return exact
       }
       serverLyricsLog('lrclib.exact', 'miss')
     }
@@ -3478,23 +4130,32 @@ async function aggregateLyrics(
     return null
   }
 
-  // —— Genius (prioritário se provider=genius); ovh em paralelo ——
+  // —— Genius (só com token oficial); senão ovh → LRCLIB → Gemini ——
   if (provider !== 'lrclib') {
-    const ovhParallel = tryLyricsOvhEarly()
-    serverLyricsLog('genius', 'start')
-    const genius = await fetchFromGenius(variants, expectedArtist, {
-      originalTitle: title.trim(),
-      cleanTitle: resolvedCleanTitle,
-    })
-    if (genius) {
-      serverLyricsLog('genius', 'hit', { source: genius.source })
-      setCachedLyrics(title, artist, durationSec, genius)
-      return genius
+    if (isGeniusOfficialApiConfigured()) {
+      const ovhParallel = tryLyricsOvhEarly()
+      serverLyricsLog('genius', 'start', { api: 'api.genius.com' })
+      const genius = await fetchFromGenius(variants, expectedArtist, {
+        originalTitle: title.trim(),
+        cleanTitle: resolvedCleanTitle,
+      })
+      if (genius) {
+        serverLyricsLog('genius', 'hit', { source: genius.source })
+        setCachedLyrics(title, artist, durationSec, genius)
+        return genius
+      }
+      // Genius miss → preferir ovh (já em voo) antes de LRCLIB+Gemini
+      const ovhHit = await ovhParallel
+      if (ovhHit) return ovhHit
+      serverLyricsLog('genius', 'miss → fallback lyrics.ovh/LRCLIB/Gemini')
+    } else {
+      serverLyricsLog(
+        'genius',
+        'skip-no-token → lyrics.ovh → LRCLIB → Gemini',
+      )
+      const ovhHit = await tryLyricsOvhEarly()
+      if (ovhHit) return ovhHit
     }
-    // Genius 403/miss → preferir ovh (já em voo) antes de LRCLIB+Gemini longos
-    const ovhHit = await ovhParallel
-    if (ovhHit) return ovhHit
-    serverLyricsLog('genius', 'miss-or-blocked → fallback LRCLIB+Gemini')
   }
 
   // —— Resgate OBRIGATÓRIO após Genius falhar/403 (mesmo com provider=genius) ——
@@ -3512,6 +4173,7 @@ async function aggregateLyrics(
       title.trim(),
       expectedArtist,
       resolvedCleanTitle,
+      durationSec,
     )
     if (open) {
       serverLyricsLog('lrclib.open-search', 'accepted', { source: open.source })
@@ -3959,6 +4621,13 @@ app.listen(PORT, () => {
     console.log('✅ Gemini AI Sync configurado e ativo')
   } else {
     console.warn('⚠️ GEMINI_API_KEY não encontrada no server/.env')
+  }
+  if (isGeniusOfficialApiConfigured()) {
+    console.log('✅ Genius API oficial (api.genius.com) configurada')
+  } else {
+    console.log(
+      'ℹ️ GENIUS_ACCESS_TOKEN ausente — Genius web ignorado (ovh → LRCLIB → Gemini)',
+    )
   }
 })
 

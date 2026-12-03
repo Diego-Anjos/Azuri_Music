@@ -15,7 +15,21 @@ function lyricsDebug(step: string, status: string, detail?: unknown) {
   }
 }
 
+function isAbortError(error: unknown): boolean {
+  return (
+    (error as { name?: string })?.name === 'AbortError' ||
+    (typeof DOMException !== 'undefined' &&
+      error instanceof DOMException &&
+      error.name === 'AbortError')
+  )
+}
+
 function lyricsWarn(step: string, error: unknown) {
+  // Troca de faixa / timeout de step — não poluir o console
+  if (isAbortError(error)) {
+    lyricsDebug(step, 'aborted')
+    return
+  }
   console.warn('[Azuri Lyrics]', step, error)
 }
 
@@ -52,6 +66,11 @@ export type LyricsResult = {
   synced: boolean
   /** Timestamps gerados automaticamente a partir de plainLyrics. */
   isEstimated: boolean
+  /**
+   * Backend pediu refinamento Azuri AI (proporcional / ovh / Genius).
+   * Dispara POST /api/lyrics/ai-sync em segundo plano.
+   */
+  needsGeminiSync?: boolean
   /** Alinhamento feito pelo Gemini a partir do áudio real. */
   isAiSynced?: boolean
   plainText: string | null
@@ -80,7 +99,7 @@ const inFlightRequests = new Map<string, Promise<LyricsResult | null>>()
 const inFlightAiSync = new Map<string, Promise<GeminiSyncOutcome>>()
 
 /** Timeout interno do POST /api/lyrics/ai-sync (não herda AbortSignal do React). */
-const AI_SYNC_TIMEOUT_MS = 40_000
+const AI_SYNC_TIMEOUT_MS = 60_000
 
 function buildInFlightKey(
   trackId: string,
@@ -130,10 +149,10 @@ function customLrcKey(trackId: string) {
 }
 
 function lyricsCacheKey(trackId: string) {
-  return `azuri_lyrics_v6_${trackId}`
+  return `azuri_lyrics_v7_${trackId}`
 }
 
-/** Remove caches legados (v1–v5 / not_found persistido / match frouxo). */
+/** Remove caches legados (v1–v6 / not_found persistido / match frouxo / homônimos). */
 function clearLegacyLyricsCache(trackId: string) {
   try {
     localStorage.removeItem(`azuri_lyrics_cache_${trackId}`)
@@ -141,10 +160,175 @@ function clearLegacyLyricsCache(trackId: string) {
     localStorage.removeItem(`azuri_lyrics_v3_${trackId}`)
     localStorage.removeItem(`azuri_lyrics_v4_${trackId}`)
     localStorage.removeItem(`azuri_lyrics_v5_${trackId}`)
+    localStorage.removeItem(`azuri_lyrics_v6_${trackId}`)
     localStorage.removeItem(`azuri_lyrics_${trackId}`)
   } catch {
     /* ignore */
   }
+}
+
+const MIN_LYRICS_CONFIDENCE = 80
+
+function stripDiacritics(value: string): string {
+  return value.normalize('NFD').replace(/\p{M}/gu, '')
+}
+
+/** Normaliza artista: minúsculas, sem acentos, só remove sufixos técnicos. */
+function normalizeArtistForMatch(name: string): string {
+  return stripDiacritics(name)
+    .toLowerCase()
+    .replace(/#\w+/g, ' ')
+    .replace(/\b(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\b/gi, ' ')
+    .replace(/\b(-?\s*)?(topic|official|vevo|records|music|channel)\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function splitArtistList(raw: string): string[] {
+  return raw
+    .split(/\s*(?:,|&| feat\.?| ft\.?| featuring|\sx\s|\sX\s)\s+/i)
+    .map((part) => normalizeArtistForMatch(part))
+    .filter(Boolean)
+}
+
+function containsFullArtistName(haystack: string, artist: string): boolean {
+  if (!haystack || !artist) return false
+  if (haystack === artist) return true
+  const escaped = artist.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(haystack)
+}
+
+/**
+ * Artist Gatekeeper: exige o artista principal no candidato
+ * (igualdade exata ou substring completa do nome).
+ */
+function isArtistMatch(
+  expectedArtist: string,
+  candidateArtist: string,
+): boolean {
+  const expectedParts = splitArtistList(expectedArtist)
+  const candidateParts = splitArtistList(candidateArtist)
+  const candidateFull = normalizeArtistForMatch(candidateArtist)
+  if (expectedParts.length === 0 || !candidateFull) return false
+
+  const primary = expectedParts[0]
+  if (!primary) return false
+  if (candidateParts.some((part) => part === primary)) return true
+  if (candidateFull === primary) return true
+  if (containsFullArtistName(candidateFull, primary)) return true
+  if (
+    candidateParts.some(
+      (part) => part.length >= 3 && containsFullArtistName(primary, part),
+    )
+  ) {
+    return true
+  }
+  return false
+}
+
+/** Duration Gatekeeper: rejeita |diff| > max(20s, 15% da faixa). */
+function isLyricsDurationMatch(
+  trackDurationSec: number | null | undefined,
+  candidateDurationSec: number | null | undefined,
+): boolean {
+  if (trackDurationSec == null || trackDurationSec <= 0) return true
+  if (candidateDurationSec == null || candidateDurationSec <= 0) return true
+  const diff = Math.abs(trackDurationSec - candidateDurationSec)
+  return diff <= Math.max(20, trackDurationSec * 0.15)
+}
+
+function normalizeStrictTitle(raw: string): string {
+  return stripDiacritics(raw)
+    .toLowerCase()
+    .replace(/\/\/+/g, ' ')
+    .replace(/[\/|｜]+/g, ' ')
+    .replace(/[-–—:_]+/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(/「[^」]*」/g, ' ')
+    .replace(/『[^』]*』/g, ' ')
+    .replace(/[()[\]{}【】「」『』]/g, ' ')
+    .replace(
+      /\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+.+$/gi,
+      ' ',
+    )
+    .replace(
+      /\s+(official(?:\s+(?:audio|video|music\s*video|lyric\s*video))?|lyrics?|audio|visuali[sz]er|topic|hd|4k|mv|explicit|clean|remaster(?:ed)?)\b.*$/gi,
+      ' ',
+    )
+    .replace(/[^\p{L}\p{N}\s'.&+]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function tokenSimilarity(a: string, b: string): number {
+  const tokenize = (value: string) =>
+    new Set(
+      value
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter(Boolean),
+    )
+  const A = tokenize(a)
+  const B = tokenize(b)
+  if (A.size === 0 || B.size === 0) return 0
+  let inter = 0
+  for (const token of A) {
+    if (B.has(token)) inter += 1
+  }
+  return inter / Math.max(A.size, B.size)
+}
+
+/** Confiança 0–100; mínimo MIN_LYRICS_CONFIDENCE para aceitar. */
+function lyricsMatchConfidence(options: {
+  expectedTitle: string
+  expectedArtist: string
+  candidateTitle: string
+  candidateArtist: string
+  trackDurationSec?: number | null
+  candidateDurationSec?: number | null
+}): number {
+  const {
+    expectedTitle,
+    expectedArtist,
+    candidateTitle,
+    candidateArtist,
+    trackDurationSec,
+    candidateDurationSec,
+  } = options
+
+  if (!expectedTitle?.trim() || !candidateTitle?.trim()) return 0
+  if (!expectedArtist?.trim() || !candidateArtist?.trim()) return 0
+  if (!isArtistMatch(expectedArtist, candidateArtist)) return 0
+  if (!isLyricsDurationMatch(trackDurationSec, candidateDurationSec)) return 0
+
+  const expected = normalizeStrictTitle(expectedTitle)
+  const candidate = normalizeStrictTitle(candidateTitle)
+  if (!expected || !candidate) return 0
+
+  const titleSim =
+    expected === candidate ? 1 : tokenSimilarity(expected, candidate)
+  if (titleSim < 0.9) return 0
+
+  let score = Math.round(titleSim * 50) + 40
+  if (
+    trackDurationSec != null &&
+    trackDurationSec > 0 &&
+    candidateDurationSec != null &&
+    candidateDurationSec > 0
+  ) {
+    const diff = Math.abs(trackDurationSec - candidateDurationSec)
+    if (diff <= 5) score += 10
+    else if (diff <= 12) score += 7
+    else score += 4
+  } else {
+    score += 5
+  }
+  return Math.max(0, Math.min(100, score))
 }
 
 /**
@@ -157,6 +341,9 @@ export function cleanTrackTitle(title: string): string {
     .replace(/\/\/+/g, ' ')
     .replace(/[\/|｜]+/g, ' ')
     .replace(/【[^】]*】/g, ' ')
+    // Aspas japonesas: Not Tonight「ほんとに」 → Not Tonight
+    .replace(/「[^」]*」/g, ' ')
+    .replace(/『[^』]*』/g, ' ')
     .replace(
       /\s*[\(\[]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by)\s+[^\)\]]*[\)\]]?/gi,
       ' ',
@@ -850,6 +1037,7 @@ function withSmartSync(
     lines: estimated.lines,
     synced: estimated.lines.length > 0,
     isEstimated: true,
+    needsGeminiSync: true,
     plainText: plain.trim(),
     source,
   }
@@ -922,11 +1110,16 @@ function payloadToResult(
       const estimatedFromBackend =
         payload.isAiSynced !== true &&
         (payload.isEstimated === true || payload.needsGeminiSync === true)
+      const needsGeminiSync =
+        payload.isAiSynced === true
+          ? false
+          : estimatedFromBackend || payload.needsGeminiSync === true
       const result: LyricsResult = {
         ...official,
         isEstimated: payload.isAiSynced
           ? false
           : estimatedFromBackend || official.isEstimated,
+        needsGeminiSync,
         isAiSynced: payload.isAiSynced === true,
         source: payload.isAiSynced
           ? payload.source || 'gemini'
@@ -944,7 +1137,14 @@ function payloadToResult(
   if (!plain) return null
 
   // Sincronização inteligente obrigatória para plain (Genius, ovh, SC, lrclib)
-  return withSmartSync(plain, durationSec, payload.source || 'backend')
+  const smart = withSmartSync(plain, durationSec, payload.source || 'backend')
+  return {
+    ...smart,
+    needsGeminiSync:
+      payload.needsGeminiSync === true ||
+      payload.isEstimated === true ||
+      smart.isEstimated,
+  }
 }
 
 function readLyricsCache(trackId: string): CachedLyricsPayload | null {
@@ -1051,7 +1251,7 @@ export function writeLyricsTiming(
   }
 }
 
-/** Limpa cache de letras (v6 + legado) para rebuscar/recalcular. */
+/** Limpa cache de letras (v7 + legado) para rebuscar/recalcular. */
 export function clearLyricsCache(trackId: string, trackKey?: string) {
   try {
     localStorage.removeItem(lyricsCacheKey(trackId))
@@ -1205,7 +1405,7 @@ const LRCLIB_HEADERS = {
 const LRCLIB_TIMEOUT_MS = 8_000
 /**
  * Backend /api/lyrics: Genius + OVH, timestamps proporcionais instantâneos.
- * AI-Sync com áudio fica em POST /api/lyrics/ai-sync (40s).
+ * AI-Sync com áudio fica em POST /api/lyrics/ai-sync (60s).
  */
 const GENIUS_TIMEOUT_MS = 12_000
 
@@ -1239,77 +1439,26 @@ function lrclibHitToPayload(hit: LrclibHit): BackendLyricsPayload | null {
   return null
 }
 
-/** Normaliza pontuação para comparar títulos LRCLIB (CORE//… ≡ CORE …). */
-function normalizeTitleForScore(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/\/\/+/g, ' ')
-    .replace(/[\/|｜]+/g, ' ')
-    .replace(/[-–—:_]+/g, ' ')
-    .replace(/[()[\]{}【】]/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
-}
-
 function scoreClientLrclibHit(
   hit: LrclibHit,
   title: string,
   artist: string,
+  durationSec?: number,
 ): number {
-  // Normaliza // / - colchetes; também aceita "Artist - Title" no trackName
-  const rawHitTitle = hit.trackName || hit.name || ''
-  const hitTitle = normalizeTitleForScore(rawHitTitle)
-  const hitArtist = normalizeTitleForScore(hit.artistName || '')
-  const wantTitle = normalizeTitleForScore(title)
-  const wantArtist = normalizeTitleForScore(artist)
-  if (!hitTitle || !wantTitle) return -1
+  const hitTitle = hit.trackName || hit.name || ''
+  const hitArtist = hit.artistName || ''
+  if (!hitTitle || !hitArtist || !title || !artist) return -1
 
-  const titleTokens = wantTitle.split(/\s+/).filter(Boolean)
-  const titleContained =
-    hitTitle === wantTitle ||
-    hitTitle.includes(wantTitle) ||
-    wantTitle.includes(hitTitle) ||
-    titleTokens.every((token) => hitTitle.includes(token))
-
-  if (!titleContained) {
-    const hitTokens = new Set(hitTitle.split(/\s+/).filter(Boolean))
-    const overlap = titleTokens.filter((t) => hitTokens.has(t)).length
-    if (overlap === 0) return -1
-    // Exige maioria dos tokens do título
-    if (overlap / titleTokens.length < 0.6) return -1
-  }
-
-  const strongTitle =
-    hitTitle === wantTitle ||
-    (titleTokens.length > 0 && titleTokens.every((token) => hitTitle.includes(token)))
-  let score = strongTitle ? 5 : titleContained ? 4 : 2
-
-  if (wantArtist) {
-    const artistTokens = wantArtist
-      .split(/\s+/)
-      .filter((t) => t.length >= 2 && !/^(topic|hololive|official|vevo)$/i.test(t))
-    // Aceita sufixos LRCLIB: "Koseki Bijou - Topic", "… hololive"
-    // e artista embutido no título ("Lil Wayne - Lollipop")
-    const artistOk =
-      hitArtist === wantArtist ||
-      hitArtist.includes(wantArtist) ||
-      wantArtist.includes(hitArtist) ||
-      hitTitle.includes(wantArtist) ||
-      artistTokens.every((token) => hitArtist.includes(token) || hitTitle.includes(token)) ||
-      artistTokens.some((token) => hitArtist.includes(token) || hitTitle.includes(token))
-
-    if (artistOk) {
-      score += hitArtist.includes(wantArtist) || wantArtist.includes(hitArtist) ? 3 : 1
-    } else if (strongTitle) {
-      // Título normalizado bateu — não rejeita por canal/grupo no artistName
-      score += 0.5
-    } else {
-      return -1
-    }
-  }
-
-  if (hit.syncedLyrics?.trim()) score += 0.5
-  return score
+  const confidence = lyricsMatchConfidence({
+    expectedTitle: title,
+    expectedArtist: artist,
+    candidateTitle: hitTitle,
+    candidateArtist: hitArtist,
+    trackDurationSec: durationSec,
+    candidateDurationSec: hit.duration,
+  })
+  if (confidence < MIN_LYRICS_CONFIDENCE) return -1
+  return confidence + (hit.syncedLyrics?.trim() ? 1 : 0)
 }
 
 /**
@@ -1351,8 +1500,40 @@ async function fetchFromLrclibProvider(
     return null
   }
 
+  const acceptLrclibHit = (
+    hit: LrclibHit | null,
+    label: string,
+  ): BackendLyricsPayload | null => {
+    if (!hit) return null
+    const hitTitle = hit.trackName || hit.name || ''
+    const hitArtist = hit.artistName || ''
+    const score = scoreClientLrclibHit(
+      hit,
+      cleanTitle,
+      cleanArtist,
+      durationSec,
+    )
+    if (score < 0) {
+      lyricsDebug(label, 'reject-gate', {
+        hitTitle,
+        hitArtist,
+        duration: hit.duration,
+      })
+      return null
+    }
+    const payload = lrclibHitToPayload(hit)
+    if (payload) lyricsDebug(label, 'hit', { score })
+    return payload
+  }
+
+  // Sem artista limpo → não busca (nunca titleOnly)
+  if (!cleanArtist) {
+    lyricsDebug('lrclib', 'skip-empty-artist')
+    return null
+  }
+
   // —— 1) GET com duration (metadado estável; 404 é esperado se clipe ≠ áudio) ——
-  if (cleanArtist && durationSec != null && durationSec > 0) {
+  if (durationSec != null && durationSec > 0) {
     try {
       const params = new URLSearchParams({
         track_name: cleanTitle,
@@ -1378,11 +1559,8 @@ async function fetchFromLrclibProvider(
         // 404 esperado — segue para get sem duration / search
       } else if (res.ok) {
         const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get+duration')
-        const payload = hit ? lrclibHitToPayload(hit) : null
-        if (payload) {
-          lyricsDebug('lrclib.get+duration', 'hit')
-          return payload
-        }
+        const payload = acceptLrclibHit(hit, 'lrclib.get+duration')
+        if (payload) return payload
       } else {
         lyricsWarn('lrclib.get+duration', `HTTP ${res.status}`)
       }
@@ -1393,43 +1571,37 @@ async function fetchFromLrclibProvider(
   }
 
   // —— 2) GET sem duration ——
-  if (cleanArtist) {
-    try {
-      const params = new URLSearchParams({
-        track_name: cleanTitle,
-        artist_name: cleanArtist,
-      })
-      const url = `https://lrclib.net/api/get?${params.toString()}`
-      lyricsDebug('lrclib.get', 'start', { cleanTitle, cleanArtist })
-      const res = await fetchWithStepTimeout(
-        url,
-        { headers: LRCLIB_HEADERS },
-        LRCLIB_TIMEOUT_MS,
-      )
-      lyricsDebug('lrclib.get', res.status === 404 ? '404' : String(res.status))
-      if (res.status === 404) {
-        // Obrigatório continuar para search
-      } else if (res.ok) {
-        const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get')
-        const payload = hit ? lrclibHitToPayload(hit) : null
-        if (payload) {
-          lyricsDebug('lrclib.get', 'hit')
-          return payload
-        }
-      } else {
-        lyricsWarn('lrclib.get', `HTTP ${res.status}`)
-      }
-    } catch (err) {
-      lyricsWarn('lrclib.get', err)
-      // Continua obrigatoriamente para search
+  try {
+    const params = new URLSearchParams({
+      track_name: cleanTitle,
+      artist_name: cleanArtist,
+    })
+    const url = `https://lrclib.net/api/get?${params.toString()}`
+    lyricsDebug('lrclib.get', 'start', { cleanTitle, cleanArtist })
+    const res = await fetchWithStepTimeout(
+      url,
+      { headers: LRCLIB_HEADERS },
+      LRCLIB_TIMEOUT_MS,
+    )
+    lyricsDebug('lrclib.get', res.status === 404 ? '404' : String(res.status))
+    if (res.status === 404) {
+      // Obrigatório continuar para search
+    } else if (res.ok) {
+      const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get')
+      const payload = acceptLrclibHit(hit, 'lrclib.get')
+      if (payload) return payload
+    } else {
+      lyricsWarn('lrclib.get', `HTTP ${res.status}`)
     }
+  } catch (err) {
+    lyricsWarn('lrclib.get', err)
+    // Continua obrigatoriamente para search
   }
 
-  // —— 3) SEARCH livre q= — OBRIGATÓRIO após 404 dos gets ——
-  // Ordem: `${cleanTitle} ${cleanArtist}` → só `${cleanTitle}`
+  // —— 3) SEARCH q= sempre com artista (nunca titleOnly / homônimos) ——
   const queries = [
-    [cleanTitle, cleanArtist].filter(Boolean).join(' ').trim(),
-    cleanTitle,
+    `${cleanArtist} ${cleanTitle}`.trim(),
+    `${cleanTitle} ${cleanArtist}`.trim(),
   ].filter((q, index, list) => q && list.indexOf(q) === index)
 
   for (const q of queries) {
@@ -1467,7 +1639,12 @@ async function fetchFromLrclibProvider(
         continue
       }
 
-      const payload = pickBestLrclibHit(results, cleanTitle, cleanArtist)
+      const payload = pickBestLrclibHit(
+        results,
+        cleanTitle,
+        cleanArtist,
+        durationSec,
+      )
       if (payload) {
         lyricsDebug('lrclib.search', 'hit', {
           q,
@@ -1499,17 +1676,19 @@ function pickBestLrclibHit(
   results: LrclibHit[],
   title: string,
   artist: string,
+  durationSec?: number,
 ): BackendLyricsPayload | null {
   if (!Array.isArray(results) || results.length === 0) return null
+  if (!artist.trim()) return null
 
   let best: { hit: LrclibHit; score: number } | null = null
   for (const hit of results) {
-    const score = scoreClientLrclibHit(hit, title, artist)
+    const score = scoreClientLrclibHit(hit, title, artist, durationSec)
     if (score < 0) continue
     if (!best || score > best.score) best = { hit, score }
   }
 
-  if (!best) return null
+  if (!best || best.score < MIN_LYRICS_CONFIDENCE) return null
   return lrclibHitToPayload(best.hit)
 }
 
@@ -1561,6 +1740,11 @@ async function fetchFromGeniusProvider(
     lyricsDebug('backend.genius', 'hit', { source: data.source })
     return data
   } catch (err) {
+    if (isAbortError(err)) {
+      // Usuário pulou a faixa (ou step timeout) antes da resposta — silencioso
+      lyricsDebug('backend.genius', 'aborted')
+      return null
+    }
     lyricsWarn('backend.genius', err)
     return null
   }
@@ -1608,7 +1792,7 @@ export async function fetchLyrics(input: {
     if (session) return session
   }
 
-  // 1) Cache local (custom LRC → custom plain → azuri_lyrics_v6_*)
+  // 1) Cache local (custom LRC → custom plain → azuri_lyrics_v7_*)
   // Custom do utilizador sempre respeitado; cache de rede só sem forceRefresh.
   const customLrc = getCustomLrc(input.trackId)
   if (customLrc) {
@@ -1752,7 +1936,11 @@ export async function fetchLyrics(input: {
         stableDurationSec,
       )
     } catch (err) {
-      lyricsWarn('backend.genius cascade', err)
+      if (!isAbortError(err)) {
+        lyricsWarn('backend.genius cascade', err)
+      } else {
+        lyricsDebug('backend.genius cascade', 'aborted')
+      }
       genius = null
     }
 
@@ -1895,9 +2083,10 @@ export function getPlainLyricLines(result: LyricsResult): string[] {
 
 /**
  * Alinha a letra ao áudio real via Gemini (POST /api/lyrics/ai-sync).
- * Timeout interno de 40s — NÃO aceita AbortSignal do React (unmount/Strict Mode
+ * Timeout interno de 60s — NÃO aceita AbortSignal do React (unmount/Strict Mode
  * / troca Clipe↔Letra não aborta sync compartilhado em inFlightAiSync).
- * Persiste em azuri_lyrics_v6_* + sessão com isAiSynced: true.
+ * Envia audioUrl do player (já carregada) para o backend evitar re-busca no YouTube.
+ * Persiste em azuri_lyrics_v7_* + sessão com isAiSynced: true.
  */
 export async function syncLyricsWithGemini(
   track: {
@@ -1910,7 +2099,12 @@ export async function syncLyricsWithGemini(
   },
   plainLines: string[],
   currentAudioSrc: string | null | undefined,
-  options?: { durationSec?: number; force?: boolean },
+  options?: {
+    durationSec?: number
+    force?: boolean
+    /** Mesmo vídeo já resolvido no player (evita intro diferente). */
+    videoId?: string | null
+  },
 ): Promise<GeminiSyncOutcome> {
   const lines = plainLines.map((line) => line.trim()).filter(Boolean)
   if (!track.id || lines.length === 0) {
@@ -1932,13 +2126,15 @@ export async function syncLyricsWithGemini(
   }
 
   const flight = (async (): Promise<GeminiSyncOutcome> => {
-    const audioUrl = (
+    // Preferir stream já ativo no player (PlayerContext / localAudioUrl)
+    const rawAudioUrl = (
       currentAudioSrc?.trim() ||
       track.streamUrl?.trim() ||
       track.previewUrl?.trim() ||
       track.audioUrl?.trim() ||
       ''
-    ).replace(/^blob:.*/i, '')
+    )
+    const audioUrl = /^blob:/i.test(rawAudioUrl) ? '' : rawAudioUrl
 
     const durationSec =
       options?.durationSec && options.durationSec > 0
@@ -1953,12 +2149,16 @@ export async function syncLyricsWithGemini(
     )
 
     try {
+      const videoId = options?.videoId?.trim() || undefined
+
       lyricsDebug('backend.ai-sync', 'start', {
         title: cleanTitle,
         artist,
         lines: lines.length,
         durationSec,
         force,
+        hasAudioUrl: Boolean(audioUrl),
+        videoId: videoId ?? null,
       })
 
       const res = await fetch(LYRICS_AI_SYNC_API, {
@@ -1970,7 +2170,9 @@ export async function syncLyricsWithGemini(
           artist,
           trackId: track.id,
           lines,
-          audioUrl,
+          // Stream/vídeo já carregados no player → mesmo áudio da reprodução
+          audioUrl: audioUrl || undefined,
+          videoId,
           force,
           durationSeconds: durationSec,
           duration: durationSec,
@@ -2041,6 +2243,7 @@ export async function syncLyricsWithGemini(
         lines: aligned,
         synced: true,
         isEstimated: false,
+        needsGeminiSync: false,
         isAiSynced: true,
         plainText,
         source,
@@ -2071,9 +2274,9 @@ export async function syncLyricsWithGemini(
       return { status: 'ok', lyrics }
     } catch (error) {
       if ((error as { name?: string })?.name === 'AbortError') {
-        // Só timeout interno de 40s — não React unmount
+        // Só timeout interno de 60s — não React unmount
         lyricsWarn('backend.ai-sync', `timeout ${AI_SYNC_TIMEOUT_MS}ms`)
-        return { status: 'failed', reason: 'AI-Sync timeout (40s)' }
+        return { status: 'failed', reason: 'AI-Sync timeout (60s)' }
       }
       console.error('syncLyricsWithGemini falhou:', error)
       const message =
@@ -2116,18 +2319,22 @@ export function shouldUpgradeWithGemini(
     return isAiSyncCoverageStale(result, durationSec)
   }
 
+  // Flag explícita do backend (inclui lyrics.ovh com timestamps proporcionais)
+  if (result.needsGeminiSync === true || result.isEstimated === true) {
+    return true
+  }
+
   const source = (result.source ?? '').toLowerCase()
 
   // Timestamps nativos .lrc — não sobrescrever com IA
   if (
-    !result.isEstimated &&
-    (source === 'custom-lrc' ||
-      source === 'custom' ||
-      source.includes('lrclib-synced'))
+    source === 'custom-lrc' ||
+    source === 'custom' ||
+    source.includes('lrclib-synced')
   ) {
     return false
   }
 
-  // Genius / estimado / qualquer letra sem LRC oficial
+  // Genius / ovh / plain / smart-sync sem LRC oficial
   return true
 }

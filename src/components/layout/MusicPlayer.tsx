@@ -34,10 +34,14 @@ import { useExternalPiP } from '../../hooks/useExternalPiP'
 import {
   getAudioSettings,
   getQualityBadgeLabel,
-  isStreamProxyUrl,
   subscribeAudioSettings,
   type AudioSettings,
 } from '../../services/audioSettingsService'
+import {
+  audioContextRef,
+  getOrCreateAnalyser,
+  unlockAudioContext,
+} from '../../services/audioEngine'
 import {
   isTrackLiked,
   toggleLikedTrack,
@@ -45,6 +49,341 @@ import {
 import { clampVolume, usePlayerStore } from '../../store/usePlayerStore'
 import { showToast } from '../AzuriToast'
 import { TrackWaveform } from '../TrackWaveform'
+
+const RHYTHM_ICONS = [
+  {
+    kind: 'note' as const,
+    symbol: '♪',
+    band: 'bass' as const,
+    className: 'left-[18%] top-[18%] text-[11px] md:left-[22%] md:top-[22%]',
+    delay: '0s',
+  },
+  {
+    kind: 'note' as const,
+    symbol: '♫',
+    band: 'mid' as const,
+    className: 'left-[32%] bottom-[14%] text-[10px] md:left-[36%]',
+    delay: '0.35s',
+  },
+  {
+    kind: 'note' as const,
+    symbol: '♬',
+    band: 'bass' as const,
+    className: 'right-[38%] top-[16%] text-[12px] md:right-[34%]',
+    delay: '0.7s',
+  },
+  {
+    kind: 'note' as const,
+    symbol: '♪',
+    band: 'mid' as const,
+    className: 'right-[22%] bottom-[18%] text-[10px] md:right-[26%]',
+    delay: '1.1s',
+  },
+  {
+    kind: 'note' as const,
+    symbol: '♫',
+    band: 'bass' as const,
+    className: 'left-[48%] top-[12%] hidden text-[9px] sm:block',
+    delay: '0.2s',
+  },
+  {
+    kind: 'wave' as const,
+    band: 'bass' as const,
+    className: 'left-[8%] top-1/2 -translate-y-1/2 md:left-[12%]',
+    delay: '0.15s',
+    heights: [6, 11, 8, 13, 7],
+  },
+  {
+    kind: 'wave' as const,
+    band: 'mid' as const,
+    className: 'right-[10%] top-1/2 -translate-y-1/2 md:right-[14%]',
+    delay: '0.55s',
+    heights: [8, 5, 12, 7, 10],
+  },
+  {
+    kind: 'note' as const,
+    symbol: '♬',
+    band: 'mid' as const,
+    className: 'right-[48%] bottom-[12%] hidden text-[10px] md:block',
+    delay: '0.9s',
+  },
+] as const
+
+function bandVar(band: 'bass' | 'mid'): string {
+  return band === 'bass' ? 'var(--led-kick, 0)' : 'var(--led-mid, 0)'
+}
+
+function SoundWaveGlyph({
+  heights,
+  delay,
+  band,
+}: {
+  heights: readonly number[]
+  delay: string
+  band: 'bass' | 'mid'
+}) {
+  const energy = bandVar(band)
+  return (
+    <span
+      className="player-rhythm-note inline-flex items-end gap-[2px]"
+      style={{ animationDelay: delay }}
+    >
+      <span
+        className="inline-flex items-end gap-[2px] text-cyan-400"
+        style={{
+          transform: `scale(calc(0.88 + ${energy} * 0.22))`,
+          opacity: `calc(0.18 + ${energy} * 0.55)`,
+          filter: `drop-shadow(0 0 6px rgba(0, 212, 255, calc(0.15 + ${energy} * 0.45)))`,
+        }}
+      >
+        {heights.map((h, i) => (
+          <span
+            key={i}
+            className="w-[1.5px] rounded-full bg-current origin-bottom"
+            style={{
+              height: h,
+              transform: `scaleY(calc(0.55 + ${energy} * ${0.45 + (i % 3) * 0.12}))`,
+            }}
+          />
+        ))}
+      </span>
+    </span>
+  )
+}
+
+function PlayerRhythmLayer({ active }: { active: boolean }) {
+  return (
+    <div
+      className={`pointer-events-none absolute inset-0 z-0 overflow-hidden transition-opacity duration-500 ${
+        active ? 'opacity-100' : 'opacity-0'
+      }`}
+      aria-hidden
+    >
+      {/* Filete LED superior — intacto */}
+      <div
+        className="absolute inset-x-0 top-0 h-[2px] bg-[#00d4ff]"
+        style={{
+          boxShadow:
+            '0 0 12px rgba(0, 212, 255, calc(0.35 + var(--led-kick, 0) * 0.55)), 0 0 22px rgba(0, 212, 255, calc(0.2 + var(--led-kick, 0) * 0.4))',
+          opacity: 'calc(0.55 + var(--led-kick, 0) * 0.45)',
+        }}
+      />
+
+      {/* Fitas LED horizontais internas — kick / mid / high */}
+      <div
+        className="player-led-beam-a absolute top-[28%] left-[-10%] h-[1px] w-[120%]"
+        style={{
+          background:
+            'linear-gradient(90deg, transparent 0%, rgba(0, 212, 255, 0.85) 50%, transparent 100%)',
+          opacity: 'calc(0.08 + var(--led-kick, 0) * 0.57)',
+          boxShadow:
+            '0 0 10px rgba(0, 212, 255, calc(var(--led-kick, 0) * 0.85))',
+        }}
+      />
+      <div
+        className="player-led-beam-b absolute top-[52%] left-[-10%] h-[1px] w-[120%]"
+        style={{
+          background:
+            'linear-gradient(90deg, transparent 0%, rgba(0, 212, 255, 0.85) 50%, transparent 100%)',
+          opacity: 'calc(0.06 + var(--led-mid, 0) * 0.44)',
+          boxShadow:
+            '0 0 8px rgba(0, 180, 255, calc(var(--led-mid, 0) * 0.7))',
+        }}
+      />
+      <div
+        className="player-led-beam-c absolute top-[74%] left-[-10%] h-[1px] w-[120%]"
+        style={{
+          background:
+            'linear-gradient(90deg, transparent 0%, rgba(0, 212, 255, 0.85) 50%, transparent 100%)',
+          opacity: 'calc(0.05 + var(--led-high, 0) * 0.35)',
+          boxShadow:
+            '0 0 6px rgba(0, 212, 255, calc(var(--led-high, 0) * 0.6))',
+        }}
+      />
+
+      {/* Ícones musicais + mini EQ — escala/brilho em bass/mid */}
+      {RHYTHM_ICONS.map((item, index) =>
+        item.kind === 'wave' ? (
+          <span
+            key={`wave-${index}`}
+            className={`absolute ${item.className}`}
+          >
+            <SoundWaveGlyph
+              heights={item.heights}
+              delay={item.delay}
+              band={item.band}
+            />
+          </span>
+        ) : (
+          <span
+            key={`note-${index}`}
+            className={`player-rhythm-note absolute select-none font-serif text-cyan-400 ${item.className}`}
+            style={{
+              animationDelay: item.delay,
+              opacity: `calc(0.14 + ${bandVar(item.band)} * 0.42)`,
+              filter: `drop-shadow(0 0 7px rgba(0, 212, 255, calc(0.12 + ${bandVar(item.band)} * 0.4)))`,
+            }}
+          >
+            <span
+              className="inline-block"
+              style={{
+                transform: `scale(calc(0.92 + ${bandVar(item.band)} * 0.16))`,
+              }}
+            >
+              {item.symbol}
+            </span>
+          </span>
+        ),
+      )}
+    </div>
+  )
+}
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value))
+}
+
+/** Curva de impacto — realça transientes/batidas sem saturar o floor. */
+function impactEnergy(normalized: number): number {
+  return Math.pow(clamp01(normalized), 1.35)
+}
+
+function averageBins(
+  bins: Uint8Array,
+  start: number,
+  end: number,
+): number {
+  const from = Math.max(0, start)
+  const to = Math.min(bins.length, end)
+  if (to <= from) return 0
+  let sum = 0
+  for (let i = from; i < to; i += 1) sum += bins[i] ?? 0
+  return sum / ((to - from) * 255)
+}
+
+const EXPAND_BAR_COUNT = 18
+
+function applyRhythmCssVars(
+  el: HTMLElement,
+  kick: number,
+  mid: number,
+  high: number,
+  volume = 0,
+  spectrum?: readonly number[],
+) {
+  el.style.setProperty('--led-kick', clamp01(kick).toFixed(3))
+  el.style.setProperty('--led-mid', clamp01(mid).toFixed(3))
+  el.style.setProperty('--led-high', clamp01(high).toFixed(3))
+  el.style.setProperty('--led-volume', clamp01(volume).toFixed(3))
+
+  if (!spectrum) return
+  for (let i = 0; i < EXPAND_BAR_COUNT; i += 1) {
+    el.style.setProperty(
+      `--led-bar-${i}`,
+      clamp01(spectrum[i] ?? 0).toFixed(3),
+    )
+  }
+}
+
+function resetSpectrumCssVars(el: HTMLElement) {
+  for (let i = 0; i < EXPAND_BAR_COUNT; i += 1) {
+    el.style.setProperty(`--led-bar-${i}`, '0')
+  }
+}
+
+function buildSpectrumFromBins(bins: Uint8Array): number[] {
+  const n = bins.length
+  const out = new Array<number>(EXPAND_BAR_COUNT)
+  for (let i = 0; i < EXPAND_BAR_COUNT; i += 1) {
+    const start = Math.floor((i / EXPAND_BAR_COUNT) * n)
+    const end = Math.max(
+      start + 1,
+      Math.floor(((i + 1) / EXPAND_BAR_COUNT) * n),
+    )
+    out[i] = impactEnergy(averageBins(bins, start, end))
+  }
+  return out
+}
+
+function buildSpectrumFallback(t: number): number[] {
+  const out = new Array<number>(EXPAND_BAR_COUNT)
+  for (let i = 0; i < EXPAND_BAR_COUNT; i += 1) {
+    const phase = i * 0.55
+    out[i] = impactEnergy(
+      0.28 +
+        0.38 * Math.sin(t * (2.1 + i * 0.07) + phase) +
+        0.22 * Math.sin(t * 3.4 + phase * 1.7),
+    )
+  }
+  return out
+}
+
+function ExpandedTrackLedLayer({ active }: { active: boolean }) {
+  return (
+    <div
+      className={`pointer-events-none absolute inset-0 z-0 overflow-hidden rounded-2xl transition-opacity duration-500 ${
+        active ? 'opacity-100' : 'opacity-0'
+      }`}
+      aria-hidden
+    >
+      {/* Colunas LED laterais (estilo speaker) */}
+      <div
+        className="absolute top-5 bottom-5 left-1.5 w-[3px] origin-bottom rounded-full"
+        style={{
+          background:
+            'linear-gradient(to top, rgba(0, 212, 255, 0.12), rgba(0, 212, 255, 0.95), rgba(0, 180, 255, 0.2))',
+          opacity:
+            'calc(0.28 + var(--led-volume, 0) * 0.45 + var(--led-kick, 0) * 0.35)',
+          transform:
+            'scaleY(calc(0.5 + var(--led-volume, 0) * 0.35 + var(--led-kick, 0) * 0.2))',
+          boxShadow:
+            '0 0 14px rgba(0, 212, 255, calc(0.25 + var(--led-kick, 0) * 0.7))',
+        }}
+      />
+      <div
+        className="absolute top-5 right-1.5 bottom-5 w-[3px] origin-bottom rounded-full"
+        style={{
+          background:
+            'linear-gradient(to top, rgba(0, 212, 255, 0.12), rgba(0, 212, 255, 0.95), rgba(0, 180, 255, 0.2))',
+          opacity:
+            'calc(0.28 + var(--led-volume, 0) * 0.45 + var(--led-mid, 0) * 0.3)',
+          transform:
+            'scaleY(calc(0.5 + var(--led-volume, 0) * 0.35 + var(--led-high, 0) * 0.2))',
+          boxShadow:
+            '0 0 14px rgba(0, 212, 255, calc(0.25 + var(--led-mid, 0) * 0.65))',
+        }}
+      />
+
+      {/* Espectro por banda individual (--led-bar-N) */}
+      <div className="absolute inset-x-5 bottom-0 flex h-[58%] items-end justify-between gap-[2px] px-1">
+        {Array.from({ length: EXPAND_BAR_COUNT }, (_, index) => {
+          const energy = `var(--led-bar-${index}, 0)`
+          return (
+            <span
+              key={index}
+              className="w-[3px] min-w-[2px] flex-1 rounded-t-sm bg-gradient-to-t from-blue-600/80 via-cyan-400/90 to-cyan-200"
+              style={{
+                height: `calc(8% + ${energy} * 92%)`,
+                opacity: `calc(0.18 + ${energy} * 0.82)`,
+                boxShadow: `0 0 10px rgba(0, 212, 255, calc(${energy} * 0.85)), 0 0 18px rgba(0, 180, 255, calc(${energy} * 0.35))`,
+              }}
+            />
+          )
+        })}
+      </div>
+
+      {/* Aura de sala — ilumina o interior no kick */}
+      <div
+        className="absolute top-[6%] left-1/2 h-[56%] w-[92%] -translate-x-1/2"
+        style={{
+          background:
+            'radial-gradient(circle, rgba(0, 212, 255, calc(0.25 + var(--led-kick, 0) * 0.55)) 0%, rgba(0, 110, 255, 0.18) 45%, transparent 72%)',
+          opacity: 'calc(0.55 + var(--led-volume, 0) * 0.45)',
+        }}
+      />
+    </div>
+  )
+}
 
 const ARTIST_LINK_CLASS =
   'cursor-pointer text-sm text-gray-400 transition-colors hover:text-cyan-400 hover:underline'
@@ -149,15 +488,45 @@ function MusicPlayerInner({
 
   const prepareAudioOutput = useCallback((audio: HTMLAudioElement) => {
     const vol = clampVolume(usePlayerStore.getState().volume)
+    const muted = vol <= 0
     try {
-      audio.volume = vol
+      audio.volume = muted ? 0 : vol
     } catch {
-      audio.volume = clampVolume(0.5)
+      audio.volume = muted ? 0 : clampVolume(0.5)
     }
-    // Sem mute residual do clipe — volume 0 silencia via volume, não muted preso
-    audio.muted = false
-    if (vol <= 0) audio.muted = true
+    audio.muted = muted
   }, [])
+
+  const ensureAudioContextRunning = useCallback(async () => {
+    const audio = audioRef.current
+    if (audio) {
+      unlockAudioContext(audio)
+      getOrCreateAnalyser(audio)
+    }
+    await resumeAudioContext()
+    const ctx = audioContextRef.current
+    if (ctx?.state === 'suspended') {
+      await ctx.resume()
+    }
+  }, [audioRef, resumeAudioContext])
+
+  const markUnavailableAndPause = useCallback(
+    (reason: string) => {
+      isLoadingTrackRef.current = false
+      if (usePlayerStore.getState().isPlaying) {
+        usePlayerStore.setState({
+          isPlaying: false,
+          isEqActive: false,
+        })
+      }
+      showToast({
+        title: 'Faixa indisponível',
+        subtitle: reason,
+        variant: 'error',
+      })
+    },
+    [],
+  )
 
   const tryPlayAudio = useCallback(
     async (audio: HTMLAudioElement, requestId: number) => {
@@ -170,14 +539,23 @@ function MusicPlayerInner({
         return
       }
 
-      const src = audio.currentSrc || audio.src
-      if (!src) {
-        isLoadingTrackRef.current = false
+      const src = (audio.currentSrc || audio.src || '').trim()
+      if (!src || src === window.location.href) {
+        markUnavailableAndPause('Nenhuma fonte de áudio resolvida')
         return
       }
 
-      // Resume síncrono antes de qualquer await (mantém token de gesto quando houver)
-      void resumeAudioContext()
+      // Sem fonte suportada / erro de rede prévio — não chama play()
+      if (
+        audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE ||
+        audio.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+      ) {
+        markUnavailableAndPause('Fonte de áudio não suportada ou 404')
+        return
+      }
+
+      // Resume AudioContext ANTES do play — ctx suspenso = tempo avança sem som
+      await ensureAudioContextRunning()
       prepareAudioOutput(audio)
 
       if (requestId !== playRequestIdRef.current) return
@@ -189,6 +567,9 @@ function MusicPlayerInner({
 
       try {
         prepareAudioOutput(audio)
+        if (audioContextRef.current?.state === 'suspended') {
+          await audioContextRef.current.resume()
+        }
         await audio.play()
         if (requestId === playRequestIdRef.current) {
           isLoadingTrackRef.current = false
@@ -199,70 +580,102 @@ function MusicPlayerInner({
             ? String((error as { name: unknown }).name)
             : 'Error'
 
-        // AbortError: pause() interrompeu play() — tenta de novo se ainda devemos tocar
-        if (
-          name === 'AbortError' &&
-          usePlayerStore.getState().isPlaying &&
-          (audio.currentSrc || audio.src)
-        ) {
-          clearAbortRetry()
-          isLoadingTrackRef.current = true
-          const retry = async () => {
-            if (requestId !== playRequestIdRef.current) return
-            if (!usePlayerStore.getState().isPlaying) {
-              isLoadingTrackRef.current = false
-              return
-            }
-            if (usePlayerStore.getState().isVideoMode) return
-            try {
-              if (audio.readyState < 2) {
-                await waitForAudioCanPlay(audio)
-              }
+        // AbortError: interrupção normal (troca de faixa, pause rápido, modo Clipe)
+        if (name === 'AbortError') {
+          if (
+            usePlayerStore.getState().isPlaying &&
+            (audio.currentSrc || audio.src)
+          ) {
+            clearAbortRetry()
+            isLoadingTrackRef.current = true
+            const retry = async () => {
               if (requestId !== playRequestIdRef.current) return
               if (!usePlayerStore.getState().isPlaying) {
                 isLoadingTrackRef.current = false
                 return
               }
-              void resumeAudioContext()
-              prepareAudioOutput(audio)
-              await audio.play()
-              if (requestId === playRequestIdRef.current) {
+              if (usePlayerStore.getState().isVideoMode) return
+              try {
+                if (audio.readyState < 2) {
+                  await waitForAudioCanPlay(audio)
+                }
+                if (requestId !== playRequestIdRef.current) return
+                if (!usePlayerStore.getState().isPlaying) {
+                  isLoadingTrackRef.current = false
+                  return
+                }
+                const retrySrc = (audio.currentSrc || audio.src || '').trim()
+                if (
+                  !retrySrc ||
+                  audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE ||
+                  audio.error?.code ===
+                    MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+                ) {
+                  markUnavailableAndPause('Fonte de áudio indisponível')
+                  return
+                }
+                await ensureAudioContextRunning()
+                prepareAudioOutput(audio)
+                if (audioContextRef.current?.state === 'suspended') {
+                  await audioContextRef.current.resume()
+                }
+                await audio.play()
+                if (requestId === playRequestIdRef.current) {
+                  isLoadingTrackRef.current = false
+                }
+              } catch (retryError) {
+                const retryName =
+                  retryError &&
+                  typeof retryError === 'object' &&
+                  'name' in retryError
+                    ? String((retryError as { name: unknown }).name)
+                    : 'Error'
+                if (retryName === 'AbortError') {
+                  // Interrupção normal de novo — silencioso
+                  return
+                }
+                if (
+                  retryName === 'NotSupportedError' ||
+                  audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE
+                ) {
+                  markUnavailableAndPause('Fonte de áudio indisponível')
+                  return
+                }
+                console.error(
+                  `[Azuri] audio.play() retry falhou (${retryName}):`,
+                  retryError,
+                )
                 isLoadingTrackRef.current = false
-              }
-            } catch (retryError) {
-              const retryName =
-                retryError &&
-                typeof retryError === 'object' &&
-                'name' in retryError
-                  ? String((retryError as { name: unknown }).name)
-                  : 'Error'
-              if (retryName === 'AbortError') {
-                // Mantém loading; outra tentativa pode ser agendada pelo efeito
-                return
-              }
-              console.error(
-                `[Azuri] audio.play() retry falhou (${retryName}):`,
-                retryError,
-              )
-              isLoadingTrackRef.current = false
-              if (usePlayerStore.getState().isPlaying) {
-                usePlayerStore.setState({ isPlaying: false })
+                if (usePlayerStore.getState().isPlaying) {
+                  usePlayerStore.setState({ isPlaying: false })
+                }
               }
             }
-          }
 
-          const onCanPlay = () => {
-            audio.removeEventListener('canplay', onCanPlay)
-            void retry()
+            const onCanPlay = () => {
+              audio.removeEventListener('canplay', onCanPlay)
+              void retry()
+            }
+            audio.addEventListener('canplay', onCanPlay, { once: true })
+            abortRetryTimeoutRef.current = window.setTimeout(() => {
+              audio.removeEventListener('canplay', onCanPlay)
+              void retry()
+            }, 120)
+            return
           }
-          audio.addEventListener('canplay', onCanPlay, { once: true })
-          abortRetryTimeoutRef.current = window.setTimeout(() => {
-            audio.removeEventListener('canplay', onCanPlay)
-            void retry()
-          }, 120)
+          // Abort sem intenção de tocar — ignore silenciosamente
           return
         }
 
+        if (
+          name === 'NotSupportedError' ||
+          audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE
+        ) {
+          markUnavailableAndPause('Fonte de áudio indisponível')
+          return
+        }
+
+        // Erros reais de decodificação / rede / autoplay
         console.error(
           `[Azuri] audio.play() falhou (${name}):`,
           error,
@@ -276,9 +689,10 @@ function MusicPlayerInner({
     },
     [
       clearAbortRetry,
+      ensureAudioContextRunning,
       localAudioUrl,
+      markUnavailableAndPause,
       prepareAudioOutput,
-      resumeAudioContext,
       waitForAudioCanPlay,
     ],
   )
@@ -302,11 +716,141 @@ function MusicPlayerInner({
   const [isExpanded, setIsExpanded] = useState(false)
   const trackInfoRef = useRef<HTMLDivElement>(null)
   const expandButtonRef = useRef<HTMLButtonElement>(null)
+  const playerBarRef = useRef<HTMLElement>(null)
+  const rhythmRafRef = useRef(0)
   const [showReactions, setShowReactions] = useState(false)
   const [floatingEmojis, setFloatingEmojis] = useState<
     { id: number; emoji: string }[]
   >([])
   const [shuffle, setShuffle] = useState(false)
+
+  const syncRhythmCssVars = useCallback(
+    (
+      kick: number,
+      mid: number,
+      high: number,
+      volume: number,
+      spectrum?: readonly number[],
+    ) => {
+      const bar = playerBarRef.current
+      if (bar) applyRhythmCssVars(bar, kick, mid, high, volume, spectrum)
+      // Card expandido é portal — mesmas vars + espectro por barra
+      const card = trackInfoRef.current
+      if (card) applyRhythmCssVars(card, kick, mid, high, volume, spectrum)
+    },
+    [],
+  )
+
+  const resetRhythmCssVars = useCallback(() => {
+    syncRhythmCssVars(0, 0, 0, 0, Array.from({ length: EXPAND_BAR_COUNT }, () => 0))
+    const card = trackInfoRef.current
+    if (card) resetSpectrumCssVars(card)
+    const bar = playerBarRef.current
+    if (bar) resetSpectrumCssVars(bar)
+  }, [syncRhythmCssVars])
+
+  // Ritmo por banda + espectro individual (--led-bar-N) via rAF (sem re-render)
+  useEffect(() => {
+    const stopLoop = () => {
+      if (rhythmRafRef.current) {
+        cancelAnimationFrame(rhythmRafRef.current)
+        rhythmRafRef.current = 0
+      }
+    }
+
+    if (!isPlaying) {
+      stopLoop()
+      resetRhythmCssVars()
+      return
+    }
+
+    const canTapLocalAudio = Boolean(localAudioUrl) && !isVideoMode
+    let analyser: AnalyserNode | null = null
+    let bins: Uint8Array | null = null
+
+    if (canTapLocalAudio) {
+      const audio = audioRef.current
+      // Reaproveita MediaElementSource (WeakMap) e garante gain → analyser → destination
+      if (audio) {
+        unlockAudioContext(audio)
+        analyser = getOrCreateAnalyser(audio)
+        if (audioContextRef.current?.state === 'suspended') {
+          void audioContextRef.current.resume()
+        }
+      }
+      if (analyser) bins = new Uint8Array(analyser.frequencyBinCount)
+    }
+
+    const useSineFallback = !analyser || !bins
+    const startedAt = performance.now()
+    const volumeLevel = clamp01(safeVolume)
+
+    const tick = (now: number) => {
+      let kick = 0
+      let mid = 0
+      let high = 0
+      let spectrum: number[]
+
+      if (!useSineFallback && analyser && bins) {
+        analyser.getByteFrequencyData(bins)
+        // fftSize 128 → 64 bins: kick / mid / high + barras individuais
+        const n = bins.length
+        const kickEnd = Math.max(1, Math.floor(n * 0.18))
+        const midEnd = Math.max(kickEnd + 1, Math.floor(n * 0.58))
+        kick = impactEnergy(averageBins(bins, 0, kickEnd))
+        mid = impactEnergy(averageBins(bins, kickEnd, midEnd))
+        high = impactEnergy(averageBins(bins, midEnd, n))
+        spectrum = buildSpectrumFromBins(bins)
+      } else {
+        const t = (now - startedAt) / 1000
+        // Fallback orgânico — só sem acesso ao <audio> (iframe/YouTube)
+        kick = impactEnergy(0.38 + 0.42 * Math.sin(t * 2.35))
+        mid = impactEnergy(0.34 + 0.4 * Math.sin(t * 2.9 + 2.05))
+        high = impactEnergy(0.28 + 0.36 * Math.sin(t * 3.6 + 4.1))
+        spectrum = buildSpectrumFallback(t)
+      }
+
+      const signal = kick * 0.45 + mid * 0.35 + high * 0.2
+      const ledVolume = clamp01(volumeLevel * (0.22 + signal * 0.78))
+      syncRhythmCssVars(kick, mid, high, ledVolume, spectrum)
+
+      rhythmRafRef.current = requestAnimationFrame(tick)
+    }
+
+    rhythmRafRef.current = requestAnimationFrame(tick)
+
+    return () => {
+      stopLoop()
+    }
+  }, [
+    isPlaying,
+    isVideoMode,
+    localAudioUrl,
+    audioRef,
+    safeVolume,
+    resetRhythmCssVars,
+    syncRhythmCssVars,
+  ])
+
+  // Ao abrir o card com a faixa tocando, copia as vars do player imediatamente
+  useEffect(() => {
+    if (!isExpanded || !isPlaying) return
+    const bar = playerBarRef.current
+    const card = trackInfoRef.current
+    if (!bar || !card) return
+    for (const name of [
+      '--led-kick',
+      '--led-mid',
+      '--led-high',
+      '--led-volume',
+    ] as const) {
+      card.style.setProperty(name, bar.style.getPropertyValue(name) || '0')
+    }
+    for (let i = 0; i < EXPAND_BAR_COUNT; i += 1) {
+      const key = `--led-bar-${i}`
+      card.style.setProperty(key, bar.style.getPropertyValue(key) || '0')
+    }
+  }, [isExpanded, isPlaying])
 
   useEffect(() => {
     if (!isExpanded) return
@@ -345,10 +889,7 @@ function MusicPlayerInner({
   const usingLocalAudio = Boolean(localAudioUrl)
   const canPlay = Boolean(youtubeVideoId || localAudioUrl)
   const qualityBadge = getQualityBadgeLabel(audioSettings)
-  const needsCors =
-    Boolean(localAudioUrl) &&
-    (/^https?:\/\//i.test(localAudioUrl ?? '') ||
-      isStreamProxyUrl(localAudioUrl))
+  const isMuted = safeVolume <= 0
   const crossfadeMul = getCrossfadeMultiplier(
     progress,
     duration,
@@ -358,6 +899,22 @@ function MusicPlayerInner({
     safeVolume * (Number.isFinite(crossfadeMul) ? crossfadeMul : 1),
     0,
   )
+
+  const unlockYoutubeInternalPlayer = useCallback(() => {
+    if (isMuted) return
+    const internal = playerRef.current?.getInternalPlayer?.() as
+      | {
+          unMute?: () => void
+          setVolume?: (value: number) => void
+        }
+      | undefined
+    try {
+      internal?.unMute?.()
+      internal?.setVolume?.(Math.round(effectiveVolume * 100))
+    } catch {
+      // player YouTube ainda não pronto
+    }
+  }, [effectiveVolume, isMuted])
 
   useEffect(() => {
     if (seekRequest == null) return
@@ -439,12 +996,13 @@ function MusicPlayerInner({
     const audio = audioRef.current
     if (!audio || !usingLocalAudio) return
 
+    const isMuted = safeVolume <= 0
     const clamped = clampVolume(effectiveVolume, 0)
     try {
-      audio.volume = clamped
+      audio.volume = isMuted ? 0 : clamped
     } catch (error) {
       console.error('[Azuri] audio.volume inválido:', clamped, error)
-      audio.volume = clampVolume(0.5)
+      audio.volume = isMuted ? 0 : clampVolume(0.5)
     }
     // Modo Vídeo: silencia e pausa o <audio> de fundo (som vem do clipe)
     if (isVideoMode) {
@@ -453,15 +1011,17 @@ function MusicPlayerInner({
       return
     }
 
-    // Saída limpa: sem mute residual; volume 0 silencia via volume
-    audio.muted = false
-    if (clamped === 0 || safeVolume === 0) audio.muted = true
+    audio.muted = isMuted
 
     // Enquanto o stream da faixa nova carrega, não chamar play()/pause() aqui
     if (isLoadingTrackRef.current) return
 
     if (isPlaying) {
-      void tryPlayAudio(audio, playRequestIdRef.current)
+      void (async () => {
+        await ensureAudioContextRunning()
+        prepareAudioOutput(audio)
+        await tryPlayAudio(audio, playRequestIdRef.current)
+      })()
     } else {
       audio.pause()
     }
@@ -471,6 +1031,8 @@ function MusicPlayerInner({
     effectiveVolume,
     safeVolume,
     usingLocalAudio,
+    ensureAudioContextRunning,
+    prepareAudioOutput,
     tryPlayAudio,
   ])
 
@@ -612,11 +1174,12 @@ function MusicPlayerInner({
   }
 
   // <audio> permanece montado (estável para MediaElementSource / StrictMode).
+  // crossOrigin antes do src — AnalyserNode / MediaElementSource exigem CORS.
   const mediaElements = (
     <>
       <audio
         ref={audioRef}
-        crossOrigin={needsCors ? 'anonymous' : undefined}
+        crossOrigin="anonymous"
         src={usingLocalAudio ? (localAudioUrl ?? undefined) : undefined}
         preload="auto"
         className="hidden"
@@ -634,6 +1197,8 @@ function MusicPlayerInner({
         onPlaying={() => {
           if (!usingLocalAudio || isVideoMode) return
           isLoadingTrackRef.current = false
+          void ensureAudioContextRunning()
+          if (audioRef.current) prepareAudioOutput(audioRef.current)
           if (!usePlayerStore.getState().isPlaying) {
             usePlayerStore.setState({ isPlaying: true })
           }
@@ -666,7 +1231,10 @@ function MusicPlayerInner({
           ref={playerRef}
           url={`https://www.youtube.com/watch?v=${youtubeVideoId}`}
           playing={isPlaying}
-          volume={effectiveVolume}
+          muted={isMuted}
+          volume={isMuted ? 0 : effectiveVolume}
+          onReady={unlockYoutubeInternalPlayer}
+          onPlay={unlockYoutubeInternalPlayer}
           onProgress={(state) => setProgress(state.played)}
           onDuration={(dur) => setDuration(dur)}
           onEnded={handleNextTrack}
@@ -680,8 +1248,13 @@ function MusicPlayerInner({
   )
 
   return (
-    <footer className="fixed inset-x-0 bottom-14 z-40 h-16 border-t border-white/10 bg-[#0B0F19]/95 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-6">
+    <footer
+      ref={playerBarRef}
+      className="fixed inset-x-0 bottom-14 z-40 h-16 border-t border-white/10 bg-[#0B0F19]/95 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-6"
+    >
       {mediaElements}
+
+      <PlayerRhythmLayer active={isPlaying} />
 
       {/* Mobile progress bar */}
       <div
@@ -696,7 +1269,7 @@ function MusicPlayerInner({
           if (event.key === 'ArrowRight') seekTo(Math.min(1, progress + 0.02))
           if (event.key === 'ArrowLeft') seekTo(Math.max(0, progress - 0.02))
         }}
-        className="absolute top-0 right-0 left-0 h-1 cursor-pointer bg-white/10 md:hidden"
+        className="absolute top-0 right-0 left-0 z-10 h-1 cursor-pointer bg-white/10 md:hidden"
       >
         <div
           className="h-full bg-cyan-400 transition-[width] duration-150"
@@ -705,7 +1278,7 @@ function MusicPlayerInner({
       </div>
 
       {/* ——— Mobile layout ——— */}
-      <div className="flex h-full items-center justify-between gap-3 md:hidden">
+      <div className="relative z-10 flex h-full items-center justify-between gap-3 md:hidden">
         <div className="flex min-w-0 items-center gap-2.5">
           {coverUrl ? (
             <img
@@ -818,7 +1391,7 @@ function MusicPlayerInner({
       </div>
 
       {/* ——— Desktop layout ——— */}
-      <div className="hidden h-full items-center justify-between gap-4 md:flex">
+      <div className="relative z-10 hidden h-full items-center justify-between gap-4 md:flex">
         <div className="relative flex min-w-0 flex-1 items-center gap-3">
           {isExpanded &&
             createPortal(
@@ -826,39 +1399,78 @@ function MusicPlayerInner({
                 ref={trackInfoRef}
                 role="dialog"
                 aria-label="Detalhes da faixa"
-                className="fixed bottom-24 left-4 z-[80] w-[320px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-8rem)] overflow-y-auto rounded-2xl border border-cyan-500/25 bg-[#0b1326]/95 p-4 shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-2xl"
+                className="fixed bottom-24 left-4 z-[80] w-[320px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-8rem)] overflow-x-hidden overflow-y-auto rounded-2xl border border-cyan-400/75 bg-[#0b1326]/95 p-4 backdrop-blur-2xl"
+                style={{
+                  boxShadow:
+                    '0 0 30px rgba(0, 212, 255, calc(0.22 + var(--led-kick, 0) * 0.55)), inset 0 0 22px rgba(0, 180, 255, calc(0.12 + var(--led-volume, 0) * 0.30)), 0 20px 50px rgba(0, 0, 0, 0.75)',
+                }}
               >
-                {coverUrl ? (
-                  <img
-                    src={coverUrl}
-                    alt={title}
-                    className="mb-4 aspect-square w-full rounded-xl object-cover shadow-lg"
-                  />
-                ) : (
-                  <div className="mb-4 flex aspect-square w-full items-center justify-center rounded-xl bg-white/10 text-sm text-[#94A3B8] shadow-lg">
-                    Sem capa
+                <ExpandedTrackLedLayer active={isPlaying} />
+
+                <div className="relative z-10">
+                  {/* Cone / subwoofer — capa + anel LED no kick */}
+                  <div className="relative mb-4 flex items-center justify-center">
+                    <div
+                      className={`pointer-events-none absolute inset-[-18%] z-0 rounded-full transition-opacity duration-500 ${
+                        isPlaying ? 'opacity-100' : 'opacity-0'
+                      }`}
+                      style={{
+                        background:
+                          'radial-gradient(circle, rgba(0, 212, 255, calc(0.25 + var(--led-kick, 0) * 0.55)) 0%, rgba(0, 110, 255, 0.18) 45%, transparent 72%)',
+                        transform:
+                          'scale(calc(1 + var(--led-kick, 0) * 0.06))',
+                        transition: 'transform 75ms linear, opacity 500ms',
+                      }}
+                      aria-hidden
+                    />
+                    {coverUrl ? (
+                      <img
+                        src={coverUrl}
+                        alt={title}
+                        className="relative z-10 aspect-square w-full rounded-xl object-cover shadow-lg transition-transform duration-75"
+                        style={{
+                          transform:
+                            'scale(calc(1 + var(--led-kick, 0) * 0.035))',
+                        }}
+                      />
+                    ) : (
+                      <div
+                        className="relative z-10 flex aspect-square w-full items-center justify-center rounded-xl bg-white/10 text-sm text-[#94A3B8] shadow-lg transition-transform duration-75"
+                        style={{
+                          transform:
+                            'scale(calc(1 + var(--led-kick, 0) * 0.035))',
+                        }}
+                      >
+                        Sem capa
+                      </div>
+                    )}
                   </div>
-                )}
-                <h3 className="break-words text-lg font-bold text-[#F8FAFC]">
-                  {title}
-                </h3>
-                <p className="mb-4 break-words">
-                  {renderArtistLinks({
-                    onNavigate: () => setIsExpanded(false),
-                  })}
-                </p>
-                <div className="space-y-2 border-t border-white/10 pt-3 text-xs">
-                  <div className="flex items-start justify-between gap-3">
-                    <span className="shrink-0 text-[#94A3B8]">Álbum</span>
-                    <span className="min-w-0 break-words text-right text-[#F8FAFC]">
-                      {albumName ?? '—'}
-                    </span>
-                  </div>
-                  <div className="flex items-start justify-between gap-3">
-                    <span className="shrink-0 text-[#94A3B8]">Lançamento</span>
-                    <span className="min-w-0 break-words text-right text-[#F8FAFC]">
-                      {releaseDate ?? '—'}
-                    </span>
+
+                  <div className="rounded-xl border border-cyan-400/20 bg-[#071017]/70 p-2 backdrop-blur-md">
+                    <h3 className="break-words text-lg font-bold text-[#F8FAFC]">
+                      {title}
+                    </h3>
+                    <p className="mb-3 break-words">
+                      {renderArtistLinks({
+                        onNavigate: () => setIsExpanded(false),
+                      })}
+                    </p>
+                    <div className="space-y-2 border-t border-white/10 pt-3 text-xs">
+                      <div className="flex items-start justify-between gap-3">
+                        <span className="shrink-0 text-[#94A3B8]">Álbum</span>
+                        <span className="min-w-0 break-words text-right text-[#F8FAFC]">
+                          {albumName ?? '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <span className="shrink-0 text-[#94A3B8]">
+                          Lançamento
+                        </span>
+                        <span className="min-w-0 break-words text-right text-[#F8FAFC]">
+                          {releaseDate ?? '—'}
+                        </span>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>,
@@ -910,8 +1522,8 @@ function MusicPlayerInner({
           </button>
         </div>
 
-        <div className="flex max-w-xl flex-[1.4] flex-col items-center gap-2">
-          <div className="flex items-center justify-center gap-4">
+        <div className="flex max-w-xl flex-[1.4] flex-col items-center gap-1.5">
+          <div className="mt-1.5 flex items-center justify-center gap-4 pt-0.5">
             <button
               type="button"
               aria-label="Aleatório"
@@ -940,7 +1552,7 @@ function MusicPlayerInner({
               onClick={handleTogglePlay}
               aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
               disabled={!canPlay}
-              className="flex size-12 items-center justify-center rounded-full bg-cyan-400 text-gray-900 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-transform duration-200 hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+              className="flex size-10 items-center justify-center rounded-full bg-cyan-400 text-gray-900 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-transform duration-200 hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
             >
               {isPlaying ? (
                 <Pause

@@ -5,7 +5,8 @@ const STREAM_BASE = 'http://localhost:3001/api/stream'
 const AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
 const LEGACY_YT_CACHE_PREFIX_V2 = 'azuri_yt_cache_v2_'
 const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7
-const DURATION_TOLERANCE_SEC = 6
+/** Independentes / SoundCloud: até ±35s (prod., intros, uploads). */
+const DURATION_TOLERANCE_SEC = 35
 
 export type YoutubeResolveTrack = {
   id?: string
@@ -240,13 +241,16 @@ export async function resolveYoutubeVideoId(
 
     if (response.ok) {
       data = (await response.json()) as ResolveResponse
+    } else if (response.status === 404) {
+      console.warn('[audio-resolve] Stream 404 — nenhuma fonte para a faixa')
+      return null
     } else {
       const legacy = await fetch(
         `${STREAM_BASE}?${params.toString()}&resolve=1`,
         { headers: { Accept: 'application/json' }, signal },
       )
       if (!legacy.ok) {
-        console.error('Falha ao resolver áudio:', response.status)
+        console.error('Falha ao resolver áudio:', response.status, legacy.status)
         return null
       }
       data = (await legacy.json()) as ResolveResponse

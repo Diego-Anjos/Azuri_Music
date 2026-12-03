@@ -28,6 +28,7 @@ import {
   isPlayRequestCurrent,
   resetNativeAudioElement,
 } from '../services/playbackGuard'
+import { showToast } from './useToastStore'
 
 /** Resume síncrono no gesto — antes de qualquer await de stream/DB. */
 function resumeAudioContextSync() {
@@ -244,6 +245,20 @@ function trackStreamParams(track: PlayerTrack) {
   }
 }
 
+function markTrackUnavailable(track: PlayerTrack) {
+  usePlayerStore.setState({
+    localAudioUrl: null,
+    youtubeVideoId: null,
+    isEqActive: false,
+    isPlaying: false,
+  })
+  showToast({
+    title: 'Faixa indisponível',
+    subtitle: `Não foi possível reproduzir “${track.name}”`,
+    variant: 'error',
+  })
+}
+
 async function startPlayback(
   track: PlayerTrack,
   requestId: number,
@@ -269,6 +284,18 @@ async function startPlayback(
       isPlaying: true,
       duration: track.duration_ms ? track.duration_ms / 1000 : 0,
     })
+    return
+  }
+
+  // Valida resolução antes de atribuir src / chamar play() (evita NotSupportedError)
+  const resolvedId = await resolveYoutubeVideoId(
+    track,
+    getStreamAbortSignal(),
+  )
+  if (!isPlayRequestCurrent(requestId)) return
+
+  if (!resolvedId) {
+    markTrackUnavailable(track)
     return
   }
 
@@ -501,7 +528,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (get().currentTrack?.id !== trackSnapshot.id) return
 
     if (!videoId) {
-      set({ isPlaying: false, isEqActive: false })
+      set({
+        isPlaying: false,
+        isEqActive: false,
+        localAudioUrl: null,
+        youtubeVideoId: null,
+      })
+      showToast({
+        title: 'Faixa indisponível',
+        subtitle: `Não foi possível reproduzir “${trackSnapshot.name}”`,
+        variant: 'error',
+      })
       return
     }
 

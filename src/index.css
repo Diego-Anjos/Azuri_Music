@@ -228,3 +228,84 @@ body {
   animation: azuri-boot-eq 0.9s ease-in-out infinite;
   will-change: transform;
 }
+
+/* ——— MusicPlayer rhythm LED (AnalyserNode / senoide fallback) ——— */
+@property --led-kick {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --led-mid {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --led-high {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --led-volume {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@keyframes player-led-beam-a {
+  0%,
+  100% {
+    transform: translateX(-12%) scaleY(calc(0.85 + var(--led-kick, 0) * 0.2));
+  }
+  50% {
+    transform: translateX(14%) scaleY(calc(0.9 + var(--led-kick, 0) * 0.25));
+  }
+}
+
+@keyframes player-led-beam-b {
+  0%,
+  100% {
+    transform: translateX(10%) scaleY(calc(0.85 + var(--led-mid, 0) * 0.18));
+  }
+  50% {
+    transform: translateX(-16%) scaleY(calc(0.9 + var(--led-mid, 0) * 0.22));
+  }
+}
+
+@keyframes player-led-beam-c {
+  0%,
+  100% {
+    transform: translateX(-6%) scaleY(calc(0.85 + var(--led-high, 0) * 0.16));
+  }
+  50% {
+    transform: translateX(8%) scaleY(calc(0.9 + var(--led-high, 0) * 0.2));
+  }
+}
+
+.player-led-beam-a {
+  animation: player-led-beam-a 3.6s ease-in-out infinite;
+}
+
+.player-led-beam-b {
+  animation: player-led-beam-b 4.4s ease-in-out infinite;
+}
+
+.player-led-beam-c {
+  animation: player-led-beam-c 5.1s ease-in-out infinite;
+}
+
+@keyframes player-rhythm-note {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+.player-rhythm-note {
+  animation: player-rhythm-note 3.8s ease-in-out infinite;
+}
