@@ -192,7 +192,24 @@ interface PlayerState {
   repeatMode: RepeatMode
   /** Monotonic id da última playTrack — UI / fallback checam stale loads. */
   playRequestId: number
-  playTrack: (track: PlayerTrack, newQueue?: PlayerTrack[]) => Promise<void>
+  /**
+   * true = faixa iniciada por clique explícito do usuário.
+   * false = avanço automático da fila/playlist (permite auto-skip).
+   */
+  manualSelection: boolean
+  /** Já tentou recovery SoundCloud nesta seleção/faixa. */
+  streamRecoveryAttempted: boolean
+  playTrack: (
+    track: PlayerTrack,
+    newQueue?: PlayerTrack[],
+    options?: { manualSelection?: boolean },
+  ) => Promise<void>
+  /**
+   * Falha de stream (resolve / onError / travado em 0:00).
+   * Manual: 1× recovery SoundCloud; senão pausa + toast (sem nextTrack).
+   * Automático: nextTrack (auto-skip da fila).
+   */
+  handleStreamLoadFailure: () => Promise<void>
   /**
    * Restaura a última faixa (F5 / boot) em estado pausado, com progresso
    * na barra — sem autoplay.
@@ -235,7 +252,7 @@ interface PlayerState {
   toggleVideoMode: () => Promise<void>
   setVideoDisplayMode: (mode: VideoDisplayMode) => void
   /** Resolve / atualiza o videoclipe da faixa atual (sem mudar o modo). */
-  resolveCurrentVideo: () => Promise<string | null>
+  resolveCurrentVideo: (options?: { refresh?: boolean }) => Promise<string | null>
   /** Troca o clipe atual (e opcionalmente fixa no localStorage). */
   selectVideoClip: (
     videoId: string,
@@ -287,17 +304,27 @@ function trackStreamParams(track: PlayerTrack) {
   }
 }
 
-function markTrackUnavailable(track: PlayerTrack) {
+const AUDIO_UNAVAILABLE_TOAST =
+  'Não foi possível carregar o áudio desta faixa'
+
+/** Limite de auto-skips seguidos em falhas de fila contínua. */
+const MAX_CONSECUTIVE_AUTO_SKIPS = 5
+let consecutiveAutoSkipFails = 0
+/** Evita double-fire (MusicPlayer timeout + PlayerContext watchdog). */
+let streamFailureInFlight = false
+
+function pauseUnavailableKeepTrack(_track?: PlayerTrack) {
   usePlayerStore.setState({
     localAudioUrl: null,
     youtubeVideoId: null,
     isEqActive: false,
     isPlaying: false,
+    progress: 0,
   })
   showToast({
-    title: 'Faixa indisponível',
-    subtitle: `Não foi possível reproduzir “${track.name}”`,
-    variant: 'error',
+    title: AUDIO_UNAVAILABLE_TOAST,
+    variant: 'default',
+    durationMs: 3200,
   })
 }
 
@@ -308,6 +335,7 @@ async function startPlayback(
 ): Promise<void> {
   if (!isPlayRequestCurrent(requestId)) return
   const autoplay = options?.autoplay !== false
+  const manualSelection = usePlayerStore.getState().manualSelection
 
   // Uploads locais / data URLs / blob — Web Audio direto
   if (track.audioUrl) {
@@ -319,6 +347,7 @@ async function startPlayback(
 
     if (!isPlayRequestCurrent(requestId)) return
 
+    consecutiveAutoSkipFails = 0
     usePlayerStore.setState({
       localAudioUrl: needsProxy
         ? buildStreamProxyUrl(trackStreamParams(track))
@@ -339,7 +368,21 @@ async function startPlayback(
   if (!isPlayRequestCurrent(requestId)) return
 
   if (!resolvedId && autoplay) {
-    markTrackUnavailable(track)
+    // Clique manual: NUNCA handleNextTrack — recovery SC ou pausa na faixa
+    if (manualSelection) {
+      await usePlayerStore.getState().handleStreamLoadFailure()
+      return
+    }
+
+    consecutiveAutoSkipFails += 1
+    if (consecutiveAutoSkipFails > MAX_CONSECUTIVE_AUTO_SKIPS) {
+      consecutiveAutoSkipFails = 0
+      pauseUnavailableKeepTrack(track)
+      return
+    }
+
+    // Somente falhas da reprodução contínua da fila
+    await usePlayerStore.getState().handleNextTrack()
     return
   }
 
@@ -348,6 +391,7 @@ async function startPlayback(
   const proxyUrl = buildStreamProxyUrl(trackStreamParams(track))
   if (!isPlayRequestCurrent(requestId)) return
 
+  consecutiveAutoSkipFails = 0
   usePlayerStore.setState({
     localAudioUrl: proxyUrl,
     youtubeVideoId: null,
@@ -380,7 +424,72 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   videoChannel: null,
   repeatMode: initialPlayerPrefs.repeat === 'all' ? 'all' : 'off',
   playRequestId: 0,
+  manualSelection: false,
+  streamRecoveryAttempted: false,
   setEqActive: (active) => set({ isEqActive: active }),
+  handleStreamLoadFailure: async () => {
+    if (streamFailureInFlight) return
+    streamFailureInFlight = true
+    try {
+      const state = get()
+      const track = state.currentTrack
+      if (!track) return
+
+      const requestId = state.playRequestId
+      const trackId = track.id
+
+      // Seleção manual: 1 tentativa SoundCloud + bypassCache; sem nextTrack
+      if (state.manualSelection) {
+        if (!state.streamRecoveryAttempted && !track.audioUrl) {
+          set({ streamRecoveryAttempted: true })
+
+          const resolvedId = await resolveYoutubeVideoId(track, {
+            signal: getStreamAbortSignal(),
+            preferSource: 'soundcloud',
+            bypassCache: true,
+          })
+
+          if (!isPlayRequestCurrent(requestId)) return
+          if (get().currentTrack?.id !== trackId) return
+
+          if (resolvedId) {
+            const proxyUrl = buildStreamProxyUrl({
+              ...trackStreamParams(track),
+              preferSource: 'soundcloud',
+              bypassCache: true,
+            })
+            resetNativeAudioElement()
+            set({
+              localAudioUrl: proxyUrl,
+              youtubeVideoId: null,
+              isEqActive: false,
+              isPlaying: true,
+              progress: 0,
+              duration: 0,
+            })
+            return
+          }
+
+          pauseUnavailableKeepTrack(track)
+          return
+        }
+
+        pauseUnavailableKeepTrack(track)
+        return
+      }
+
+      // Reprodução contínua da fila: auto-skip
+      consecutiveAutoSkipFails += 1
+      if (consecutiveAutoSkipFails > MAX_CONSECUTIVE_AUTO_SKIPS) {
+        consecutiveAutoSkipFails = 0
+        pauseUnavailableKeepTrack(track)
+        return
+      }
+      await get().handleNextTrack()
+    } finally {
+      streamFailureInFlight = false
+    }
+  },
   setRepeatMode: (mode) => {
     set({ repeatMode: mode })
     persistPlayerPrefs({ ...get(), repeatMode: mode })
@@ -448,7 +557,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       isLoadingVideo: false,
     })
   },
-  resolveCurrentVideo: async () => {
+  resolveCurrentVideo: async (options) => {
     const { currentTrack } = get()
     if (!currentTrack) return null
 
@@ -469,7 +578,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     set({ isLoadingVideo: true })
     try {
-      const artist = currentTrack.artists?.[0]?.name ?? ''
+      // Envia todos os artistas para o backend higienizar (feat / hololive Advent…)
+      const artist =
+        currentTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') ??
+        ''
       const durationSec =
         currentTrack.duration_ms && currentTrack.duration_ms > 0
           ? currentTrack.duration_ms / 1000
@@ -482,6 +594,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         trackId: currentTrack.id,
         durationSec,
         signal: getStreamAbortSignal(),
+        refresh: Boolean(options?.refresh),
       })
       if (get().currentTrack?.id !== currentTrack.id) return null
       const videoId = result?.videoId ?? null
@@ -495,8 +608,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       })
       return videoId
     } catch {
+      // Mantém o modal aberto; só encerra o loading
       if (get().currentTrack?.id === currentTrack.id) {
-        set({ isLoadingVideo: false })
+        set({ isLoadingVideo: false, currentVideoId: null })
       }
       return null
     }
@@ -570,14 +684,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     })
 
     const videoId = await get().resolveCurrentVideo()
+    // Sem clipe: NÃO fecha o modal — mantém Clipe / Clipe + Letra aberto
+    // e retoma o <audio> para a letra continuar sincronizada.
     if (!videoId) {
-      // Sem clipe: volta ao áudio sem perder posição
-      set({ isVideoMode: false, isLoadingVideo: false })
+      set({ isLoadingVideo: false, currentVideoId: null })
       if (audio) {
         const safeVol = clampVolume(state.volume)
         audio.volume = safeVol
-        audio.muted = false
-        if (safeVol <= 0) audio.muted = true
+        audio.muted = state.isMuted || safeVol <= 0
         if (state.isPlaying) {
           void audio.play().catch(() => undefined)
         }
@@ -614,17 +728,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (get().currentTrack?.id !== trackSnapshot.id) return
 
     if (!videoId) {
-      set({
-        isPlaying: false,
-        isEqActive: false,
-        localAudioUrl: null,
-        youtubeVideoId: null,
-      })
-      showToast({
-        title: 'Faixa indisponível',
-        subtitle: `Não foi possível reproduzir “${trackSnapshot.name}”`,
-        variant: 'error',
-      })
+      pauseUnavailableKeepTrack(trackSnapshot)
       return
     }
 
@@ -635,13 +739,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       isPlaying: true,
     })
   },
-  playTrack: async (track, newQueue) => {
+  playTrack: async (track, newQueue, options) => {
     // Primeira linha: resume síncrono — não perde o token de gesto do browser
     resumeAudioContextSync()
 
     const { currentTrack } = get()
     const skipHistory = suppressHistoryPush
     suppressHistoryPush = false
+    const isManual = options?.manualSelection !== false
 
     if (
       currentTrack &&
@@ -655,6 +760,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     resetNativeAudioElement()
 
     // Nova música fora do modal de vídeo → desativa modo vídeo e devolve áudio ao <audio>
+    // Clique explícito → manualSelection (bloqueia auto-skip em falha de stream)
     const nextState: Partial<PlayerState> = {
       currentTrack: track,
       youtubeVideoId: null,
@@ -673,6 +779,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
+      manualSelection: isManual,
+      streamRecoveryAttempted: false,
     }
 
     if (newQueue) {
@@ -772,6 +880,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
+      manualSelection: false,
+      streamRecoveryAttempted: false,
     })
 
     if (!isPlayRequestCurrent(requestId)) return
@@ -882,6 +992,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
+      manualSelection: false,
+      streamRecoveryAttempted: false,
     })
   },
   setVolume: (value) => {
@@ -985,7 +1097,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           pickIndex >= 0
             ? [...queue.slice(pickIndex), ...queue.slice(0, pickIndex)]
             : queue
-        await get().playTrack(pick, rotated)
+        await get().playTrack(pick, rotated, { manualSelection: false })
         return
       }
     }
@@ -999,7 +1111,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (repeatMode === 'all' && queue.length > 0) {
         pushToPlayHistory(currentTrack)
         suppressHistoryPush = true
-        await get().playTrack(queue[0], queue)
+        await get().playTrack(queue[0], queue, { manualSelection: false })
         return
       }
 
@@ -1015,7 +1127,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
             .map(toPlayerTrackFromSearch)
 
           if (relatedPlayerTracks.length > 0) {
-            await get().playTrack(relatedPlayerTracks[0], relatedPlayerTracks)
+            await get().playTrack(relatedPlayerTracks[0], relatedPlayerTracks, {
+              manualSelection: false,
+            })
             return
           }
         } catch (error) {
@@ -1052,6 +1166,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       videoChannel: null,
       playRequestId: requestId,
       queue: queue.slice(currentIndex + 1),
+      // Avanço automático da fila — permite auto-skip em falhas seguintes
+      manualSelection: false,
+      streamRecoveryAttempted: false,
     })
 
     if (!isPlayRequestCurrent(requestId)) return

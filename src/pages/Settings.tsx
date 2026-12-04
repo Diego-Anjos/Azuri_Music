@@ -1,5 +1,6 @@
 import { RotateCcw } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { showToast } from '../components/AzuriToast'
 import { unlockAudioContext } from '../services/audioEngine'
 import {
   EQ_BAND_META,
@@ -20,9 +21,66 @@ import {
   type EqBands,
   type EqPreset,
 } from '../services/audioSettingsService'
+import { resolveListeningUserId } from '../services/listeningHistory'
+import {
+  persistUserSettingsNow,
+  type SaveUserSettingsResult,
+} from '../services/userSettingsService'
+import { dismissAllToasts } from '../store/useToastStore'
 import { usePlayerStore } from '../store/usePlayerStore'
 
 const ICON_STROKE = 1.5
+const SETTINGS_TOAST_MS = 2500
+
+function qualityToastLabel(quality: AudioQuality): string {
+  const option = QUALITY_OPTIONS.find((item) => item.id === quality)
+  if (!option) return 'Qualidade atualizada'
+  return `Qualidade alterada para ${option.title} (${option.bitrate})`
+}
+
+function notifySettingsSaved(
+  result: SaveUserSettingsResult,
+  detail?: string,
+): void {
+  dismissAllToasts()
+  if (result.ok && !result.localOnly) {
+    showToast({
+      title: detail?.trim() || 'Configurações salvas',
+      subtitle: detail ? 'Salvo na sua conta Azuri' : undefined,
+      variant: 'success',
+      durationMs: SETTINGS_TOAST_MS,
+    })
+    return
+  }
+
+  if (result.ok && result.localOnly) {
+    showToast({
+      title: detail?.trim() || 'Configurações salvas',
+      subtitle: 'Salvo neste dispositivo',
+      variant: 'success',
+      durationMs: SETTINGS_TOAST_MS,
+    })
+    return
+  }
+
+  showToast({
+    title: 'Salvo apenas localmente',
+    subtitle: 'Não foi possível sincronizar com o Appwrite agora.',
+    variant: 'error',
+    durationMs: SETTINGS_TOAST_MS,
+  })
+}
+
+async function persistAndNotify(
+  settings: AudioSettings,
+  detail?: string,
+): Promise<void> {
+  const result = await persistUserSettingsNow(
+    settings,
+    resolveListeningUserId(),
+  )
+  notifySettingsSaved(result, detail)
+}
 
 function ToggleSwitch({
   checked,
@@ -71,11 +129,13 @@ function EqSlider({
   hint,
   value,
   onChange,
+  onCommit,
 }: {
   label: string
   hint: string
   value: number
   onChange: (value: number) => void
+  onCommit: () => void
 }) {
   const percent = ((value + 12) / 24) * 100
 
@@ -100,6 +160,8 @@ function EqSlider({
         value={value}
         aria-label={`${hint} (${label})`}
         onChange={(event) => onChange(Number(event.target.value))}
+        onPointerUp={onCommit}
+        onKeyUp={onCommit}
         style={{
           background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${percent}%, rgba(255,255,255,0.12) ${percent}%, rgba(255,255,255,0.12) 100%)`,
         }}
@@ -114,38 +176,109 @@ export function Settings() {
   const [settings, setSettings] = useState<AudioSettings>(() =>
     getAudioSettings(),
   )
-  const [savedFlash, setSavedFlash] = useState(false)
+  const settingsRef = useRef(settings)
+
+  useEffect(() => {
+    settingsRef.current = settings
+  }, [settings])
 
   useEffect(() => {
     return subscribeAudioSettings(() => {
-      setSettings(getAudioSettings())
-      setSavedFlash(true)
+      const next = getAudioSettings()
+      settingsRef.current = next
+      setSettings(next)
     })
   }, [])
 
-  useEffect(() => {
-    if (!savedFlash) return
-    const timer = window.setTimeout(() => setSavedFlash(false), 1600)
-    return () => window.clearTimeout(timer)
-  }, [savedFlash])
-
   function handleQuality(quality: AudioQuality) {
-    setSettings(setAudioQuality(quality))
+    const next = setAudioQuality(quality)
+    settingsRef.current = next
+    setSettings(next)
+    void persistAndNotify(next, qualityToastLabel(quality))
   }
 
   function handlePreset(preset: EqPreset) {
     unlockAudioContext()
-    setSettings(setEqPreset(preset))
+    const next = setEqPreset(preset)
+    settingsRef.current = next
+    setSettings(next)
+    const label =
+      EQ_PRESET_OPTIONS.find((item) => item.id === preset)?.label ?? preset
+    void persistAndNotify(next, `Preset do EQ: ${label}`)
   }
 
-  function handleBand(band: keyof EqBands, value: number) {
+  function handleBandLive(band: keyof EqBands, value: number) {
     unlockAudioContext()
-    setSettings(setEqBand(band, value))
+    const next = setEqBand(band, value)
+    settingsRef.current = next
+    setSettings(next)
+  }
+
+  function handleBandCommit(band: keyof EqBands) {
+    const meta = EQ_BAND_META.find((item) => item.key === band)
+    const value = settingsRef.current.eqBands[band]
+    const signed = value > 0 ? `+${value}` : `${value}`
+    void persistAndNotify(
+      settingsRef.current,
+      meta
+        ? `EQ ${meta.label} ajustado para ${signed} dB`
+        : 'Equalizador atualizado',
+    )
+  }
+
+  function handleBassBoost(enabled: boolean) {
+    unlockAudioContext()
+    const next = setBassBoost(enabled)
+    settingsRef.current = next
+    setSettings(next)
+    void persistAndNotify(
+      next,
+      enabled ? 'Bass Boost ativado' : 'Bass Boost desativado',
+    )
+  }
+
+  function handleNormalize(enabled: boolean) {
+    const next = setNormalizeVolume(enabled)
+    settingsRef.current = next
+    setSettings(next)
+    void persistAndNotify(
+      next,
+      enabled ? 'Normalizar volume ativado' : 'Normalizar volume desativado',
+    )
+  }
+
+  function handleAutoplay(enabled: boolean) {
+    const next = setAutoplaySimilar(enabled)
+    settingsRef.current = next
+    setSettings(next)
+    void persistAndNotify(
+      next,
+      enabled
+        ? 'Reprodução automática ativada'
+        : 'Reprodução automática desativada',
+    )
+  }
+
+  function handleCrossfadeLive(seconds: number) {
+    const next = setCrossfadeSeconds(seconds)
+    settingsRef.current = next
+    setSettings(next)
+  }
+
+  function handleCrossfadeCommit() {
+    const seconds = settingsRef.current.crossfadeSeconds
+    void persistAndNotify(
+      settingsRef.current,
+      `Crossfade definido para ${seconds}s`,
+    )
   }
 
   function handleReset() {
     unlockAudioContext()
-    setSettings(resetAudioSettings())
+    const next = resetAudioSettings()
+    settingsRef.current = next
+    setSettings(next)
+    void persistAndNotify(next, 'Configurações restauradas ao padrão')
   }
 
   return (
@@ -158,14 +291,6 @@ export function Settings() {
               Qualidade, equalizador e experiência de reprodução.
             </p>
           </div>
-          <p
-            className={`text-xs font-medium tracking-wide text-cyan-400 transition-opacity ${
-              savedFlash ? 'opacity-100' : 'opacity-0'
-            }`}
-            aria-live="polite"
-          >
-            Salvo automaticamente
-          </p>
         </header>
 
         {/* Bloco 1 — Qualidade */}
@@ -243,7 +368,7 @@ export function Settings() {
           <div className="mt-5">
             <ToggleSwitch
               checked={settings.bassBoost}
-              onChange={(value) => setSettings(setBassBoost(value))}
+              onChange={handleBassBoost}
               label="Reforço de Graves (Bass Boost)"
               description="Soma +4 dB no sub-grave (60Hz) e +2.5 dB no grave (230Hz)."
             />
@@ -276,7 +401,8 @@ export function Settings() {
                 label={band.label}
                 hint={band.hint}
                 value={settings.eqBands[band.key]}
-                onChange={(value) => handleBand(band.key, value)}
+                onChange={(value) => handleBandLive(band.key, value)}
+                onCommit={() => handleBandCommit(band.key)}
               />
             ))}
           </div>
@@ -294,13 +420,13 @@ export function Settings() {
           <div className="mt-5 space-y-3">
             <ToggleSwitch
               checked={settings.normalizeVolume}
-              onChange={(value) => setSettings(setNormalizeVolume(value))}
+              onChange={handleNormalize}
               label="Normalizar volume entre músicas"
               description="Comprime picos e nivela faixas altas e baixas."
             />
             <ToggleSwitch
               checked={settings.autoplaySimilar}
-              onChange={(value) => setSettings(setAutoplaySimilar(value))}
+              onChange={handleAutoplay}
               label="Reprodução automática"
               description="Toca faixas semelhantes automaticamente ao fim da fila."
             />
@@ -328,8 +454,10 @@ export function Settings() {
               value={settings.crossfadeSeconds}
               aria-label="Crossfade em segundos"
               onChange={(event) =>
-                setSettings(setCrossfadeSeconds(Number(event.target.value)))
+                handleCrossfadeLive(Number(event.target.value))
               }
+              onPointerUp={handleCrossfadeCommit}
+              onKeyUp={handleCrossfadeCommit}
               style={{
                 background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) 100%)`,
               }}

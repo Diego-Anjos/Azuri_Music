@@ -16,9 +16,11 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
+import { loadListeningHistoryForPulse } from '../services/listeningHistory'
 import {
+  computeListeningStatsFromHistory,
+  emptyListeningStats,
   formatListeningClock,
-  getListeningStats,
   subscribeListeningStats,
   type ListeningPeriod,
   type ListeningStats,
@@ -28,9 +30,14 @@ import {
 import {
   buildPulseInsightContext,
   fetchPulseAiInsight,
-  getCachedPulseAiInsight,
   type PulseAiInsight,
 } from '../services/pulseInsightsService'
+import {
+  getPulseReading,
+  pulseReadingToInsight,
+  savePulseReading,
+} from '../services/pulseService'
+import { showToast } from '../store/useToastStore'
 import { usePlayerStore, type PlayerTrack } from '../store/usePlayerStore'
 
 const ICON_STROKE = 1.5
@@ -39,7 +46,7 @@ const PERIODS: { id: ListeningPeriod; label: string }[] = [
   { id: 'day', label: 'Hoje' },
   { id: 'week', label: 'Semana' },
   { id: 'month', label: 'Mês' },
-  { id: 'year', label: 'Ano' },
+  { id: 'all', label: 'Tudo' },
 ]
 
 const PEAK_META: Record<
@@ -63,85 +70,152 @@ export function Pulse() {
   const playTrack = usePlayerStore((s) => s.playTrack)
   const [period, setPeriod] = useState<ListeningPeriod>('week')
   const [stats, setStats] = useState<ListeningStats>(() =>
-    getListeningStats('week'),
+    emptyListeningStats('week'),
   )
+  const [statsLoading, setStatsLoading] = useState(true)
   const [insight, setInsight] = useState<PulseAiInsight | null>(null)
   const [insightLoading, setInsightLoading] = useState(true)
   const [insightRefreshing, setInsightRefreshing] = useState(false)
   const [insightTick, setInsightTick] = useState(0)
   const forceInsightRef = useRef(false)
-  const lastInsightKeyRef = useRef('')
-  const lastInsightPeriodRef = useRef<ListeningPeriod>(period)
+  const historyVersionRef = useRef(0)
+  const statsRef = useRef(stats)
+  const generatingKeyRef = useRef('')
 
   const userId = isAuthenticated && profile.userId ? profile.userId : null
 
   useEffect(() => {
-    setStats(getListeningStats(period))
-    return subscribeListeningStats(() => {
-      setStats(getListeningStats(period))
-    })
-  }, [period])
+    statsRef.current = stats
+  }, [stats])
 
+  // Histórico + cards superiores 100% Appwrite (listening_history)
   useEffect(() => {
-    const controller = new AbortController()
-    const ctx = buildPulseInsightContext(stats, { userId })
-    const force = forceInsightRef.current
-    forceInsightRef.current = false
-    const requestKey = `${ctx.userId}|${ctx.period}|${ctx.metricsSignature}`
-    const periodChanged = lastInsightPeriodRef.current !== ctx.period
-    lastInsightPeriodRef.current = ctx.period
-
-    if (!force && requestKey === lastInsightKeyRef.current) {
-      setInsightLoading(false)
-      setInsightRefreshing(false)
-      return () => controller.abort()
+    if (!userId) {
+      setStats(emptyListeningStats(period))
+      setStatsLoading(false)
+      return
     }
 
-    if (!force) {
-      const cached = getCachedPulseAiInsight(ctx)
-      if (cached) {
-        lastInsightKeyRef.current = requestKey
-        setInsight(cached)
-        setInsightLoading(false)
-        setInsightRefreshing(false)
-        return () => controller.abort()
+    let cancelled = false
+    setStatsLoading(true)
+
+    const load = async () => {
+      const version = ++historyVersionRef.current
+      try {
+        const items = await loadListeningHistoryForPulse(userId)
+        if (cancelled || version !== historyVersionRef.current) return
+        setStats(computeListeningStatsFromHistory(items, period))
+      } catch (error) {
+        console.warn('[Azuri] Falha ao carregar histórico do Pulso:', error)
+        if (!cancelled && version === historyVersionRef.current) {
+          setStats(emptyListeningStats(period))
+        }
+      } finally {
+        if (!cancelled && version === historyVersionRef.current) {
+          setStatsLoading(false)
+        }
       }
     }
 
-    if (force) {
-      setInsightRefreshing(true)
-      setInsightLoading(true)
-    } else if (periodChanged) {
-      setInsight(null)
-      setInsightLoading(true)
-    } else {
-      // Mantém a leitura anterior enquanto a assinatura de métricas muda.
-      setInsightRefreshing(true)
-    }
+    void load()
 
-    const delayMs = force ? 0 : 350
-    const timer = window.setTimeout(() => {
-      void fetchPulseAiInsight(ctx, {
-        force,
-        signal: controller.signal,
-      })
-        .then((result) => {
-          if (controller.signal.aborted) return
-          lastInsightKeyRef.current = requestKey
-          setInsight(result)
-        })
-        .finally(() => {
-          if (controller.signal.aborted) return
-          setInsightLoading(false)
-          setInsightRefreshing(false)
-        })
-    }, delayMs)
+    const unsubscribe = subscribeListeningStats(() => {
+      void load()
+    })
 
     return () => {
-      window.clearTimeout(timer)
+      cancelled = true
+      unsubscribe()
+    }
+  }, [userId, period])
+
+  // Leituras Azuri AI: pulse_readings primeiro; Gemini só se faltar ou Atualizar
+  useEffect(() => {
+    if (!userId) {
+      setInsight(null)
+      setInsightLoading(false)
+      setInsightRefreshing(false)
+      generatingKeyRef.current = ''
+      return
+    }
+
+    if (statsLoading) return
+
+    const controller = new AbortController()
+    const force = forceInsightRef.current
+    forceInsightRef.current = false
+    const requestKey = `${userId}|${period}|${force ? insightTick : 'saved'}`
+
+    let cancelled = false
+
+    const run = async () => {
+      if (!force) {
+        setInsightLoading(true)
+        const saved = await getPulseReading(userId, period)
+        if (cancelled || controller.signal.aborted) return
+
+        if (saved) {
+          setInsight(pulseReadingToInsight(saved))
+          setInsightLoading(false)
+          setInsightRefreshing(false)
+          return
+        }
+      } else {
+        setInsightRefreshing(true)
+        setInsightLoading(true)
+      }
+
+      if (generatingKeyRef.current === requestKey) return
+      generatingKeyRef.current = requestKey
+
+      const ctx = buildPulseInsightContext(statsRef.current, { userId })
+
+      try {
+        const result = await fetchPulseAiInsight(ctx, {
+          signal: controller.signal,
+        })
+        if (cancelled || controller.signal.aborted) return
+
+        setInsight(result)
+
+        await savePulseReading(userId, period, {
+          diagnosis: result.diagnostico,
+          dnaConnection: result.dnaInsight,
+          nextFrequency: result.proximaFrequencia,
+          totalMinutes: ctx.totalMinutes,
+          tracksCount: ctx.uniqueTracks,
+          topArtist: ctx.topArtists[0]?.name ?? '',
+          generatedAt: new Date().toISOString(),
+        })
+
+        if (force && !cancelled) {
+          showToast({
+            title: 'Leitura do Pulso atualizada',
+            variant: 'success',
+          })
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.warn('[Azuri] Falha ao gerar leitura do Pulso:', error)
+        }
+      } finally {
+        if (generatingKeyRef.current === requestKey) {
+          generatingKeyRef.current = ''
+        }
+        if (!cancelled && !controller.signal.aborted) {
+          setInsightLoading(false)
+          setInsightRefreshing(false)
+        }
+      }
+    }
+
+    void run()
+
+    return () => {
+      cancelled = true
       controller.abort()
     }
-  }, [stats, userId, insightTick])
+  }, [userId, period, statsLoading, insightTick])
 
   const PeakIcon = PEAK_META[stats.peakSlot].icon
 
@@ -202,6 +276,15 @@ export function Pulse() {
           </div>
         </header>
 
+        {!userId ? (
+          <div className="rounded-3xl border border-white/10 bg-white/[0.03] px-5 py-8 text-center backdrop-blur-xl">
+            <p className="text-sm text-slate-300">
+              Entre na sua conta para ver o Meu Pulso com histórico e leituras
+              salvas no Appwrite.
+            </p>
+          </div>
+        ) : null}
+
         {/* KPI cards */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <KpiCard
@@ -212,17 +295,23 @@ export function Pulse() {
             <p className="text-3xl font-bold tracking-tight text-slate-50">
               {stats.formattedTime}
             </p>
-            <span
-              className={`mt-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                stats.percentChange >= 0
-                  ? 'bg-cyan-400/15 text-cyan-300'
-                  : 'bg-rose-400/15 text-rose-300'
-              }`}
-            >
-              <TrendingUp className="h-3 w-3" strokeWidth={ICON_STROKE} />
-              {stats.percentChange >= 0 ? '+' : ''}
-              {stats.percentChange}% vs período anterior
-            </span>
+            {period !== 'all' ? (
+              <span
+                className={`mt-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                  stats.percentChange >= 0
+                    ? 'bg-cyan-400/15 text-cyan-300'
+                    : 'bg-rose-400/15 text-rose-300'
+                }`}
+              >
+                <TrendingUp className="h-3 w-3" strokeWidth={ICON_STROKE} />
+                {stats.percentChange >= 0 ? '+' : ''}
+                {stats.percentChange}% vs período anterior
+              </span>
+            ) : (
+              <p className="mt-2 text-xs text-slate-400">
+                total acumulado no histórico
+              </p>
+            )}
           </KpiCard>
 
           <KpiCard label="Faixas Tocadas" icon={Disc3}>
@@ -284,9 +373,10 @@ export function Pulse() {
             PERIODS.find((item) => item.id === period)?.label ?? 'Semana'
           }
           insight={insight}
-          loading={insightLoading}
+          loading={insightLoading || statsLoading}
           refreshing={insightRefreshing}
           onRefresh={handleRefreshInsight}
+          disabled={!userId}
         />
 
         {/* Activity chart */}
@@ -436,12 +526,14 @@ function PulseAiInsightCard({
   loading,
   refreshing,
   onRefresh,
+  disabled = false,
 }: {
   periodLabel: string
   insight: PulseAiInsight | null
   loading: boolean
   refreshing: boolean
   onRefresh: () => void
+  disabled?: boolean
 }) {
   const showSkeleton = loading && !insight
 
@@ -462,7 +554,7 @@ function PulseAiInsightCard({
         <button
           type="button"
           onClick={onRefresh}
-          disabled={loading || refreshing}
+          disabled={disabled || loading || refreshing}
           className="inline-flex cursor-pointer items-center gap-2 self-start rounded-xl border border-cyan-400/25 bg-cyan-400/10 px-3 py-2 text-xs font-semibold text-cyan-200 transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:opacity-60"
         >
           <RefreshCw
@@ -493,7 +585,13 @@ function PulseAiInsightCard({
           <InsightBlock title="Conexão de DNA Musical" text={insight.dnaInsight} />
           <InsightBlock title="Próxima Frequência" text={insight.proximaFrequencia} />
         </div>
-      ) : null}
+      ) : (
+        <p className="text-sm text-slate-400">
+          {disabled
+            ? 'Faça login para gerar a leitura do Pulso.'
+            : 'Sem leitura disponível para este período.'}
+        </p>
+      )}
     </section>
   )
 }

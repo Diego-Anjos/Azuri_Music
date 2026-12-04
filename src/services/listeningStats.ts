@@ -1,14 +1,16 @@
 import {
-  getLikedTracks,
-  getRecentPlays,
-  type LikedTrackEntry,
-} from './libraryStorage'
-import { getUserProfile } from './userProfileService'
+  incrementListenedSecondsRemote,
+  inferListeningGenre,
+  resolveListeningUserId,
+  type ListeningHistoryItem,
+} from './listeningHistory'
 
-export const LISTENING_SESSIONS_KEY = 'azuri_listening_sessions_v1'
 export const LISTENING_STATS_UPDATED_EVENT = 'azuri-listening-stats-updated'
 
-export type ListeningPeriod = 'day' | 'week' | 'month' | 'year'
+/** @deprecated Removido — Meu Pulso não usa mais localStorage de sessões. */
+export const LISTENING_SESSIONS_KEY = 'azuri_listening_sessions_v1'
+
+export type ListeningPeriod = 'day' | 'week' | 'month' | 'all'
 
 export type ListeningSession = {
   id: string
@@ -20,6 +22,7 @@ export type ListeningSession = {
   genre: string
   secondsListened: number
   timestamp: number
+  plays?: number
 }
 
 export type TimeSeriesPoint = {
@@ -70,26 +73,6 @@ export type ListeningStats = {
   topArtist: ArtistStat | null
 }
 
-type TrackSeed = {
-  trackId: string
-  title: string
-  artist: string
-  artistId: string
-  cover: string
-  genre: string
-}
-
-const FALLBACK_GENRES = [
-  'Synthwave',
-  'Hip-Hop / Rap',
-  'Trap & Underground',
-  'Eletrônica / House',
-  'Lo-Fi Beats',
-  'Indie / Alternativo',
-  'R&B / Soul',
-  'Pop',
-]
-
 const WEEKDAY_LABELS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom']
 const MONTH_LABELS = [
   'Jan',
@@ -112,8 +95,14 @@ function emitUpdated() {
   }
 }
 
-function uid(): string {
-  return `ls_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+/** Remove cache legado de sessões do Meu Pulso. */
+function clearLegacyListeningSessions() {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(LISTENING_SESSIONS_KEY)
+  } catch {
+    // ignore
+  }
 }
 
 function startOfDay(date: Date): Date {
@@ -132,10 +121,6 @@ function startOfWeek(date: Date): Date {
 
 function startOfMonth(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), 1)
-}
-
-function startOfYear(date: Date): Date {
-  return new Date(date.getFullYear(), 0, 1)
 }
 
 function addDays(date: Date, days: number): Date {
@@ -160,254 +145,39 @@ function slotForHour(hour: number): PeakSlot {
   return 'Noite'
 }
 
-function pickGenre(seed: string, favorites: string[]): string {
-  const pool = favorites.length > 0 ? favorites : FALLBACK_GENRES
-  let hash = 0
-  for (let i = 0; i < seed.length; i++) {
-    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0
-  }
-  return pool[hash % pool.length] ?? FALLBACK_GENRES[0]
-}
-
-function isValidSession(value: unknown): value is ListeningSession {
-  if (!value || typeof value !== 'object') return false
-  const item = value as Partial<ListeningSession>
-  return (
-    typeof item.id === 'string' &&
-    typeof item.trackId === 'string' &&
-    typeof item.title === 'string' &&
-    typeof item.artist === 'string' &&
-    typeof item.secondsListened === 'number' &&
-    typeof item.timestamp === 'number'
-  )
-}
-
-export function getListeningSessions(): ListeningSession[] {
-  try {
-    const raw = localStorage.getItem(LISTENING_SESSIONS_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter(isValidSession)
-  } catch {
-    return []
-  }
-}
-
-function writeSessions(sessions: ListeningSession[]) {
-  const trimmed = sessions
-    .filter((s) => s.secondsListened > 0)
-    .sort((a, b) => b.timestamp - a.timestamp)
-    .slice(0, 4000)
-  localStorage.setItem(LISTENING_SESSIONS_KEY, JSON.stringify(trimmed))
-  emitUpdated()
-}
-
-function collectSeedTracks(): TrackSeed[] {
-  const favorites = getUserProfile().favoriteGenres
-  const liked = getLikedTracks()
-  const recent = getRecentPlays(40).filter(
-    (item): item is Extract<typeof item, { kind: 'track' }> =>
-      item.kind === 'track',
-  )
-
-  const map = new Map<string, TrackSeed>()
-
-  const pushLiked = (track: LikedTrackEntry) => {
-    const artist = track.artists?.[0]
-    const artistName = artist?.name ?? 'Artista'
-    const artistId = artist?.id || `name:${artistName.toLowerCase()}`
-    map.set(track.id, {
-      trackId: track.id,
-      title: track.name,
-      artist: artistName,
-      artistId,
-      cover: track.album?.images?.[0]?.url ?? '',
-      genre: pickGenre(track.id + track.name, favorites),
-    })
-  }
-
-  for (const track of liked) pushLiked(track)
-
-  for (const play of recent) {
-    if (map.has(play.id)) continue
-    const artist = play.artists?.[0]
-    const artistName = artist?.name ?? 'Artista'
-    map.set(play.id, {
-      trackId: play.id,
-      title: play.name,
-      artist: artistName,
-      artistId: artist?.id || `name:${artistName.toLowerCase()}`,
-      cover: play.imageUrl || play.album?.images?.[0]?.url || '',
-      genre: pickGenre(play.id + play.name, favorites),
-    })
-  }
-
-  if (map.size === 0) {
-    const defaults = [
-      {
-        trackId: 'seed-neon-pulse',
-        title: 'Neon Pulse',
-        artist: 'Azuri Collective',
-        cover: 'https://picsum.photos/seed/pulse-1/300/300',
-      },
-      {
-        trackId: 'seed-midnight-drive',
-        title: 'Midnight Drive',
-        artist: 'Cyan Skies',
-        cover: 'https://picsum.photos/seed/pulse-2/300/300',
-      },
-      {
-        trackId: 'seed-glass-city',
-        title: 'Glass City',
-        artist: 'Echo Harbor',
-        cover: 'https://picsum.photos/seed/pulse-3/300/300',
-      },
-      {
-        trackId: 'seed-afterglow',
-        title: 'Afterglow',
-        artist: 'Lumen Waves',
-        cover: 'https://picsum.photos/seed/pulse-4/300/300',
-      },
-      {
-        trackId: 'seed-low-orbit',
-        title: 'Low Orbit',
-        artist: 'Nova Grid',
-        cover: 'https://picsum.photos/seed/pulse-5/300/300',
-      },
-    ]
-    for (const item of defaults) {
-      map.set(item.trackId, {
-        ...item,
-        artistId: `name:${item.artist.toLowerCase()}`,
-        genre: pickGenre(item.trackId, favorites),
-      })
-    }
-  }
-
-  return Array.from(map.values())
-}
-
-/** Base realista na 1ª abertura — espalhada em dia/semana/mês/ano. */
-export function ensureListeningSeed(): ListeningSession[] {
-  const existing = getListeningSessions()
-  if (existing.length > 0) return existing
-
-  const seeds = collectSeedTracks()
-  const now = Date.now()
-  const sessions: ListeningSession[] = []
-
-  const pushAt = (
-    track: TrackSeed,
-    offsetMs: number,
-    seconds: number,
-  ) => {
-    sessions.push({
-      id: uid(),
-      trackId: track.trackId,
-      title: track.title,
-      artist: track.artist,
-      artistId: track.artistId,
-      cover: track.cover,
-      genre: track.genre,
-      secondsListened: Math.max(20, Math.floor(seconds)),
-      timestamp: now - offsetMs,
-    })
-  }
-
-  // Hoje — várias horas
-  for (let h = 0; h < 16; h++) {
-    const track = seeds[h % seeds.length]
-    const hour = (new Date().getHours() - h + 24) % 24
-    const base = startOfDay(new Date()).getTime() + hour * 3600_000
-    pushAt(track, now - base, 180 + (h % 5) * 90)
-  }
-
-  // Esta semana
-  for (let d = 1; d <= 6; d++) {
-    for (let i = 0; i < 4; i++) {
-      const track = seeds[(d * 3 + i) % seeds.length]
-      pushAt(track, d * 86_400_000 + i * 3_600_000, 240 + i * 60)
-    }
-  }
-
-  // Este mês
-  for (let d = 8; d <= 26; d += 2) {
-    for (let i = 0; i < 3; i++) {
-      const track = seeds[(d + i) % seeds.length]
-      pushAt(track, d * 86_400_000 + i * 2_400_000, 300 + (i % 4) * 80)
-    }
-  }
-
-  // Este ano (meses anteriores)
-  for (let m = 1; m <= 10; m++) {
-    for (let i = 0; i < 5; i++) {
-      const track = seeds[(m * 2 + i) % seeds.length]
-      pushAt(
-        track,
-        m * 30 * 86_400_000 + i * 86_400_000,
-        420 + i * 100,
+export function historyItemsToSessions(
+  items: ListeningHistoryItem[],
+): ListeningSession[] {
+  return items
+    .filter((item) => item.type === 'track')
+    .map((item) => {
+      const artistName =
+        item.subtitle ||
+        item.artists?.[0]?.name ||
+        'Artista'
+      const artistId =
+        item.artists?.[0]?.id?.trim() ||
+        `name:${artistName.toLowerCase()}`
+      const seconds = Math.max(
+        0,
+        Math.floor(
+          item.listenedSeconds ||
+            Math.max(30, (item.playCount || 1) * 30),
+        ),
       )
-    }
-  }
-
-  writeSessions(sessions)
-  return sessions
-}
-
-type TrackLikeInput = {
-  id: string
-  name: string
-  artists?: Array<{ id?: string; name?: string }>
-  album?: { images?: Array<{ url: string }> | null } | null
-}
-
-/** Acumula segundos ouvidos (chamado pelo PlayerContext a cada tick). */
-export function appendListeningSeconds(
-  track: TrackLikeInput,
-  seconds: number,
-): void {
-  if (!track?.id || !(seconds > 0)) return
-  ensureListeningSeed()
-
-  const favorites = getUserProfile().favoriteGenres
-  const artist = track.artists?.[0]
-  const artistName = artist?.name?.trim() || 'Artista'
-  const artistId = artist?.id?.trim() || `name:${artistName.toLowerCase()}`
-  const cover = track.album?.images?.[0]?.url ?? ''
-  const now = Date.now()
-
-  const sessions = getListeningSessions()
-  const recent = sessions[0]
-  const mergeWindowMs = 2 * 60_000
-
-  if (
-    recent &&
-    recent.trackId === track.id &&
-    now - recent.timestamp < mergeWindowMs
-  ) {
-    recent.secondsListened += Math.floor(seconds)
-    recent.timestamp = now
-    recent.title = track.name
-    recent.artist = artistName
-    recent.artistId = artistId
-    if (cover) recent.cover = cover
-    writeSessions(sessions)
-    return
-  }
-
-  sessions.unshift({
-    id: uid(),
-    trackId: track.id,
-    title: track.name,
-    artist: artistName,
-    artistId,
-    cover,
-    genre: pickGenre(track.id + track.name, favorites),
-    secondsListened: Math.floor(seconds),
-    timestamp: now,
-  })
-  writeSessions(sessions)
+      return {
+        id: item.remoteRowId || `${item.id}:${item.lastPlayedAt}`,
+        trackId: item.id,
+        title: item.title,
+        artist: artistName,
+        artistId,
+        cover: item.coverUrl || '',
+        genre: item.genre || 'Outros',
+        secondsListened: seconds,
+        timestamp: item.lastPlayedAt,
+        plays: Math.max(1, item.playCount || 1),
+      }
+    })
 }
 
 function periodBounds(period: ListeningPeriod, now = new Date()) {
@@ -436,11 +206,11 @@ function periodBounds(period: ListeningPeriod, now = new Date()) {
       prevEnd = start
       break
     }
-    case 'year':
+    case 'all':
     default: {
-      start = startOfYear(now).getTime()
-      prevStart = new Date(now.getFullYear() - 1, 0, 1).getTime()
-      prevEnd = start
+      start = 0
+      prevStart = 0
+      prevEnd = 0
       break
     }
   }
@@ -511,14 +281,13 @@ function buildSeries(
     return points
   }
 
-  const yearStart = startOfYear(now)
+  // Tudo — últimos 12 meses por rótulo de mês
   const points: TimeSeriesPoint[] = MONTH_LABELS.map((label, i) => ({
     key: `m-${i}`,
     label,
     seconds: 0,
   }))
   for (const s of sessions) {
-    if (!inRange(s.timestamp, yearStart.getTime(), now.getTime())) continue
     const month = new Date(s.timestamp).getMonth()
     points[month].seconds += s.secondsListened
   }
@@ -549,16 +318,17 @@ function rankArtists(sessions: ListeningSession[]): ArtistStat[] {
   for (const s of sessions) {
     const key = s.artistId || s.artist
     const existing = map.get(key)
+    const plays = s.plays ?? 1
     if (existing) {
       existing.seconds += s.secondsListened
-      existing.plays += 1
+      existing.plays += plays
       if (s.cover) existing.cover = s.cover
     } else {
       map.set(key, {
         artistId: s.artistId || key,
         artist: s.artist,
         cover: s.cover,
-        plays: 1,
+        plays,
         seconds: s.secondsListened,
       })
     }
@@ -572,9 +342,10 @@ function rankTracks(sessions: ListeningSession[]): TrackStat[] {
   const map = new Map<string, TrackStat>()
   for (const s of sessions) {
     const existing = map.get(s.trackId)
+    const plays = s.plays ?? 1
     if (existing) {
       existing.seconds += s.secondsListened
-      existing.plays += 1
+      existing.plays += plays
       if (s.cover) existing.cover = s.cover
     } else {
       map.set(s.trackId, {
@@ -583,7 +354,7 @@ function rankTracks(sessions: ListeningSession[]): TrackStat[] {
         artist: s.artist,
         artistId: s.artistId,
         cover: s.cover,
-        plays: 1,
+        plays,
         seconds: s.secondsListened,
       })
     }
@@ -625,24 +396,55 @@ function computeStreak(sessions: ListeningSession[], now = new Date()): number {
   return streak
 }
 
-export function getListeningStats(period: ListeningPeriod): ListeningStats {
-  const sessions = ensureListeningSeed()
+export function emptyListeningStats(period: ListeningPeriod): ListeningStats {
+  return {
+    period,
+    totalSeconds: 0,
+    formattedTime: '0m',
+    tracksPlayed: 0,
+    percentChange: 0,
+    series: buildSeries(period, [], new Date()),
+    genres: [],
+    topArtists: [],
+    topTracks: [],
+    peakSlot: 'Noite',
+    streakDays: 0,
+    topArtist: null,
+  }
+}
+
+/**
+ * Calcula os cards do Meu Pulso a partir do histórico real (Appwrite).
+ * Filtra por last_played_at no período e soma listened_seconds.
+ */
+export function computeListeningStatsFromHistory(
+  items: ListeningHistoryItem[],
+  period: ListeningPeriod,
+): ListeningStats {
+  clearLegacyListeningSessions()
+  const sessions = historyItemsToSessions(items)
   const now = new Date()
   const { start, end, prevStart, prevEnd } = periodBounds(period, now)
 
-  const current = sessions.filter((s) => inRange(s.timestamp, start, end))
-  const previous = sessions.filter((s) =>
-    inRange(s.timestamp, prevStart, prevEnd),
-  )
+  const current =
+    period === 'all'
+      ? sessions
+      : sessions.filter((s) => inRange(s.timestamp, start, end))
+  const previous =
+    period === 'all'
+      ? []
+      : sessions.filter((s) => inRange(s.timestamp, prevStart, prevEnd))
 
   const totalSeconds = current.reduce((sum, s) => sum + s.secondsListened, 0)
   const prevSeconds = previous.reduce((sum, s) => sum + s.secondsListened, 0)
   const percentChange =
-    prevSeconds <= 0
-      ? totalSeconds > 0
-        ? 100
-        : 0
-      : Math.round(((totalSeconds - prevSeconds) / prevSeconds) * 100)
+    period === 'all'
+      ? 0
+      : prevSeconds <= 0
+        ? totalSeconds > 0
+          ? 100
+          : 0
+        : Math.round(((totalSeconds - prevSeconds) / prevSeconds) * 100)
 
   const uniqueTracks = new Set(current.map((s) => s.trackId)).size
   const topArtists = rankArtists(current)
@@ -664,6 +466,11 @@ export function getListeningStats(period: ListeningPeriod): ListeningStats {
   }
 }
 
+/** Snapshot síncrono vazio — use computeListeningStatsFromHistory com dados do Appwrite. */
+export function getListeningStats(period: ListeningPeriod): ListeningStats {
+  return emptyListeningStats(period)
+}
+
 export function formatListeningClock(seconds: number): string {
   return formatDuration(seconds)
 }
@@ -671,11 +478,147 @@ export function formatListeningClock(seconds: number): string {
 export function subscribeListeningStats(
   listener: () => void,
 ): () => void {
-  ensureListeningSeed()
+  clearLegacyListeningSessions()
   window.addEventListener(LISTENING_STATS_UPDATED_EVENT, listener)
-  window.addEventListener('storage', listener)
   return () => {
     window.removeEventListener(LISTENING_STATS_UPDATED_EVENT, listener)
-    window.removeEventListener('storage', listener)
   }
+}
+
+type TrackLikeInput = {
+  id: string
+  name: string
+  artists?: Array<{ id?: string; name?: string }>
+  album?: { images?: Array<{ url: string }> | null } | null
+}
+
+/** Agrupa segundos locais e só envia ao Appwrite a cada 20s (ou no flush). */
+const LISTENED_SECONDS_FLUSH_MS = 20_000
+
+type PendingListenedSeconds = {
+  userId: string
+  trackId: string
+  title: string
+  artist: string
+  coverUrl: string
+  genre: string
+  seconds: number
+}
+
+const pendingListenedSeconds = new Map<string, PendingListenedSeconds>()
+let listenedSecondsFlushTimer: ReturnType<typeof setTimeout> | null = null
+let visibilityFlushBound = false
+
+function pendingKey(userId: string, trackId: string): string {
+  return `${userId}:${trackId}`
+}
+
+function ensureVisibilityFlushListener() {
+  if (visibilityFlushBound || typeof document === 'undefined') return
+  visibilityFlushBound = true
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushListeningSecondsBuffer()
+    }
+  })
+  window.addEventListener('pagehide', () => {
+    flushListeningSecondsBuffer()
+  })
+}
+
+function scheduleListenedSecondsFlush() {
+  if (listenedSecondsFlushTimer != null) return
+  listenedSecondsFlushTimer = setTimeout(() => {
+    listenedSecondsFlushTimer = null
+    flushListeningSecondsBuffer()
+  }, LISTENED_SECONDS_FLUSH_MS)
+}
+
+function sendPendingListenedSeconds(entry: PendingListenedSeconds): void {
+  const seconds = Math.floor(entry.seconds)
+  if (!(seconds > 0)) return
+
+  void incrementListenedSecondsRemote(entry.userId, {
+    trackId: entry.trackId,
+    title: entry.title,
+    artist: entry.artist,
+    coverUrl: entry.coverUrl,
+    genre: entry.genre,
+    seconds,
+  })
+    .then(() => {
+      emitUpdated()
+    })
+    .catch((error) => {
+      console.warn('[Azuri] incrementListenedSeconds falhou:', error)
+    })
+}
+
+/**
+ * Envia imediatamente todos os segundos acumulados em memória ao Appwrite.
+ * Chamar ao pausar, trocar de faixa ou ocultar a aba.
+ */
+export function flushListeningSecondsBuffer(): void {
+  if (listenedSecondsFlushTimer != null) {
+    clearTimeout(listenedSecondsFlushTimer)
+    listenedSecondsFlushTimer = null
+  }
+  if (pendingListenedSeconds.size === 0) return
+
+  const batch = Array.from(pendingListenedSeconds.values())
+  pendingListenedSeconds.clear()
+  for (const entry of batch) {
+    sendPendingListenedSeconds(entry)
+  }
+}
+
+/**
+ * Acumula segundos reais ouvidos e envia ao Appwrite em lote (a cada 20s).
+ * Sem usuário autenticado: no-op (sem localStorage).
+ */
+export function appendListeningSeconds(
+  track: TrackLikeInput,
+  seconds: number,
+): void {
+  if (!track?.id || !(seconds > 0)) return
+
+  const userId = resolveListeningUserId()
+  if (!userId) return
+
+  ensureVisibilityFlushListener()
+
+  const artist = track.artists?.[0]
+  const artistName = artist?.name?.trim() || 'Artista'
+  const cover = track.album?.images?.[0]?.url ?? ''
+  const genre = inferListeningGenre(track.name, artistName)
+  const key = pendingKey(userId, track.id)
+  const delta = Math.floor(seconds)
+
+  // Troca de faixa: descarrega pendências de outras faixas imediatamente
+  for (const [pendingId, entry] of pendingListenedSeconds) {
+    if (pendingId === key) continue
+    pendingListenedSeconds.delete(pendingId)
+    sendPendingListenedSeconds(entry)
+  }
+
+  const existing = pendingListenedSeconds.get(key)
+  if (existing) {
+    existing.seconds += delta
+    existing.title = track.name || existing.title
+    existing.artist = artistName || existing.artist
+    existing.coverUrl = cover || existing.coverUrl
+    existing.genre = genre || existing.genre
+  } else {
+    pendingListenedSeconds.set(key, {
+      userId,
+      trackId: track.id,
+      title: track.name,
+      artist: artistName,
+      coverUrl: cover,
+      genre,
+      seconds: delta,
+    })
+  }
+
+  scheduleListenedSecondsFlush()
 }

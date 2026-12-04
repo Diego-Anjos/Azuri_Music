@@ -85,3 +85,7 @@ export function showToast(input: string | ToastInput): string {
 export function dismissToast(id: string): void {
   useToastStore.getState().dismiss(id)
 }
+
+export function dismissAllToasts(): void {
+  useToastStore.getState().dismissAll()
+}

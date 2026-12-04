@@ -60,9 +60,22 @@ export function TrackWaveform({
       : 0
 
   useEffect(() => {
+    let intervalId = 0
+    let rafId = 0
+
+    const applyPulse = (next: Record<number, number>) => {
+      // Nunca setState síncrono no start do efeito acoplado a um pai que também
+      // lê o player store — agenda no próximo frame.
+      rafId = window.requestAnimationFrame(() => {
+        setPulseMap(next)
+      })
+    }
+
     if (!isActive) {
-      setPulseMap({})
-      return
+      applyPulse({})
+      return () => {
+        if (rafId) window.cancelAnimationFrame(rafId)
+      }
     }
 
     const tick = () => {
@@ -79,9 +92,15 @@ export function TrackWaveform({
       setPulseMap(next)
     }
 
-    tick()
-    const id = window.setInterval(tick, 120)
-    return () => window.clearInterval(id)
+    rafId = window.requestAnimationFrame(() => {
+      tick()
+      intervalId = window.setInterval(tick, 120)
+    })
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+      if (intervalId) window.clearInterval(intervalId)
+    }
   }, [isActive, bars.length])
 
   function fractionFromClientX(clientX: number) {

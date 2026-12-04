@@ -311,11 +311,16 @@ export function applyRemoteProfile(input: {
  * NÃO usa localStorage.clear() — preserva chaves do player
  * (`azuri_player_prefs_global`, `azuri_player_prefs_*`, volume legado, etc.).
  */
-export function clearAuthenticatedSession(): UserProfile {
-  const next: UserProfile = {
+/** Snapshot guest sem tocar em localStorage / eventos (seguro no 1º render do AuthProvider). */
+export function createGuestProfile(): UserProfile {
+  return {
     ...DEFAULT_PROFILE,
     isAuthenticated: false,
   }
+}
+
+export function clearAuthenticatedSession(): UserProfile {
+  const next = createGuestProfile()
   writeProfile(next)
   return { ...next }
 }

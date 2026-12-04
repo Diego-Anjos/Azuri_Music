@@ -2384,3 +2384,214 @@ export async function getAlbumDetails(id: string) {
     return null
   }
 }
+
+/* ——— Novas Faixas (artistas seguidos) ——— */
+
+const FOLLOWED_RELEASES_CACHE_PREFIX = 'azuri_followed_releases:'
+const FOLLOWED_RELEASES_TTL_MS = 15 * 60 * 1000
+const FOLLOWED_RELEASES_ARTIST_LIMIT = 12
+const FOLLOWED_RELEASES_RESULT_LIMIT = 12
+
+export type FollowedArtistRelease = {
+  id: string
+  name: string
+  artistName: string
+  artistId: string
+  releaseDate: string
+  albumCoverUrl: string
+  albumType?: string
+}
+
+type FollowedArtistInput = {
+  id: string
+  name: string
+}
+
+type FollowedReleasesMemoryCache = {
+  key: string
+  savedAt: number
+  data: FollowedArtistRelease[]
+}
+
+let followedReleasesMemoryCache: FollowedReleasesMemoryCache | null = null
+
+function followedReleasesCacheKey(artists: FollowedArtistInput[]): string {
+  const ids = artists
+    .map((a) => a.id.trim())
+    .filter(Boolean)
+    .sort()
+  return `${FOLLOWED_RELEASES_CACHE_PREFIX}${ids.join(',')}`
+}
+
+function releaseDateSortKey(date: string | undefined): number {
+  if (!date?.trim()) return 0
+  const parts = date.trim().split('-')
+  const y = Number(parts[0]) || 0
+  const m = Number(parts[1]) || 1
+  const d = Number(parts[2]) || 1
+  return y * 10_000 + m * 100 + d
+}
+
+/** Invalida cache de Novas Faixas (memória + sessionStorage). */
+export function invalidateFollowedArtistsNewReleasesCache(): void {
+  followedReleasesMemoryCache = null
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i)
+      if (key?.startsWith(FOLLOWED_RELEASES_CACHE_PREFIX)) keys.push(key)
+    }
+    for (const key of keys) sessionStorage.removeItem(key)
+  } catch {
+    // ignore
+  }
+}
+
+async function resolveFollowedArtistSpotifyId(
+  token: string,
+  artist: FollowedArtistInput,
+): Promise<{ id: string; name: string } | null> {
+  const name = artist.name.trim()
+  const rawId = artist.id.trim()
+
+  if (isValidSpotifyId(rawId)) {
+    return { id: rawId, name: name || rawId }
+  }
+
+  // SoundCloud / IDs sintéticos — tenta resolver pelo nome
+  if (!name || isSpotifyCoolingDown()) return null
+
+  try {
+    const res = await spotifyApiFetch(
+      `https://api.spotify.com/v1/search?q=${encodeURIComponent(name)}&type=artist&limit=1`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+    if (!res?.ok) return null
+    const data = (await res.json()) as SpotifyArtistSearchApiPayload
+    const found = data.artists?.items?.[0]
+    if (found?.id && isValidSpotifyId(found.id)) {
+      return { id: found.id, name: found.name?.trim() || name }
+    }
+  } catch (error) {
+    console.warn('[Azuri] Falha ao resolver artistId Spotify:', error)
+  }
+  return null
+}
+
+async function fetchArtistRecentAlbumsBr(
+  token: string,
+  artistId: string,
+): Promise<SpotifyAlbumItem[]> {
+  if (isSpotifyCoolingDown() || !isValidSpotifyId(artistId)) return []
+
+  try {
+    const res = await spotifyApiFetch(
+      `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&market=BR&limit=5`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+    if (!res?.ok) return []
+    const data = (await res.json()) as SpotifyAlbumsApiPayload
+    return (data.items ?? []).filter(
+      (album): album is SpotifyAlbumItem =>
+        album != null && Boolean(album.id) && Boolean(album.name),
+    )
+  } catch (error) {
+    console.warn('[Azuri] Falha albums seguidos:', error)
+    return []
+  }
+}
+
+/**
+ * Lançamentos recentes dos artistas seguidos — cache 15min + anti-429.
+ * Limita a 12 artistas mais recentes; retorna até 12 releases ordenados por data.
+ */
+export async function getFollowedArtistsNewReleases(
+  followedArtists: FollowedArtistInput[],
+): Promise<FollowedArtistRelease[]> {
+  const artists = followedArtists
+    .filter((a) => a?.id?.trim() && a?.name?.trim())
+    .slice(0, FOLLOWED_RELEASES_ARTIST_LIMIT)
+
+  if (artists.length === 0) return []
+
+  const cacheKey = followedReleasesCacheKey(artists)
+  const now = Date.now()
+
+  if (
+    followedReleasesMemoryCache &&
+    followedReleasesMemoryCache.key === cacheKey &&
+    now - followedReleasesMemoryCache.savedAt < FOLLOWED_RELEASES_TTL_MS
+  ) {
+    return followedReleasesMemoryCache.data.map((item) => ({ ...item }))
+  }
+
+  const sessionCached = readTimedCache<FollowedArtistRelease[]>(
+    cacheKey,
+    FOLLOWED_RELEASES_TTL_MS,
+  )
+  if (sessionCached) {
+    followedReleasesMemoryCache = {
+      key: cacheKey,
+      savedAt: now,
+      data: sessionCached,
+    }
+    return sessionCached.map((item) => ({ ...item }))
+  }
+
+  if (isSpotifyCoolingDown()) return []
+
+  let token: string
+  try {
+    token = await getAccessToken()
+  } catch {
+    return []
+  }
+
+  const collected: FollowedArtistRelease[] = []
+  const seenAlbumIds = new Set<string>()
+
+  // Sequencial — reduz rajadas que disparam 429
+  for (const artist of artists) {
+    if (isSpotifyCoolingDown()) break
+
+    const resolved = await resolveFollowedArtistSpotifyId(token, artist)
+    if (!resolved) continue
+
+    const albums = await fetchArtistRecentAlbumsBr(token, resolved.id)
+    for (const album of albums) {
+      if (seenAlbumIds.has(album.id)) continue
+      seenAlbumIds.add(album.id)
+
+      const primaryArtist =
+        album.artists?.find((a) => a.id === resolved.id)?.name?.trim() ||
+        album.artists?.[0]?.name?.trim() ||
+        resolved.name
+
+      collected.push({
+        id: album.id,
+        name: album.name,
+        artistName: primaryArtist,
+        artistId: resolved.id,
+        releaseDate: normalizeReleaseDateYmd(album.release_date) ?? '',
+        albumCoverUrl: album.images?.[0]?.url ?? '',
+        albumType: album.album_type,
+      })
+    }
+  }
+
+  const sorted = collected
+    .sort(
+      (a, b) =>
+        releaseDateSortKey(b.releaseDate) - releaseDateSortKey(a.releaseDate),
+    )
+    .slice(0, FOLLOWED_RELEASES_RESULT_LIMIT)
+
+  followedReleasesMemoryCache = {
+    key: cacheKey,
+    savedAt: Date.now(),
+    data: sorted,
+  }
+  writeTimedCache(cacheKey, sorted)
+
+  return sorted.map((item) => ({ ...item }))
+}

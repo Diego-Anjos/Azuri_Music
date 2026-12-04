@@ -35,6 +35,8 @@ import {
 import { useExternalPiP } from '../../hooks/useExternalPiP'
 import {
   addTrackReaction,
+  displayReactionUserLabel,
+  formatReactionHandle,
   getTrackReactions,
   loadLocalTrackReactions,
   resolveTrackReactionKey,
@@ -433,6 +435,28 @@ type ReactionShockwave = {
   progressPercent: number
 }
 
+/** Explosão ao clicar num emoji da waveform (portal fixed). */
+type WaveformClickBurst = {
+  id: string
+  emoji: string
+  x: number
+  y: number
+  satellites: Array<{
+    id: string
+    dx: number
+    dy: number
+    rot: number
+    delayMs: number
+  }>
+  sparks: Array<{
+    id: string
+    dx: number
+    dy: number
+    color: string
+    delayMs: number
+  }>
+}
+
 type ReactionCluster = {
   id: string
   progressPercent: number
@@ -568,9 +592,10 @@ function MusicPlayerInner({
     isLyricsOpen,
     toggleLyrics,
     seekTo,
-    fallbackToYoutube,
+    handleStreamLoadFailure,
     refreshStreamQuality,
     isVideoMode,
+    currentVideoId,
     toggleVideoMode,
     repeatMode,
     toggleRepeat,
@@ -591,6 +616,7 @@ function MusicPlayerInner({
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() =>
     getAudioSettings(),
   )
+  const audioQualityRef = useRef(audioSettings.quality)
 
   const clearAbortRetry = useCallback(() => {
     if (abortRetryTimeoutRef.current != null) {
@@ -601,12 +627,34 @@ function MusicPlayerInner({
 
   const waitForAudioCanPlay = useCallback((audio: HTMLAudioElement) => {
     if (audio.readyState >= 2) return Promise.resolve()
-    return new Promise<void>((resolve) => {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
       const finish = () => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timeoutId)
         audio.removeEventListener('canplay', finish)
+        audio.removeEventListener('error', onError)
         resolve()
       }
+      const onError = () => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timeoutId)
+        audio.removeEventListener('canplay', finish)
+        audio.removeEventListener('error', onError)
+        reject(new Error('audio_error_before_canplay'))
+      }
+      // Travado em 0:00 (readyState < 2) → falha após 7s
+      const timeoutId = window.setTimeout(() => {
+        if (settled) return
+        settled = true
+        audio.removeEventListener('canplay', finish)
+        audio.removeEventListener('error', onError)
+        reject(new Error('audio_stuck_timeout'))
+      }, 7000)
       audio.addEventListener('canplay', finish, { once: true })
+      audio.addEventListener('error', onError, { once: true })
     })
   }, [])
 
@@ -638,19 +686,10 @@ function MusicPlayerInner({
   }, [audioRef, resumeAudioContext])
 
   const markUnavailableAndPause = useCallback(
-    (reason: string) => {
+    (_reason: string) => {
       isLoadingTrackRef.current = false
-      if (usePlayerStore.getState().isPlaying) {
-        usePlayerStore.setState({
-          isPlaying: false,
-          isEqActive: false,
-        })
-      }
-      showToast({
-        title: 'Faixa indisponível',
-        subtitle: reason,
-        variant: 'error',
-      })
+      // Delega ao fluxo unificado (recovery SC em seleção manual / auto-skip na fila)
+      void usePlayerStore.getState().handleStreamLoadFailure()
     },
     [],
   )
@@ -658,7 +697,9 @@ function MusicPlayerInner({
   const tryPlayAudio = useCallback(
     async (audio: HTMLAudioElement, requestId: number) => {
       if (requestId !== playRequestIdRef.current) return
-      if (usePlayerStore.getState().isVideoMode) return
+      // Com clipe ativo o som vem do YouTube; sem clipe o áudio segue no modal aberto.
+      const videoState = usePlayerStore.getState()
+      if (videoState.isVideoMode && videoState.currentVideoId) return
 
       const wantsPlay = usePlayerStore.getState().isPlaying
       if (!wantsPlay) {
@@ -690,7 +731,10 @@ function MusicPlayerInner({
         isLoadingTrackRef.current = false
         return
       }
-      if (usePlayerStore.getState().isVideoMode) return
+      {
+        const latestVideo = usePlayerStore.getState()
+        if (latestVideo.isVideoMode && latestVideo.currentVideoId) return
+      }
 
       try {
         prepareAudioOutput(audio)
@@ -721,7 +765,8 @@ function MusicPlayerInner({
                 isLoadingTrackRef.current = false
                 return
               }
-              if (usePlayerStore.getState().isVideoMode) return
+              const retryVideo = usePlayerStore.getState()
+              if (retryVideo.isVideoMode && retryVideo.currentVideoId) return
               try {
                 if (audio.readyState < 2) {
                   await waitForAudioCanPlay(audio)
@@ -831,12 +876,15 @@ function MusicPlayerInner({
   useEffect(() => {
     return subscribeAudioSettings(() => {
       const next = getAudioSettings()
-      setAudioSettings((prev) => {
-        if (prev.quality !== next.quality) {
+      const qualityChanged = audioQualityRef.current !== next.quality
+      audioQualityRef.current = next.quality
+      setAudioSettings(next)
+      // Fora do updater de setState — evita "Cannot update TrackWaveform while rendering MusicPlayerInner".
+      if (qualityChanged) {
+        queueMicrotask(() => {
           refreshStreamQuality()
-        }
-        return next
-      })
+        })
+      }
     })
   }, [refreshStreamQuality])
 
@@ -851,6 +899,10 @@ function MusicPlayerInner({
   const [reactionShockwaves, setReactionShockwaves] = useState<
     ReactionShockwave[]
   >([])
+  const [clickBursts, setClickBursts] = useState<WaveformClickBurst[]>([])
+  const [clickedPinIds, setClickedPinIds] = useState<Set<string>>(
+    () => new Set(),
+  )
   const [reactionPins, setReactionPins] = useState<TrackReaction[]>([])
   const [poppingEmoji, setPoppingEmoji] = useState<string | null>(null)
   const [bouncingPinIds, setBouncingPinIds] = useState<Set<string>>(
@@ -1218,8 +1270,8 @@ function MusicPlayerInner({
 
   useEffect(() => {
     if (seekRequest == null) return
-    // No Modo Vídeo o seek é aplicado pelo VideoStageView
-    if (isVideoMode) return
+    // Com clipe ativo o seek é aplicado pelo VideoStageView; sem clipe usa o <audio>
+    if (isVideoMode && currentVideoId) return
 
     if (usingLocalAudio && audioRef.current) {
       const dur = audioRef.current.duration
@@ -1233,7 +1285,13 @@ function MusicPlayerInner({
     if (!playerRef.current) return
     playerRef.current.seekTo(seekRequest, 'fraction')
     clearSeekRequest()
-  }, [seekRequest, clearSeekRequest, usingLocalAudio, isVideoMode])
+  }, [
+    seekRequest,
+    clearSeekRequest,
+    usingLocalAudio,
+    isVideoMode,
+    currentVideoId,
+  ])
 
   // Troca de faixa: pause/reset → espera canplay → play (sem corrida com isPlaying)
   useEffect(() => {
@@ -1242,7 +1300,12 @@ function MusicPlayerInner({
     const requestId = playRequestIdRef.current
     clearAbortRetry()
 
-    if (!audio || !localAudioUrl || !currentTrack || isVideoMode) {
+    if (
+      !audio ||
+      !localAudioUrl ||
+      !currentTrack ||
+      (isVideoMode && Boolean(currentVideoId))
+    ) {
       isLoadingTrackRef.current = false
       return
     }
@@ -1300,9 +1363,10 @@ function MusicPlayerInner({
 
         await tryPlayAudio(audio, requestId)
       } catch {
-        if (requestId === playRequestIdRef.current) {
-          isLoadingTrackRef.current = false
-        }
+        if (cancelled || requestId !== playRequestIdRef.current) return
+        isLoadingTrackRef.current = false
+        // onError / timeout 7s em readyState < 2 → recovery (sem auto-skip manual)
+        void usePlayerStore.getState().handleStreamLoadFailure()
       }
     })()
 
@@ -1313,6 +1377,7 @@ function MusicPlayerInner({
     currentTrack?.id,
     localAudioUrl,
     isVideoMode,
+    currentVideoId,
     clearAbortRetry,
     tryPlayAudio,
     waitForAudioCanPlay,
@@ -1323,14 +1388,16 @@ function MusicPlayerInner({
     if (!audio || !usingLocalAudio) return
 
     const clamped = clampVolume(effectiveVolume, 0)
+    const videoClipActive = isVideoMode && Boolean(currentVideoId)
     try {
-      audio.volume = isMuted || isVideoMode ? 0 : clamped
+      audio.volume = isMuted || videoClipActive ? 0 : clamped
     } catch (error) {
       console.error('[Azuri] audio.volume inválido:', clamped, error)
-      audio.volume = isMuted || isVideoMode ? 0 : clampVolume(0.5)
+      audio.volume = isMuted || videoClipActive ? 0 : clampVolume(0.5)
     }
-    // Modo Vídeo: silencia e pausa o <audio> de fundo (som vem do clipe)
-    if (isVideoMode) {
+    // Modo Vídeo com clipe: silencia e pausa o <audio> (som vem do YouTube).
+    // Sem clipe encontrado: mantém o áudio para letra/progresso no modal aberto.
+    if (videoClipActive) {
       audio.muted = true
       audio.pause()
       return
@@ -1353,6 +1420,7 @@ function MusicPlayerInner({
   }, [
     isPlaying,
     isVideoMode,
+    currentVideoId,
     effectiveVolume,
     safeVolume,
     isMuted,
@@ -1371,7 +1439,8 @@ function MusicPlayerInner({
    * Mantém o relógio do store alinhado às letras / seek bar.
    */
   useEffect(() => {
-    if (!usingLocalAudio || isVideoMode || !isPlaying) return
+    const videoClipActive = isVideoMode && Boolean(currentVideoId)
+    if (!usingLocalAudio || videoClipActive || !isPlaying) return
 
     let rafId = 0
     let running = true
@@ -1407,6 +1476,7 @@ function MusicPlayerInner({
   }, [
     usingLocalAudio,
     isVideoMode,
+    currentVideoId,
     isPlaying,
     audioRef,
     setProgress,
@@ -1502,6 +1572,72 @@ function MusicPlayerInner({
     setReactionShockwaves((prev) => prev.filter((item) => item.id !== id))
   }
 
+  function removeClickBurst(id: string) {
+    setClickBursts((prev) => prev.filter((item) => item.id !== id))
+  }
+
+  /**
+   * Explosão multi-camada ao clicar no emoji da waveform.
+   * Posição via getBoundingClientRect + portal fixed (não corta no player).
+   */
+  function triggerEmojiBurst(
+    reaction: Pick<TrackReaction, 'id' | 'emoji'>,
+    target: HTMLElement,
+    clusterMemberIds: string[] = [reaction.id],
+  ) {
+    const rect = target.getBoundingClientRect()
+    const x = rect.left + rect.width / 2
+    const y = rect.top + rect.height / 2
+    const burstId = `click-burst-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+
+    const satelliteSlots = [-38, -19, 0, 19, 38]
+    const satellites = satelliteSlots.map((dx, index) => ({
+      id: `${burstId}-sat-${index}`,
+      dx: dx + randomBetween(-4, 4),
+      dy: randomBetween(-92, -68),
+      rot: randomBetween(-22, 22),
+      delayMs: index * 28,
+    }))
+
+    const sparks = Array.from({ length: 6 }, (_, index) => ({
+      id: `${burstId}-spark-${index}`,
+      dx: randomBetween(-30, 30),
+      dy: randomBetween(-52, -14),
+      color: index % 2 === 0 ? '#00d4ff' : '#ffffff',
+      delayMs: index * 18,
+    }))
+
+    setClickBursts((prev) => [
+      ...prev,
+      {
+        id: burstId,
+        emoji: reaction.emoji,
+        x,
+        y,
+        satellites,
+        sparks,
+      },
+    ])
+
+    setClickedPinIds((prev) => {
+      const next = new Set(prev)
+      for (const id of clusterMemberIds) next.add(id)
+      return next
+    })
+
+    window.setTimeout(() => {
+      setClickedPinIds((prev) => {
+        const next = new Set(prev)
+        for (const id of clusterMemberIds) next.delete(id)
+        return next
+      })
+    }, 460)
+
+    window.setTimeout(() => {
+      removeClickBurst(burstId)
+    }, 1000)
+  }
+
   function handleReaction(emoji: string) {
     if (!currentTrack || !reactionTrackKey) return
 
@@ -1517,7 +1653,9 @@ function MusicPlayerInner({
     const origin: 'waveform' | 'button' = fromStart ? 'button' : 'waveform'
 
     const userId = isAuthenticated ? (user?.$id ?? profile.userId ?? '') : ''
+    const handleLabel = formatReactionHandle(profile.handle)
     const userName =
+      handleLabel ||
       profile.name?.trim() ||
       [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim() ||
       user?.name?.trim() ||
@@ -1625,7 +1763,7 @@ function MusicPlayerInner({
 
   async function handleAudioError() {
     markExternalFallback()
-    await fallbackToYoutube()
+    await handleStreamLoadFailure()
   }
 
   // <audio> permanece montado (estável para MediaElementSource / StrictMode).
@@ -1640,10 +1778,13 @@ function MusicPlayerInner({
         muted={isMuted}
         className="hidden"
         onTimeUpdate={(event) => {
-          if (!usingLocalAudio || isVideoMode) return
+          if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           const el = event.currentTarget
           if (!Number.isFinite(el.duration) || el.duration <= 0) return
-          setProgress(el.currentTime / el.duration)
+          const next = el.currentTime / el.duration
+          const prev = usePlayerStore.getState().progress
+          if (Math.abs(prev - next) < 0.0005) return
+          setProgress(next)
         }}
         onLoadedMetadata={(event) => {
           if (!usingLocalAudio) return
@@ -1651,35 +1792,56 @@ function MusicPlayerInner({
           if (Number.isFinite(el.duration)) setDuration(el.duration)
         }}
         onPlaying={() => {
-          if (!usingLocalAudio || isVideoMode) return
+          if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           isLoadingTrackRef.current = false
           void ensureAudioContextRunning()
           if (audioRef.current) prepareAudioOutput(audioRef.current)
           if (!usePlayerStore.getState().isPlaying) {
-            usePlayerStore.setState({ isPlaying: true })
+            queueMicrotask(() => {
+              usePlayerStore.setState({ isPlaying: true })
+            })
           }
         }}
         onPause={() => {
-          if (!usingLocalAudio || isVideoMode) return
+          if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           // Pause intencional durante carga/retry — não trava o botão em Pause
           if (isLoadingTrackRef.current) return
           if (usePlayerStore.getState().isPlaying) {
-            usePlayerStore.setState({ isPlaying: false })
+            queueMicrotask(() => {
+              usePlayerStore.setState({ isPlaying: false })
+            })
           }
         }}
         onEnded={() => {
-          if (!usingLocalAudio || isVideoMode) return
+          if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           isLoadingTrackRef.current = false
-          usePlayerStore.setState({ isPlaying: false })
-          void handleNextTrack()
+          queueMicrotask(() => {
+            const el = audioRef.current
+            const state = usePlayerStore.getState()
+            // Stream vazio / fantasma / falha precoce após clique manual → sem nextTrack
+            const ghostOrBroken =
+              !el ||
+              !Number.isFinite(el.duration) ||
+              el.duration < 1 ||
+              el.currentTime < 0.35 ||
+              (state.manualSelection &&
+                el.currentTime < 2 &&
+                el.duration > 5)
+            if (ghostOrBroken) {
+              void handleAudioError()
+              return
+            }
+            usePlayerStore.setState({ isPlaying: false })
+            void handleNextTrack()
+          })
         }}
         onError={() => {
-          if (!usingLocalAudio || isVideoMode) return
+          if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           isLoadingTrackRef.current = false
-          if (usePlayerStore.getState().isPlaying) {
-            usePlayerStore.setState({ isPlaying: false })
-          }
-          void handleAudioError()
+          // Erro de <audio> → recovery SC / toast; NUNCA nextTrack em manualSelection
+          queueMicrotask(() => {
+            void handleAudioError()
+          })
         }}
       />
       {!usingLocalAudio && youtubeVideoId && !isVideoMode ? (
@@ -1691,8 +1853,19 @@ function MusicPlayerInner({
           volume={isMuted ? 0 : effectiveVolume}
           onReady={unlockYoutubeInternalPlayer}
           onPlay={unlockYoutubeInternalPlayer}
-          onProgress={(state) => setProgress(state.played)}
-          onDuration={(dur) => setDuration(dur)}
+          onProgress={(state) => {
+            // Adia o setProgress para fora do ciclo de render do MusicPlayerInner
+            // (ReactPlayer pode sincronizar volume/progress durante o update do pai).
+            const next = state.played
+            queueMicrotask(() => {
+              const prev = usePlayerStore.getState().progress
+              if (Math.abs(prev - next) < 0.0005) return
+              setProgress(next)
+            })
+          }}
+          onDuration={(dur) => {
+            queueMicrotask(() => setDuration(dur))
+          }}
           onEnded={handleNextTrack}
           width="0"
           height="0"
@@ -2048,7 +2221,7 @@ function MusicPlayerInner({
             <span className="w-9 shrink-0 text-right text-[10px] tabular-nums text-[#94A3B8]">
               {formatTime(elapsedSeconds)}
             </span>
-            <div className="group relative h-5 flex-1 sm:h-6">
+            <div className="group relative z-40 h-5 flex-1 overflow-visible sm:h-6">
               <div className="h-full overflow-hidden rounded-md bg-white/5 transition-transform hover:scale-y-110">
                 {currentTrack ? (
                   <TrackWaveform
@@ -2064,7 +2237,7 @@ function MusicPlayerInner({
                 )}
               </div>
 
-              <div className="pointer-events-none absolute inset-0 z-20 overflow-visible">
+              <div className="pointer-events-none absolute inset-0 z-50 overflow-visible">
                 {reactionShockwaves.map((wave) => (
                   <span
                     key={wave.id}
@@ -2083,23 +2256,54 @@ function MusicPlayerInner({
                   const isBouncing = cluster.memberIds.some((id) =>
                     bouncingPinIds.has(id),
                   )
+                  const isClickPulsing = cluster.memberIds.some((id) =>
+                    clickedPinIds.has(id),
+                  )
                   const isGrouped = cluster.count > 1
+                  const leadReaction =
+                    [...cluster.reactions].sort((a, b) => {
+                      if (a.timestampSeconds !== b.timestampSeconds) {
+                        return b.timestampSeconds - a.timestampSeconds
+                      }
+                      return b.id.localeCompare(a.id)
+                    })[0] ?? cluster.reactions[0]
 
                   return (
                     <div
                       key={cluster.id}
-                      className={`group/pin absolute bottom-0 z-30 ${
-                        isBouncing ? 'animate-reaction-pin-bounce' : ''
+                      className={`group/pin absolute bottom-0 z-50 ${
+                        isClickPulsing
+                          ? 'animate-reaction-click-pin-elastic'
+                          : isBouncing
+                            ? 'animate-reaction-pin-bounce'
+                            : ''
                       }`}
                       style={{
                         left: `${cluster.progressPercent}%`,
-                        transform: isBouncing
-                          ? undefined
-                          : 'translate(-50%, 18%)',
+                        transform:
+                          isClickPulsing || isBouncing
+                            ? undefined
+                            : 'translate(-50%, 18%)',
                       }}
                     >
-                      <div
-                        className={`pointer-events-auto flex cursor-default items-center gap-0.5 select-none ${
+                      <button
+                        type="button"
+                        aria-label={`Explodir reação ${cluster.emoji}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          e.preventDefault()
+                          if (!leadReaction) return
+                          triggerEmojiBurst(
+                            leadReaction,
+                            e.currentTarget,
+                            cluster.memberIds,
+                          )
+                        }}
+                        onPointerDown={(e) => {
+                          // Evita seek da waveform ao clicar no emoji
+                          e.stopPropagation()
+                        }}
+                        className={`pointer-events-auto flex cursor-pointer items-center gap-0.5 select-none transition-transform hover:scale-125 ${
                           isGrouped
                             ? 'rounded-full border border-white/10 bg-[#0B0F19]/75 px-1.5 py-0.5 shadow-[0_2px_8px_rgba(0,0,0,0.45)] backdrop-blur-md'
                             : ''
@@ -2121,11 +2325,11 @@ function MusicPlayerInner({
                             {cluster.count}
                           </span>
                         )}
-                      </div>
+                      </button>
 
                       <div
                         role="tooltip"
-                        className="pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-50 hidden w-max max-w-[220px] -translate-x-1/2 rounded-lg border border-white/10 bg-[#0B0F19]/92 px-2.5 py-1.5 shadow-lg shadow-black/40 backdrop-blur-md group-hover/pin:block"
+                        className="pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-50 hidden w-max -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0B0F19]/95 px-2.5 py-1.5 shadow-lg shadow-black/40 backdrop-blur-md group-hover/pin:block"
                       >
                         <ul className="space-y-1">
                           {[...cluster.reactions]
@@ -2136,12 +2340,14 @@ function MusicPlayerInner({
                             .map((reaction) => (
                               <li
                                 key={reaction.id}
-                                className="whitespace-nowrap text-[11px] text-[#E2E8F0]"
+                                className="pointer-events-none z-50 whitespace-nowrap text-[11px] text-[#F8FAFC]"
                               >
                                 <span className="mr-1" aria-hidden>
                                   {reaction.emoji}
                                 </span>
-                                {reaction.userName || 'Ouvinte'}
+                                <span className="font-medium text-cyan-300">
+                                  {displayReactionUserLabel(reaction.userName)}
+                                </span>
                                 <span className="text-[#94A3B8]">
                                   {' '}
                                   • {formatTime(reaction.timestampSeconds)}
@@ -2370,6 +2576,85 @@ function MusicPlayerInner({
           </button>
         </div>
       </div>
+
+      {typeof document !== 'undefined' &&
+        clickBursts.length > 0 &&
+        createPortal(
+          <div
+            aria-hidden
+            className="pointer-events-none fixed inset-0 z-[80] overflow-visible"
+          >
+            {clickBursts.map((burst) => (
+              <div
+                key={burst.id}
+                className="pointer-events-none absolute"
+                style={{ left: burst.x, top: burst.y }}
+              >
+                {/* Onda de choque neon */}
+                <span
+                  className="animate-reaction-click-ring absolute left-0 top-0 h-10 w-10 rounded-full border-2 border-cyan-400 shadow-[0_0_18px_#00d4ff]"
+                  style={{
+                    boxShadow:
+                      '0 0 18px #00d4ff, 0 0 28px rgba(0, 212, 255, 0.45)',
+                  }}
+                />
+
+                {/* Micro-faíscas */}
+                {burst.sparks.map((spark) => (
+                  <span
+                    key={spark.id}
+                    className="animate-reaction-click-spark absolute left-0 top-0 h-1.5 w-1.5 rounded-full"
+                    style={
+                      {
+                        backgroundColor: spark.color,
+                        boxShadow: `0 0 8px ${spark.color}`,
+                        animationDelay: `${spark.delayMs}ms`,
+                        '--sx': `${spark.dx}px`,
+                        '--sy': `${spark.dy}px`,
+                      } as CSSProperties
+                    }
+                  />
+                ))}
+
+                {/* Emoji principal */}
+                <span
+                  className="animate-reaction-click-main absolute left-0 top-0 select-none text-3xl leading-none"
+                  style={{
+                    filter:
+                      'drop-shadow(0 0 12px rgba(0, 212, 255, 0.65))',
+                    textShadow:
+                      '0 0 18px rgba(0, 212, 255, 0.55), 0 2px 6px rgba(0,0,0,0.45)',
+                  }}
+                  onAnimationEnd={() => removeClickBurst(burst.id)}
+                >
+                  {burst.emoji}
+                </span>
+
+                {/* Mini-emojis satélites em arco */}
+                {burst.satellites.map((sat) => (
+                  <span
+                    key={sat.id}
+                    className="animate-reaction-click-satellite absolute left-0 top-0 select-none text-base leading-none"
+                    style={
+                      {
+                        animationDelay: `${sat.delayMs}ms`,
+                        '--sx': `${sat.dx}px`,
+                        '--sy': `${sat.dy}px`,
+                        '--srot': `${sat.rot}deg`,
+                        filter:
+                          REACTION_EMOJI_GLOW[burst.emoji] ??
+                          'drop-shadow(0 0 8px rgba(0, 212, 255, 0.7))',
+                      } as CSSProperties
+                    }
+                  >
+                    {burst.emoji}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>,
+          document.body,
+        )}
     </footer>
   )
 }

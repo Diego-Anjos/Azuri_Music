@@ -134,6 +134,7 @@ const upsertInFlight = new Map<string, Promise<void>>()
 
 let remoteMissingSilenced = false
 let authFailureSilenced = false
+let networkFailureSilenced = false
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let debouncePayload: {
   userId: string
@@ -172,6 +173,30 @@ function isUnauthorizedError(error: unknown): boolean {
   )
 }
 
+/** CORS / offline / Failed to fetch — nunca deve derrubar a UI. */
+function isNetworkError(error: unknown): boolean {
+  if (error instanceof TypeError) {
+    const message = String(error.message ?? '').toLowerCase()
+    return (
+      message.includes('failed to fetch') ||
+      message.includes('networkerror') ||
+      message.includes('network request failed') ||
+      message.includes('load failed') ||
+      message.includes('fetch')
+    )
+  }
+  if (!error || typeof error !== 'object') return false
+  const message = String(
+    (error as { message?: unknown }).message ?? '',
+  ).toLowerCase()
+  return (
+    message.includes('failed to fetch') ||
+    message.includes('networkerror') ||
+    message.includes('cors') ||
+    message.includes('load failed')
+  )
+}
+
 function isCollectionMissingError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const err = error as {
@@ -200,6 +225,15 @@ function isCollectionMissingError(error: unknown): boolean {
 }
 
 function warnRemoteUnavailable(error: unknown, action: string) {
+  if (isNetworkError(error)) {
+    if (!networkFailureSilenced) {
+      networkFailureSilenced = true
+      console.info(
+        `[Azuri] user_last_played remoto indisponível (rede/CORS) em ${action} — usando localStorage`,
+      )
+    }
+    return
+  }
   if (isUnauthorizedError(error)) {
     if (!authFailureSilenced) {
       authFailureSilenced = true
@@ -550,110 +584,116 @@ export async function saveUserLastPlayed(
   if (!id) return
 
   try {
-    const profile = getUserProfile()
-    if (!profile.isAuthenticated) return
-  } catch {
-    return
-  }
-
-  const previousLocal = readLocal(id)
-  const resolvedTrack = resolveTrackForSave(track, previousLocal?.track)
-  // Não sobrescreve faixa real com placeholder se já houver histórico
-  const trackForSave =
-    resolvedTrack.id === 'none' &&
-    previousLocal?.track?.id &&
-    previousLocal.track.id !== 'none'
-      ? previousLocal.track
-      : resolvedTrack
-  const progressForSave =
-    trackForSave.id === previousLocal?.track?.id
-      ? Number.isFinite(progressSeconds)
-        ? progressSeconds
-        : (previousLocal?.progressSeconds ?? 0)
-      : track?.id
-        ? progressSeconds
-        : (previousLocal?.progressSeconds ?? 0)
-
-  const mergedControls: Partial<UserLastPlayedControls> = {
-    ...(previousLocal?.shuffle !== undefined
-      ? { shuffle: previousLocal.shuffle }
-      : {}),
-    ...(previousLocal?.repeatMode !== undefined
-      ? { repeatMode: previousLocal.repeatMode }
-      : {}),
-    ...(previousLocal?.volume !== undefined
-      ? { volume: previousLocal.volume }
-      : {}),
-    ...(previousLocal?.isMuted !== undefined
-      ? { isMuted: previousLocal.isMuted }
-      : {}),
-    ...controlsFromUnknown(
-      prefsToControls(loadPlayerPreferences(id)) as unknown as Record<
-        string,
-        unknown
-      >,
-    ),
-    ...controls,
-  }
-
-  const state = stateFromParts(
-    id,
-    trackForSave,
-    progressForSave,
-    new Date().toISOString(),
-    previousLocal?.remoteRowId,
-    mergedControls,
-  )
-  writeLocal(state)
-
-  const previous = upsertInFlight.get(id)
-  const run = (async () => {
-    if (previous) {
-      try {
-        await previous
-      } catch {
-        // continua com o estado mais recente
-      }
-    }
-
-    const data = buildRemoteData(state)
-    const permissions = [
-      Permission.read(Role.user(id)),
-      Permission.update(Role.user(id)),
-      Permission.delete(Role.user(id)),
-    ]
-
-    const existing = await findRowByUserId(id)
-    if (existing?.$id) {
-      await tablesDB.updateRow({
-        databaseId: APPWRITE_DATABASE_ID,
-        tableId: USER_LAST_PLAYED_TABLE_ID,
-        rowId: existing.$id,
-        data,
-      })
-      writeLocal({ ...state, remoteRowId: existing.$id })
+    try {
+      const profile = getUserProfile()
+      if (!profile.isAuthenticated) return
+    } catch {
       return
     }
 
-    const created = await tablesDB.createRow({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: USER_LAST_PLAYED_TABLE_ID,
-      rowId: ID.unique(),
-      data,
-      permissions,
-    })
-    writeLocal({ ...state, remoteRowId: created.$id })
-  })()
+    const previousLocal = readLocal(id)
+    const resolvedTrack = resolveTrackForSave(track, previousLocal?.track)
+    // Não sobrescreve faixa real com placeholder se já houver histórico
+    const trackForSave =
+      resolvedTrack.id === 'none' &&
+      previousLocal?.track?.id &&
+      previousLocal.track.id !== 'none'
+        ? previousLocal.track
+        : resolvedTrack
+    const progressForSave =
+      trackForSave.id === previousLocal?.track?.id
+        ? Number.isFinite(progressSeconds)
+          ? progressSeconds
+          : (previousLocal?.progressSeconds ?? 0)
+        : track?.id
+          ? progressSeconds
+          : (previousLocal?.progressSeconds ?? 0)
 
-  upsertInFlight.set(id, run)
-  try {
-    await run
-    authFailureSilenced = false
-    remoteMissingSilenced = false
+    const mergedControls: Partial<UserLastPlayedControls> = {
+      ...(previousLocal?.shuffle !== undefined
+        ? { shuffle: previousLocal.shuffle }
+        : {}),
+      ...(previousLocal?.repeatMode !== undefined
+        ? { repeatMode: previousLocal.repeatMode }
+        : {}),
+      ...(previousLocal?.volume !== undefined
+        ? { volume: previousLocal.volume }
+        : {}),
+      ...(previousLocal?.isMuted !== undefined
+        ? { isMuted: previousLocal.isMuted }
+        : {}),
+      ...controlsFromUnknown(
+        prefsToControls(loadPlayerPreferences(id)) as unknown as Record<
+          string,
+          unknown
+        >,
+      ),
+      ...controls,
+    }
+
+    const state = stateFromParts(
+      id,
+      trackForSave,
+      progressForSave,
+      new Date().toISOString(),
+      previousLocal?.remoteRowId,
+      mergedControls,
+    )
+    writeLocal(state)
+
+    const previous = upsertInFlight.get(id)
+    const run = (async () => {
+      if (previous) {
+        try {
+          await previous
+        } catch {
+          // continua com o estado mais recente
+        }
+      }
+
+      const data = buildRemoteData(state)
+      const permissions = [
+        Permission.read(Role.user(id)),
+        Permission.update(Role.user(id)),
+        Permission.delete(Role.user(id)),
+      ]
+
+      const existing = await findRowByUserId(id)
+      if (existing?.$id) {
+        await tablesDB.updateRow({
+          databaseId: APPWRITE_DATABASE_ID,
+          tableId: USER_LAST_PLAYED_TABLE_ID,
+          rowId: existing.$id,
+          data,
+        })
+        writeLocal({ ...state, remoteRowId: existing.$id })
+        return
+      }
+
+      const created = await tablesDB.createRow({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: USER_LAST_PLAYED_TABLE_ID,
+        rowId: ID.unique(),
+        data,
+        permissions,
+      })
+      writeLocal({ ...state, remoteRowId: created.$id })
+    })()
+
+    upsertInFlight.set(id, run)
+    try {
+      await run
+      authFailureSilenced = false
+      networkFailureSilenced = false
+      remoteMissingSilenced = false
+    } catch (error) {
+      warnRemoteUnavailable(error, 'save')
+    } finally {
+      if (upsertInFlight.get(id) === run) upsertInFlight.delete(id)
+    }
   } catch (error) {
+    // Nunca propaga TypeError: Failed to fetch / CORS para a UI.
     warnRemoteUnavailable(error, 'save')
-  } finally {
-    if (upsertInFlight.get(id) === run) upsertInFlight.delete(id)
   }
 }
 
@@ -700,7 +740,9 @@ export function saveUserLastPlayedDebounced(
       pending.track,
       pending.progressSeconds,
       pending.controls,
-    )
+    ).catch((error) => {
+      warnRemoteUnavailable(error, 'save-debounced')
+    })
   }, REMOTE_DEBOUNCE_MS)
 }
 

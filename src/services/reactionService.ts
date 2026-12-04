@@ -1,5 +1,6 @@
 import {
   APPWRITE_DATABASE_ID,
+  findProfileByUserId,
   ID,
   Permission,
   Query,
@@ -35,6 +36,32 @@ type TrackKeySource = {
   id?: string | null
   name?: string | null
   artists?: Array<{ name?: string | null }> | null
+}
+
+/** Cache em memória: userId → @handle (null = perfil sem username / falha). */
+const handleByUserIdCache = new Map<string, string | null>()
+
+/**
+ * Normaliza handle com um único prefixo @ (ex.: think._mind → @think._mind).
+ * Retorna '' se vazio ou se parecer nome completo (contém espaços).
+ */
+export function formatReactionHandle(value: string | null | undefined): string {
+  const cleaned = String(value ?? '')
+    .replace(/^@+/, '')
+    .trim()
+  if (!cleaned || /\s/.test(cleaned)) return ''
+  return `@${cleaned}`
+}
+
+/**
+ * Rótulo para tooltip: @handle quando possível; senão o userName salvo.
+ */
+export function displayReactionUserLabel(
+  userName: string | null | undefined,
+): string {
+  const trimmed = String(userName ?? '').trim()
+  if (!trimmed) return 'Ouvinte'
+  return formatReactionHandle(trimmed) || trimmed
 }
 
 function slugify(value: string): string {
@@ -107,6 +134,58 @@ function normalizeReaction(
   }
 }
 
+/**
+ * Busca @handle atual do perfil (tabela profiles) com cache em memória.
+ */
+export async function resolveUserReactionHandle(
+  userId: string,
+): Promise<string | null> {
+  const id = userId.trim()
+  if (!id) return null
+
+  if (handleByUserIdCache.has(id)) {
+    return handleByUserIdCache.get(id) ?? null
+  }
+
+  try {
+    const profile = await findProfileByUserId(id)
+    const handle = formatReactionHandle(profile?.username)
+    const value = handle || null
+    handleByUserIdCache.set(id, value)
+    return value
+  } catch {
+    handleByUserIdCache.set(id, null)
+    return null
+  }
+}
+
+async function enrichReactionsWithHandles(
+  reactions: TrackReaction[],
+): Promise<TrackReaction[]> {
+  const uniqueIds = [
+    ...new Set(
+      reactions
+        .map((item) => item.userId.trim())
+        .filter(Boolean),
+    ),
+  ]
+
+  await Promise.all(uniqueIds.map((id) => resolveUserReactionHandle(id)))
+
+  return reactions.map((reaction) => {
+    const cached = reaction.userId
+      ? handleByUserIdCache.get(reaction.userId.trim())
+      : undefined
+    if (cached) {
+      return { ...reaction, userName: cached }
+    }
+    return {
+      ...reaction,
+      userName: displayReactionUserLabel(reaction.userName),
+    }
+  })
+}
+
 export function loadLocalTrackReactions(trackKey: string): TrackReaction[] {
   const store = readLocalStore()
   const rows = store[trackKey]
@@ -114,6 +193,10 @@ export function loadLocalTrackReactions(trackKey: string): TrackReaction[] {
   return rows
     .map((row) => normalizeReaction(row, trackKey))
     .filter((row): row is TrackReaction => row != null)
+    .map((row) => ({
+      ...row,
+      userName: displayReactionUserLabel(row.userName),
+    }))
     .sort((a, b) => a.timestampSeconds - b.timestampSeconds)
 }
 
@@ -136,6 +219,7 @@ function upsertLocalReaction(reaction: TrackReaction) {
 
 /**
  * Lista reações remotas da faixa (ordenadas por timestamp).
+ * Enriquece userName com @handles atuais da tabela profiles.
  * Fallback silencioso para localStorage se a tabela estiver indisponível.
  */
 export async function getTrackReactions(
@@ -166,15 +250,17 @@ export async function getTrackReactions(
       )
       .filter((row): row is TrackReaction => row != null)
 
-    saveLocalTrackReactions(key, remote)
-    return remote
+    const enriched = await enrichReactionsWithHandles(remote)
+    saveLocalTrackReactions(key, enriched)
+    return enriched
   } catch {
-    return local
+    return enrichReactionsWithHandles(local)
   }
 }
 
 /**
  * Persiste uma reação. Com sessão: createRow no Appwrite + cache local.
+ * userName deve preferencialmente ser o @handle do perfil.
  * Sem userId / falha remota: só localStorage (silencioso).
  */
 export async function addTrackReaction(
@@ -182,8 +268,12 @@ export async function addTrackReaction(
 ): Promise<TrackReaction> {
   const trackId = input.trackId.trim()
   const emoji = input.emoji.trim()
-  const userName = input.userName.trim() || 'Ouvinte'
   const userId = input.userId.trim()
+
+  // Prioriza @handle; nome de exibição só como fallback.
+  const rawName = input.userName.trim()
+  const asHandle = formatReactionHandle(rawName)
+  const userName = asHandle || rawName || 'Ouvinte'
 
   const base: TrackReaction = {
     id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -200,6 +290,10 @@ export async function addTrackReaction(
 
   if (!trackId || !emoji) {
     return base
+  }
+
+  if (userId && asHandle) {
+    handleByUserIdCache.set(userId, asHandle)
   }
 
   if (!userId) {

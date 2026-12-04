@@ -218,6 +218,8 @@ export async function resolveOfficialMusicVideo(input: {
   trackId?: string
   durationSec?: number
   signal?: AbortSignal
+  /** Força nova busca no backend (ignora cache). */
+  refresh?: boolean
 }): Promise<OfficialVideoResult | null> {
   clearLegacyVideoCaches()
 
@@ -229,7 +231,7 @@ export async function resolveOfficialMusicVideo(input: {
   const durationSec =
     input.durationSec && input.durationSec > 0 ? input.durationSec : 0
   const key = cacheKey(input.trackId, title, artist, durationSec)
-  const cached = readCache(key)
+  const cached = input.refresh ? null : readCache(key)
 
   if (cached && !pinned) return cached
 
@@ -241,6 +243,7 @@ export async function resolveOfficialMusicVideo(input: {
     if (artist) params.set('artist', artist)
     if (durationSec > 0) params.set('duration', String(Math.round(durationSec)))
     params.set('mode', 'video')
+    if (input.refresh) params.set('refresh', '1')
 
     const res = await fetch(`${VIDEO_API}?${params.toString()}`, {
       signal: input.signal,

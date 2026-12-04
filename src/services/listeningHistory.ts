@@ -13,8 +13,11 @@ import { hydrateRecentPlaysFromTracks } from './libraryStorage'
 import { getUserProfile } from './userProfileService'
 
 export const LISTENING_HISTORY_UPDATED_EVENT = 'azuri-listening-history-updated'
+/** @deprecated Mantido só para migração / limpeza de chaves legadas. */
 export const LISTENING_HISTORY_KEY_PREFIX = 'azuri_listening_history_'
 export const LISTENING_HISTORY_REMOTE_LIMIT = 30
+/** Página padrão ao varrer listening_history completo (Meu Pulso). */
+export const LISTENING_HISTORY_PAGE_SIZE = 100
 
 const HISTORY_MAX = 80
 
@@ -27,6 +30,8 @@ export type ListeningHistoryItem = {
   genre: string
   playCount: number
   lastPlayedAt: number
+  /** Segundos reais acumulados (coluna listened_seconds). */
+  listenedSeconds: number
   /** Metadados opcionais para play rápido sem refetch. */
   artists?: Array<{ id?: string; name: string }>
   album?: {
@@ -52,11 +57,78 @@ export type RecordListeningInput = {
   duration_ms?: number
 }
 
+/** Cache em memória — sem localStorage para usuários autenticados. */
+const memoryHistory = new Map<string, ListeningHistoryItem[]>()
+
 /** Evita upserts concorrentes duplicados para o mesmo user+track. */
 const upsertInFlight = new Map<string, Promise<void>>()
+const secondsInFlight = new Map<string, Promise<void>>()
+
+/**
+ * Schema Appwrite pode não ter a coluna ainda. Após o 1º 400
+ * "Unknown attribute: listened_seconds", omite o campo nas próximas escritas.
+ */
+let supportsListenedSeconds = true
 
 function historyKey(userId: string): string {
   return `${LISTENING_HISTORY_KEY_PREFIX}${userId}`
+}
+
+function errorText(error: unknown): string {
+  if (!error) return ''
+  if (typeof error === 'string') return error
+  if (error instanceof Error) {
+    const withCode = error as Error & { code?: number; type?: string; response?: string }
+    return [error.message, withCode.type, withCode.response, String(withCode.code ?? '')]
+      .filter(Boolean)
+      .join(' ')
+  }
+  if (typeof error === 'object') {
+    const record = error as Record<string, unknown>
+    return [record.message, record.type, record.response, record.code]
+      .filter((v) => v != null && String(v).trim())
+      .map(String)
+      .join(' ')
+  }
+  return String(error)
+}
+
+/** Appwrite 400: atributo listened_seconds inexistente no schema. */
+export function isUnknownListenedSecondsError(error: unknown): boolean {
+  const text = errorText(error)
+  if (!/listened_seconds/i.test(text)) return false
+  if (/unknown attribute/i.test(text)) return true
+  // Algumas respostas só trazem code 400 + nome do atributo
+  return /\b400\b/.test(text) && /attribute/i.test(text)
+}
+
+function withOptionalListenedSeconds<T extends Record<string, unknown>>(
+  data: T,
+  listenedSeconds?: number,
+): T {
+  if (!supportsListenedSeconds) return data
+  if (listenedSeconds == null || !Number.isFinite(listenedSeconds)) return data
+  return {
+    ...data,
+    listened_seconds: Math.max(0, Math.floor(listenedSeconds)),
+  }
+}
+
+async function writeRowWithListenedSecondsFallback(
+  write: (includeListenedSeconds: boolean) => Promise<unknown>,
+): Promise<void> {
+  try {
+    await write(supportsListenedSeconds)
+  } catch (error) {
+    if (!supportsListenedSeconds || !isUnknownListenedSecondsError(error)) {
+      throw error
+    }
+    supportsListenedSeconds = false
+    console.warn(
+      '[Azuri] listening_history sem atributo listened_seconds — fallback ativo (campo omitido)',
+    )
+    await write(false)
+  }
 }
 
 function upsertKey(userId: string, trackId: string, type: string): string {
@@ -82,6 +154,17 @@ function isValidItem(value: unknown): value is ListeningHistoryItem {
     typeof item.playCount === 'number' &&
     typeof item.lastPlayedAt === 'number'
   )
+}
+
+/** Remove espelhos legados em localStorage (histórico agora vive no Appwrite). */
+function clearLegacyLocalHistory(userId: string) {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(historyKey(userId))
+    localStorage.removeItem('azuri_listening_history')
+  } catch {
+    // ignore
+  }
 }
 
 /** Resolve o userId autenticado; null = visitante (não persiste histórico). */
@@ -121,28 +204,23 @@ export function inferListeningGenre(
 }
 
 function readHistory(userId: string): ListeningHistoryItem[] {
-  try {
-    const raw = localStorage.getItem(historyKey(userId))
-    if (!raw) return []
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter(isValidItem).slice(0, HISTORY_MAX)
-  } catch {
-    return []
-  }
+  const cached = memoryHistory.get(userId)
+  if (cached) return cached.map((item) => ({ ...item }))
+  return []
 }
 
 function writeHistory(userId: string, entries: ListeningHistoryItem[]) {
-  localStorage.setItem(
-    historyKey(userId),
-    JSON.stringify(entries.slice(0, HISTORY_MAX)),
-  )
+  const next = entries.slice(0, HISTORY_MAX).map((item) => ({
+    ...item,
+    listenedSeconds: Math.max(0, Math.floor(item.listenedSeconds || 0)),
+  }))
+  memoryHistory.set(userId, next)
+  clearLegacyLocalHistory(userId)
   emitUpdated(userId)
 }
 
 function parseLastPlayedAt(value: string | number | undefined): number {
   if (typeof value === 'number' && Number.isFinite(value)) {
-    // Appwrite às vezes grava segundos
     return value < 1e12 ? value * 1000 : value
   }
   if (typeof value === 'string' && value.trim()) {
@@ -170,13 +248,17 @@ const REMOTE_LIMITS = {
   genre: 60,
 } as const
 
-function rowToListeningItem(row: ListeningHistoryRow): ListeningHistoryItem | null {
+export function rowToListeningItem(
+  row: ListeningHistoryRow,
+): ListeningHistoryItem | null {
   const trackId = row.track_id?.trim()
   if (!trackId) return null
 
   const coverUrl = row.cover_url?.trim() || ''
   const title = row.title?.trim() || 'Faixa'
   const artist = row.artist?.trim() || ''
+  const playCount = Math.max(1, Number(row.play_count) || 1)
+  const listenedSeconds = Math.max(0, Math.floor(Number(row.listened_seconds) || 0))
 
   return {
     id: trackId,
@@ -185,57 +267,14 @@ function rowToListeningItem(row: ListeningHistoryRow): ListeningHistoryItem | nu
     subtitle: artist,
     coverUrl,
     genre: row.genre?.trim() || '',
-    playCount: Math.max(1, Number(row.play_count) || 1),
+    playCount,
     lastPlayedAt: parseLastPlayedAt(row.last_played_at),
+    listenedSeconds:
+      listenedSeconds > 0 ? listenedSeconds : Math.max(30, playCount * 30),
     artists: artist ? [{ name: artist }] : undefined,
     album: coverUrl ? { images: [{ url: coverUrl }] } : null,
     remoteRowId: row.$id,
   }
-}
-
-function mergeHistories(
-  local: ListeningHistoryItem[],
-  remote: ListeningHistoryItem[],
-): ListeningHistoryItem[] {
-  const map = new Map<string, ListeningHistoryItem>()
-
-  const keyOf = (item: ListeningHistoryItem) => `${item.type}:${item.id}`
-
-  for (const item of remote) {
-    map.set(keyOf(item), item)
-  }
-
-  for (const item of local) {
-    const key = keyOf(item)
-    const existing = map.get(key)
-    if (!existing) {
-      map.set(key, item)
-      continue
-    }
-    // Otimista local vence se for mais recente ou tiver mais plays
-    if (
-      item.lastPlayedAt > existing.lastPlayedAt ||
-      item.playCount > existing.playCount
-    ) {
-      map.set(key, {
-        ...existing,
-        ...item,
-        remoteRowId: item.remoteRowId || existing.remoteRowId,
-        playCount: Math.max(item.playCount, existing.playCount),
-        lastPlayedAt: Math.max(item.lastPlayedAt, existing.lastPlayedAt),
-      })
-    } else {
-      map.set(key, {
-        ...item,
-        ...existing,
-        remoteRowId: existing.remoteRowId || item.remoteRowId,
-      })
-    }
-  }
-
-  return [...map.values()]
-    .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
-    .slice(0, HISTORY_MAX)
 }
 
 function mirrorRecentPlays(userId: string, history: ListeningHistoryItem[]) {
@@ -265,12 +304,47 @@ export function getListeningHistoryForUser(
 ): ListeningHistoryItem[] {
   const id = userId ?? resolveListeningUserId()
   if (!id) return []
-  return readHistory(id).map((item) => ({ ...item }))
+  return readHistory(id)
+}
+
+/**
+ * Varre listening_history com paginação completa (Query.limit(100)).
+ * Usado pelo Meu Pulso e pela exclusão/diagnóstico.
+ */
+export async function fetchAllListeningHistoryRows(
+  userId: string,
+): Promise<ListeningHistoryRow[]> {
+  const id = userId.trim()
+  if (!id) return []
+
+  const rows: ListeningHistoryRow[] = []
+  let offset = 0
+
+  for (let guard = 0; guard < 50; guard += 1) {
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LISTENING_HISTORY_TABLE_ID,
+      queries: [
+        Query.equal('user_id', id),
+        Query.orderDesc('last_played_at'),
+        Query.limit(LISTENING_HISTORY_PAGE_SIZE),
+        Query.offset(offset),
+      ],
+    })
+
+    const batch = (result.rows ?? []) as unknown as ListeningHistoryRow[]
+    rows.push(...batch)
+
+    if (batch.length < LISTENING_HISTORY_PAGE_SIZE) break
+    offset += LISTENING_HISTORY_PAGE_SIZE
+  }
+
+  return rows
 }
 
 /**
  * Busca as últimas 30 faixas no Appwrite (last_played_at desc)
- * e sincroniza o cache local + Recém reproduzido.
+ * e sincroniza o cache em memória + Recém reproduzido.
  */
 export async function syncListeningHistoryFromRemote(
   userId?: string | null,
@@ -293,12 +367,38 @@ export async function syncListeningHistoryFromRemote(
       .map(rowToListeningItem)
       .filter((item): item is ListeningHistoryItem => item != null)
 
-    const merged = mergeHistories(readHistory(id), remoteItems)
-    writeHistory(id, merged)
-    mirrorRecentPlays(id, merged)
-    return merged.map((item) => ({ ...item }))
+    writeHistory(id, remoteItems)
+    mirrorRecentPlays(id, remoteItems)
+    return remoteItems.map((item) => ({ ...item }))
   } catch (error) {
     console.warn('[Azuri] Falha ao sincronizar listening_history:', error)
+    return getListeningHistoryForUser(id)
+  }
+}
+
+/**
+ * Carrega o histórico completo do Appwrite para o Meu Pulso
+ * (paginação Query.limit(100)) e atualiza o cache em memória.
+ */
+export async function loadListeningHistoryForPulse(
+  userId: string,
+): Promise<ListeningHistoryItem[]> {
+  const id = userId.trim()
+  if (!id) return []
+
+  try {
+    const rows = await fetchAllListeningHistoryRows(id)
+    const items = rows
+      .map(rowToListeningItem)
+      .filter((item): item is ListeningHistoryItem => item != null)
+      .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
+
+    // Cache recente para atalhos / afinidade
+    writeHistory(id, items.slice(0, HISTORY_MAX))
+    mirrorRecentPlays(id, items)
+    return items
+  } catch (error) {
+    console.warn('[Azuri] loadListeningHistoryForPulse falhou:', error)
     return getListeningHistoryForUser(id)
   }
 }
@@ -320,7 +420,10 @@ async function findRemoteRow(
   return row ?? null
 }
 
-function buildTrackMetadata(item: ListeningHistoryItem) {
+function buildTrackMetadata(item: Pick<
+  ListeningHistoryItem,
+  'title' | 'subtitle' | 'coverUrl' | 'genre' | 'artists'
+>) {
   const artist =
     item.subtitle ||
     item.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
@@ -334,10 +437,24 @@ function buildTrackMetadata(item: ListeningHistoryItem) {
   }
 }
 
+function patchMemoryItem(
+  userId: string,
+  trackId: string,
+  patch: Partial<ListeningHistoryItem>,
+) {
+  const history = readHistory(userId)
+  const index = history.findIndex(
+    (entry) => entry.id === trackId && entry.type === 'track',
+  )
+  if (index < 0) return
+  history[index] = { ...history[index], ...patch }
+  writeHistory(userId, history)
+}
+
 /**
  * Upsert no Appwrite por user_id + track_id.
- * Se existir: play_count + 1 e last_played_at ISO.
- * Se não: cria com play_count: 1 e RLS do próprio usuário.
+ * Colunas: user_id, track_id, title, artist, cover_url, genre,
+ * play_count, last_played_at (ISO), listened_seconds.
  */
 export async function upsertListeningHistoryRemote(
   userId: string,
@@ -368,61 +485,69 @@ export async function upsertListeningHistoryRemote(
 
     if (existing?.$id) {
       const nextCount = (Number(existing.play_count) || 0) + 1
-      await tablesDB.updateRow({
-        databaseId: APPWRITE_DATABASE_ID,
-        tableId: LISTENING_HISTORY_TABLE_ID,
-        rowId: existing.$id,
-        data: {
-          ...meta,
-          play_count: nextCount,
-          last_played_at: lastPlayedAt,
-        },
+      const existingSeconds = Math.max(
+        0,
+        Math.floor(Number(existing.listened_seconds) || 0),
+      )
+      const nextSeconds = Math.max(
+        existingSeconds,
+        Math.floor(item.listenedSeconds || 0),
+      )
+
+      await writeRowWithListenedSecondsFallback(async (includeSeconds) => {
+        await tablesDB.updateRow({
+          databaseId: APPWRITE_DATABASE_ID,
+          tableId: LISTENING_HISTORY_TABLE_ID,
+          rowId: existing.$id,
+          data: withOptionalListenedSeconds(
+            {
+              ...meta,
+              play_count: nextCount,
+              last_played_at: lastPlayedAt,
+            },
+            includeSeconds ? nextSeconds : undefined,
+          ),
+        })
       })
 
-      const history = readHistory(userId)
-      const index = history.findIndex(
-        (entry) => entry.id === item.id && entry.type === 'track',
-      )
-      if (index >= 0) {
-        history[index] = {
-          ...history[index],
-          remoteRowId: existing.$id,
-          playCount: Math.max(history[index].playCount, nextCount),
-          lastPlayedAt: Math.max(
-            history[index].lastPlayedAt,
-            Date.parse(lastPlayedAt) || Date.now(),
-          ),
-        }
-        writeHistory(userId, history)
-      }
+      patchMemoryItem(userId, item.id, {
+        remoteRowId: existing.$id,
+        playCount: Math.max(item.playCount, nextCount),
+        lastPlayedAt: Math.max(
+          item.lastPlayedAt,
+          Date.parse(lastPlayedAt) || Date.now(),
+        ),
+        listenedSeconds: nextSeconds,
+      })
       return
     }
 
-    const created = await tablesDB.createRow({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: LISTENING_HISTORY_TABLE_ID,
-      rowId: ID.unique(),
-      data: {
-        user_id: userId,
-        track_id: item.id,
-        ...meta,
-        play_count: 1,
-        last_played_at: lastPlayedAt,
-      },
-      permissions,
+    let createdId = ''
+    const initialSeconds = Math.max(0, Math.floor(item.listenedSeconds || 0))
+    await writeRowWithListenedSecondsFallback(async (includeSeconds) => {
+      const created = await tablesDB.createRow({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: LISTENING_HISTORY_TABLE_ID,
+        rowId: ID.unique(),
+        data: withOptionalListenedSeconds(
+          {
+            user_id: userId,
+            track_id: item.id,
+            ...meta,
+            play_count: 1,
+            last_played_at: lastPlayedAt,
+          },
+          includeSeconds ? initialSeconds : undefined,
+        ),
+        permissions,
+      })
+      createdId = created.$id
     })
 
-    const history = readHistory(userId)
-    const index = history.findIndex(
-      (entry) => entry.id === item.id && entry.type === 'track',
-    )
-    if (index >= 0) {
-      history[index] = {
-        ...history[index],
-        remoteRowId: created.$id,
-      }
-      writeHistory(userId, history)
-    }
+    patchMemoryItem(userId, item.id, {
+      remoteRowId: createdId || undefined,
+      listenedSeconds: initialSeconds,
+    })
   }
 
   const promise = run().finally(() => {
@@ -435,8 +560,170 @@ export async function upsertListeningHistoryRemote(
 }
 
 /**
- * Registra play no cache local imediatamente (otimista)
+ * Incrementa listened_seconds no Appwrite com os segundos reais do PlayerContext.
+ * Cria a linha se ainda não existir (play_count mínimo 1).
+ */
+export async function incrementListenedSecondsRemote(
+  userId: string,
+  input: {
+    trackId: string
+    title: string
+    artist?: string
+    coverUrl?: string
+    genre?: string
+    seconds: number
+  },
+): Promise<void> {
+  const seconds = Math.floor(input.seconds)
+  if (!userId || !input.trackId || !(seconds > 0)) return
+
+  const key = `seconds:${userId}:${input.trackId}`
+  const previous = secondsInFlight.get(key)
+
+  const run = async () => {
+    if (previous) {
+      try {
+        await previous
+      } catch {
+        // ignore
+      }
+    }
+
+    const permissions = [
+      Permission.read(Role.user(userId)),
+      Permission.update(Role.user(userId)),
+      Permission.delete(Role.user(userId)),
+    ]
+
+    const meta = {
+      title: clampField(input.title || 'Faixa', REMOTE_LIMITS.title),
+      artist: clampField(input.artist || '', REMOTE_LIMITS.artist),
+      cover_url: clampField(input.coverUrl || '', REMOTE_LIMITS.cover_url),
+      genre: clampField(input.genre || '', REMOTE_LIMITS.genre),
+    }
+
+    // Sem coluna no schema: atualiza só o cache local (evita 400 em loop)
+    if (!supportsListenedSeconds) {
+      const history = readHistory(userId)
+      const index = history.findIndex(
+        (entry) => entry.id === input.trackId && entry.type === 'track',
+      )
+      if (index >= 0) {
+        history[index] = {
+          ...history[index],
+          title: meta.title || history[index].title,
+          subtitle: meta.artist || history[index].subtitle,
+          coverUrl: meta.cover_url || history[index].coverUrl,
+          genre: meta.genre || history[index].genre,
+          listenedSeconds:
+            Math.max(0, Math.floor(history[index].listenedSeconds || 0)) +
+            seconds,
+          lastPlayedAt: Date.now(),
+        }
+        const [updated] = history.splice(index, 1)
+        history.unshift(updated)
+        writeHistory(userId, history)
+      }
+      return
+    }
+
+    const existing = await findRemoteRow(userId, input.trackId)
+    const lastPlayedAt = new Date().toISOString()
+
+    if (existing?.$id) {
+      const nextSeconds =
+        Math.max(0, Math.floor(Number(existing.listened_seconds) || 0)) + seconds
+
+      await writeRowWithListenedSecondsFallback(async (includeSeconds) => {
+        await tablesDB.updateRow({
+          databaseId: APPWRITE_DATABASE_ID,
+          tableId: LISTENING_HISTORY_TABLE_ID,
+          rowId: existing.$id,
+          data: withOptionalListenedSeconds(
+            {
+              ...meta,
+              last_played_at: lastPlayedAt,
+            },
+            includeSeconds ? nextSeconds : undefined,
+          ),
+        })
+      })
+
+      const history = readHistory(userId)
+      const index = history.findIndex(
+        (entry) => entry.id === input.trackId && entry.type === 'track',
+      )
+      if (index >= 0) {
+        history[index] = {
+          ...history[index],
+          ...meta,
+          subtitle: meta.artist || history[index].subtitle,
+          coverUrl: meta.cover_url || history[index].coverUrl,
+          genre: meta.genre || history[index].genre,
+          remoteRowId: existing.$id,
+          listenedSeconds: nextSeconds,
+          lastPlayedAt: Date.parse(lastPlayedAt) || Date.now(),
+        }
+        // Mantém no topo
+        const [updated] = history.splice(index, 1)
+        history.unshift(updated)
+        writeHistory(userId, history)
+      }
+      return
+    }
+
+    let createdId = ''
+    await writeRowWithListenedSecondsFallback(async (includeSeconds) => {
+      const created = await tablesDB.createRow({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: LISTENING_HISTORY_TABLE_ID,
+        rowId: ID.unique(),
+        data: withOptionalListenedSeconds(
+          {
+            user_id: userId,
+            track_id: input.trackId,
+            ...meta,
+            play_count: 1,
+            last_played_at: lastPlayedAt,
+          },
+          includeSeconds ? seconds : undefined,
+        ),
+        permissions,
+      })
+      createdId = created.$id
+    })
+
+    const history = readHistory(userId)
+    history.unshift({
+      id: input.trackId,
+      type: 'track',
+      title: meta.title,
+      subtitle: meta.artist,
+      coverUrl: meta.cover_url,
+      genre: meta.genre,
+      playCount: 1,
+      lastPlayedAt: Date.parse(lastPlayedAt) || Date.now(),
+      listenedSeconds: seconds,
+      artists: meta.artist ? [{ name: meta.artist }] : undefined,
+      album: meta.cover_url ? { images: [{ url: meta.cover_url }] } : null,
+      remoteRowId: createdId || undefined,
+    })
+    writeHistory(userId, history)
+  }
+
+  const promise = run().finally(() => {
+    if (secondsInFlight.get(key) === promise) {
+      secondsInFlight.delete(key)
+    }
+  })
+  secondsInFlight.set(key, promise)
+  await promise
+}
+
+/**
+ * Registra play no cache em memória (otimista)
  * e dispara upsert assíncrono no Appwrite para faixas.
+ * Sem localStorage para usuários autenticados.
  */
 export function recordListeningPlay(input: RecordListeningInput): void {
   const userId = resolveListeningUserId()
@@ -465,6 +752,7 @@ export function recordListeningPlay(input: RecordListeningInput): void {
       genre: genre || existing.genre,
       playCount: existing.playCount + 1,
       lastPlayedAt: now,
+      listenedSeconds: existing.listenedSeconds || 0,
       artists: input.artists ?? existing.artists,
       album: input.album ?? existing.album,
       duration_ms: input.duration_ms ?? existing.duration_ms,
@@ -480,6 +768,7 @@ export function recordListeningPlay(input: RecordListeningInput): void {
       genre,
       playCount: 1,
       lastPlayedAt: now,
+      listenedSeconds: 0,
       artists: input.artists,
       album: input.album,
       duration_ms: input.duration_ms,
@@ -489,7 +778,6 @@ export function recordListeningPlay(input: RecordListeningInput): void {
 
   writeHistory(userId, history)
 
-  // Faixas: upsert remoto em background (UI já atualizou)
   if (input.type === 'track') {
     void upsertListeningHistoryRemote(userId, nextItem).catch((error) => {
       console.warn('[Azuri] Upsert listening_history falhou:', error)
@@ -541,16 +829,8 @@ export function subscribeListeningHistory(
     if (!detail?.userId || detail.userId === userId) listener()
   }
 
-  const onStorage = (event: StorageEvent) => {
-    if (!event.key?.startsWith(LISTENING_HISTORY_KEY_PREFIX)) return
-    if (userId && event.key !== historyKey(userId)) return
-    listener()
-  }
-
   window.addEventListener(LISTENING_HISTORY_UPDATED_EVENT, onCustom)
-  window.addEventListener('storage', onStorage)
   return () => {
     window.removeEventListener(LISTENING_HISTORY_UPDATED_EVENT, onCustom)
-    window.removeEventListener('storage', onStorage)
   }
 }

@@ -20,7 +20,7 @@ export function cleanLyricsTitle(rawTitle: string): string {
     .replace(/「[^」]*」/g, ' ')
     .replace(/『[^』]*』/g, ' ')
     .replace(
-      /\s*[([{]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\s+[^)\]}]*[)\]}]?/gi,
+      /\s*[([{]?\s*(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by|w\/|with)\s+[^)\]}]*[)\]}]?/gi,
       ' ',
     )
     .replace(

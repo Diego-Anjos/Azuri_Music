@@ -156,6 +156,112 @@ body {
   animation: reaction-pin-bounce 420ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
 
+/* ——— Clique no emoji da waveform (portal fixed, DNA #00d4ff) ——— */
+@keyframes reaction-click-main {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translateY(0) rotate(0deg) scale(0.7);
+    filter: drop-shadow(0 0 8px rgba(0, 212, 255, 0.45));
+  }
+  32% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translateY(-70px) rotate(-7deg) scale(1.5);
+    filter: drop-shadow(0 0 14px rgba(0, 212, 255, 0.75));
+  }
+  68% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) translateY(-95px) rotate(5deg) scale(1.1);
+    filter: drop-shadow(0 0 12px rgba(0, 212, 255, 0.65));
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateY(-105px) rotate(0deg) scale(1.05);
+    filter: drop-shadow(0 0 6px rgba(0, 212, 255, 0.25));
+  }
+}
+
+.animate-reaction-click-main {
+  animation: reaction-click-main 950ms cubic-bezier(0.22, 0.84, 0.32, 1) forwards;
+  will-change: transform, opacity, filter;
+}
+
+@keyframes reaction-click-satellite {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translate(0, 0) rotate(0deg) scale(0.45);
+  }
+  55% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%)
+      translate(var(--sx, 0px), var(--sy, -82px))
+      rotate(var(--srot, 0deg)) scale(0.8);
+  }
+}
+
+.animate-reaction-click-satellite {
+  animation: reaction-click-satellite 950ms cubic-bezier(0.2, 0.85, 0.28, 1)
+    forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes reaction-click-ring {
+  0% {
+    opacity: 0.9;
+    transform: translate(-50%, -50%) scale(0.4);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.8);
+  }
+}
+
+.animate-reaction-click-ring {
+  animation: reaction-click-ring 450ms cubic-bezier(0.16, 0.84, 0.28, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes reaction-click-spark {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translate(0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%)
+      translate(var(--sx, 0px), var(--sy, -40px)) scale(0.25);
+  }
+}
+
+.animate-reaction-click-spark {
+  animation: reaction-click-spark 520ms cubic-bezier(0.18, 0.8, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes reaction-click-pin-elastic {
+  0% {
+    transform: translate(-50%, 18%) scale(1);
+  }
+  28% {
+    transform: translate(-50%, 10%) scale(1.48);
+  }
+  52% {
+    transform: translate(-50%, 20%) scale(0.9);
+  }
+  74% {
+    transform: translate(-50%, 16%) scale(1.14);
+  }
+  100% {
+    transform: translate(-50%, 18%) scale(1);
+  }
+}
+
+.animate-reaction-click-pin-elastic {
+  animation: reaction-click-pin-elastic 460ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
 /* AzuriToast — barra regressiva (scaleX 1 → 0) */
 @keyframes toast-progress {
   from {

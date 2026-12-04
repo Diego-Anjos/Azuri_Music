@@ -80,11 +80,18 @@ export function Album() {
   const primaryArtist = album?.artists?.[0]
 
   function handlePlayTrack(track: any) {
-    if (!album?.tracks?.length) return
+    if (!album?.tracks?.length || !track?.id) return
+    // Mantém a faixa clicada como item ativo (não sobrescreve com outra da fila)
+    const rest = album.tracks.filter((item: any) => item.id !== track.id)
     const queue = isShuffle
-      ? [...album.tracks].sort(() => Math.random() - 0.5)
-      : album.tracks
-    void playTrack(track, queue)
+      ? [track, ...[...rest].sort(() => Math.random() - 0.5)]
+      : (() => {
+          const index = album.tracks.findIndex(
+            (item: any) => item.id === track.id,
+          )
+          return index >= 0 ? album.tracks.slice(index) : [track, ...rest]
+        })()
+    void playTrack(track, queue, { manualSelection: true })
   }
 
   function handlePlayAll() {
@@ -92,7 +99,9 @@ export function Album() {
     const queue = isShuffle
       ? [...album.tracks].sort(() => Math.random() - 0.5)
       : album.tracks
-    void playTrack(queue[0], queue)
+    const first = queue[0]
+    if (!first) return
+    void playTrack(first, queue, { manualSelection: true })
   }
 
   if (loading) {

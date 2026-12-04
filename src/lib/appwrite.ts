@@ -108,6 +108,44 @@ export const TRACK_REACTIONS_TABLE_ID = envTableId(
 
 export const APPWRITE_TRACK_REACTIONS_TABLE_ID = TRACK_REACTIONS_TABLE_ID
 
+/**
+ * Tabela user_settings (azuri_db) — qualidade, EQ e preferências de reprodução.
+ * Override: VITE_APPWRITE_USER_SETTINGS_TABLE_ID
+ */
+export const USER_SETTINGS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_USER_SETTINGS_TABLE_ID,
+  '6b12d8e30036f5c935df',
+)
+
+export const APPWRITE_USER_SETTINGS_TABLE_ID = USER_SETTINGS_TABLE_ID
+
+/**
+ * Tabela pulse_readings (azuri_db) — leituras do Meu Pulso por usuário.
+ * Override: VITE_APPWRITE_PULSE_READINGS_TABLE_ID
+ */
+export const PULSE_READINGS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_PULSE_READINGS_TABLE_ID,
+  '6b12f4d2002d57e3bcc6',
+)
+
+export const APPWRITE_PULSE_READINGS_TABLE_ID = PULSE_READINGS_TABLE_ID
+
+export type UserSettingsRow = {
+  $id: string
+  userId: string
+  audioQuality?: string | null
+  bassBoost?: boolean | null
+  eqPreset?: string | null
+  eq60Hz?: number | null
+  eq230Hz?: number | null
+  eq910Hz?: number | null
+  eq3600Hz?: number | null
+  eq14000Hz?: number | null
+  normalizeVolume?: boolean | null
+  autoplay?: boolean | null
+  crossfadeSeconds?: number | null
+}
+
 export type UserLastPlayedRow = {
   $id: string
   /** Colunas Appwrite em camelCase (user_last_played). */
@@ -145,6 +183,21 @@ export type ListeningHistoryRow = {
   genre?: string
   play_count?: number
   last_played_at?: string | number
+  /** Segundos reais ouvidos (acumulados no PlayerContext). */
+  listened_seconds?: number
+}
+
+export type PulseReadingRow = {
+  $id: string
+  userId: string
+  period: string
+  diagnosis?: string
+  dnaConnection?: string
+  nextFrequency?: string
+  totalMinutes?: number
+  tracksCount?: number
+  topArtist?: string
+  generatedAt?: string | number
 }
 
 export type LikedTrackRow = {
@@ -298,8 +351,17 @@ export function getAppwriteErrorMessage(
   fallback: string,
 ): string {
   let raw = ''
-  if (error && typeof error === 'object' && 'message' in error) {
-    raw = String((error as { message: unknown }).message ?? '').trim()
+  let code = ''
+  let type = ''
+  if (error && typeof error === 'object') {
+    const obj = error as {
+      message?: unknown
+      code?: unknown
+      type?: unknown
+    }
+    if ('message' in obj) raw = String(obj.message ?? '').trim()
+    if ('code' in obj) code = String(obj.code ?? '').trim()
+    if ('type' in obj) type = String(obj.type ?? '').trim()
   } else if (error instanceof Error) {
     raw = error.message.trim()
   }
@@ -307,6 +369,7 @@ export function getAppwriteErrorMessage(
   if (!raw) return fallback
 
   const lower = raw.toLowerCase()
+  const codeLower = `${code} ${type}`.toLowerCase()
 
   if (
     /invalid credentials|invalid `?email`? or `?password`?|unauthorized|401/.test(
@@ -315,13 +378,38 @@ export function getAppwriteErrorMessage(
   ) {
     return 'E-mail ou senha inválidos'
   }
+
+  // Unicidade: username / handle
   if (
-    /user with the (same )?email|email already exists|already exists/.test(
+    /(username|handle).{0,40}(taken|exists|unique|duplicate|already|in use)/.test(
       lower,
+    ) ||
+    (/unique|duplicate|conflict|409|user_already_exists/.test(
+      `${lower} ${codeLower}`,
+    ) &&
+      /(username|handle)/.test(lower))
+  ) {
+    return 'Este nome de usuário já está em uso. Escolha outro.'
+  }
+
+  // Unicidade: CPF
+  if (
+    /cpf.{0,40}(taken|exists|unique|duplicate|already|vinculad)/.test(lower) ||
+    (/unique|duplicate|conflict|409/.test(`${lower} ${codeLower}`) &&
+      /cpf/.test(lower))
+  ) {
+    return 'Este CPF já está vinculado a uma conta'
+  }
+
+  // Unicidade: e-mail / conta já existente
+  if (
+    /user_already_exists|user with the (same )?email|email already exists|already exists|conflict|409/.test(
+      `${lower} ${codeLower}`,
     )
   ) {
     return 'Já existe uma conta com este e-mail'
   }
+
   if (/password.{0,40}(least|minimum|short|8)/.test(lower)) {
     return 'A senha precisa ter pelo menos 8 caracteres'
   }
@@ -332,7 +420,11 @@ export function getAppwriteErrorMessage(
     return 'Muitas tentativas. Aguarde um momento e tente novamente'
   }
   // Nunca expor nomes de provedores ou detalhes técnicos ao usuário.
-  if (/appwrite|nyc\.cloud|project|collection|document|table/i.test(raw)) {
+  if (
+    /appwrite|nyc\.cloud|project|collection|document|table|index|constraint|duplicate/i.test(
+      raw,
+    )
+  ) {
     return fallback || 'Não foi possível conectar ao servidor do Azuri Music'
   }
 

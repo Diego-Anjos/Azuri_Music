@@ -7,13 +7,12 @@ import {
 import { getUserProfile } from './userProfileService'
 
 const PULSE_AI_API = 'http://localhost:3001/api/pulse/insights'
-const CACHE_TTL_MS = 6 * 60 * 60 * 1000
 
 const PERIOD_LABELS: Record<ListeningPeriod, string> = {
   day: 'Hoje',
   week: 'Semana',
   month: 'Mês',
-  year: 'Ano',
+  all: 'Tudo',
 }
 
 const PEAK_HINTS: Record<PeakSlot, string> = {
@@ -49,12 +48,6 @@ export type PulseInsightContext = {
   metricsSignature: string
 }
 
-type CacheEntry = {
-  signature: string
-  cachedAt: number
-  insight: PulseAiInsight
-}
-
 function clampList<T>(items: T[], limit: number): T[] {
   return items.slice(0, limit)
 }
@@ -71,44 +64,6 @@ function hashSignature(parts: Array<string | number>): string {
     hash = Math.imul(hash, 16777619)
   }
   return (hash >>> 0).toString(36)
-}
-
-function cacheStorageKey(
-  userId: string,
-  period: ListeningPeriod,
-  signature: string,
-): string {
-  const safeUser = userId.trim() || 'guest'
-  return `azuri_pulse_ai_${safeUser}_${period}_${signature}`
-}
-
-function readCache(key: string): CacheEntry | null {
-  try {
-    const raw = localStorage.getItem(key)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as CacheEntry
-    if (
-      !parsed ||
-      typeof parsed.cachedAt !== 'number' ||
-      !parsed.insight ||
-      typeof parsed.insight.diagnostico !== 'string' ||
-      typeof parsed.insight.dnaInsight !== 'string' ||
-      typeof parsed.insight.proximaFrequencia !== 'string'
-    ) {
-      return null
-    }
-    return parsed
-  } catch {
-    return null
-  }
-}
-
-function writeCache(key: string, entry: CacheEntry) {
-  try {
-    localStorage.setItem(key, JSON.stringify(entry))
-  } catch {
-    // quota / private mode
-  }
 }
 
 function joinNames(items: string[], fallback: string): string {
@@ -279,40 +234,14 @@ function normalizeRemoteInsight(
   }
 }
 
-/** Leitura síncrona do cache válido (UI instantânea sem chamar a API). */
-export function getCachedPulseAiInsight(
-  ctx: PulseInsightContext,
-): PulseAiInsight | null {
-  const key = cacheStorageKey(ctx.userId, ctx.period, ctx.metricsSignature)
-  const cached = readCache(key)
-  if (
-    !cached ||
-    cached.signature !== ctx.metricsSignature ||
-    Date.now() - cached.cachedAt >= CACHE_TTL_MS
-  ) {
-    return null
-  }
-  return {
-    ...cached.insight,
-    source: 'cache',
-  }
-}
-
 /**
- * Busca a leitura do pulso: cache por assinatura → Gemini → fallback local.
+ * Gera uma nova leitura via Azuri AI (Gemini) — sem cache em localStorage.
+ * Persistência fica a cargo de pulseService / Pulse.tsx.
  */
 export async function fetchPulseAiInsight(
   ctx: PulseInsightContext,
-  options?: { force?: boolean; signal?: AbortSignal },
+  options?: { signal?: AbortSignal },
 ): Promise<PulseAiInsight> {
-  const key = cacheStorageKey(ctx.userId, ctx.period, ctx.metricsSignature)
-  const force = options?.force === true
-
-  if (!force) {
-    const cached = getCachedPulseAiInsight(ctx)
-    if (cached) return cached
-  }
-
   try {
     const res = await fetch(PULSE_AI_API, {
       method: 'POST',
@@ -349,14 +278,7 @@ export async function fetchPulseAiInsight(
 
       if (!data.fallback) {
         const insight = normalizeRemoteInsight(data)
-        if (insight) {
-          writeCache(key, {
-            signature: ctx.metricsSignature,
-            cachedAt: Date.now(),
-            insight,
-          })
-          return insight
-        }
+        if (insight) return insight
       }
     }
   } catch (error) {
@@ -366,13 +288,7 @@ export async function fetchPulseAiInsight(
     console.warn('[Azuri] Pulse AI indisponível — usando fallback local:', error)
   }
 
-  const fallback = buildLocalPulseInsight(ctx)
-  writeCache(key, {
-    signature: ctx.metricsSignature,
-    cachedAt: Date.now(),
-    insight: fallback,
-  })
-  return fallback
+  return buildLocalPulseInsight(ctx)
 }
 
 export function getPulsePeriodLabel(period: ListeningPeriod): string {

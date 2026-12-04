@@ -104,6 +104,52 @@ function durationWithinTolerance(
   return Math.abs(candidateSec - expectedSec) <= DURATION_TOLERANCE_SEC
 }
 
+/**
+ * Termos de versão alternativa — só rejeitam o candidato se o título
+ * solicitado NÃO contiver a mesma palavra (ex.: faixa "… Karaoke" pode casar).
+ */
+const AUDIO_VERSION_PENALTY_TERMS = [
+  'karaoke',
+  'karaokê',
+  'instrumental',
+  'off vocal',
+  'off-vocal',
+  'offvocal',
+  'nightcore',
+  'slowed',
+  'cover',
+  'inst.',
+  'no vocals',
+  'no vocal',
+  'backing track',
+  'bgm',
+] as const
+
+function normalizeVersionText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+}
+
+/** true se o candidato tem termo de versão ausente no título pedido. */
+function hasUnrequestedVersionContext(
+  candidateTitle: string,
+  expectedTitle: string,
+): boolean {
+  if (!candidateTitle?.trim()) return false
+  const candidate = normalizeVersionText(candidateTitle)
+  const expected = normalizeVersionText(expectedTitle ?? '')
+  for (const phrase of AUDIO_VERSION_PENALTY_TERMS) {
+    const needle = normalizeVersionText(phrase)
+    if (!needle) continue
+    if (candidate.includes(needle) && !expected.includes(needle)) {
+      return true
+    }
+  }
+  return false
+}
+
 function cacheKey(track: YoutubeResolveTrack): string {
   if (track.id?.trim()) {
     return `${AUDIO_CACHE_PREFIX}${track.id.trim()}`
@@ -181,6 +227,11 @@ function isValidResolveMatch(
       ? track.duration_ms / 1000
       : 0
 
+  // Karaoke/instrumental/cover/etc.: só rejeita se o título pedido NÃO pede isso
+  if (data.title && hasUnrequestedVersionContext(data.title, expectedTitle)) {
+    return false
+  }
+
   if (data.title && expectedTitle) {
     if (!titleKeywordsPresent(expectedTitle, data.title)) return false
   }
@@ -199,7 +250,18 @@ function isValidResolveMatch(
   return true
 }
 
-function buildResolveSearchParams(track: YoutubeResolveTrack): URLSearchParams {
+export type ResolveYoutubeOptions = {
+  signal?: AbortSignal
+  /** Prioriza SoundCloud / YouTube no backend. */
+  preferSource?: 'youtube' | 'soundcloud'
+  /** Ignora cache local e backend. */
+  bypassCache?: boolean
+}
+
+function buildResolveSearchParams(
+  track: YoutubeResolveTrack,
+  options?: Pick<ResolveYoutubeOptions, 'preferSource' | 'bypassCache'>,
+): URLSearchParams {
   const artist = track.artists?.[0]?.name ?? ''
   const title = track.name ?? ''
   const query = `${title} ${artist}`.trim()
@@ -213,7 +275,35 @@ function buildResolveSearchParams(track: YoutubeResolveTrack): URLSearchParams {
   }
   params.set('mode', 'audio')
   params.set('quality', quality)
+  if (
+    options?.preferSource === 'youtube' ||
+    options?.preferSource === 'soundcloud'
+  ) {
+    params.set('preferSource', options.preferSource)
+  }
+  if (options?.bypassCache) {
+    params.set('bypassCache', '1')
+  }
   return params
+}
+
+function invalidateCache(track: YoutubeResolveTrack) {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(cacheKey(track))
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeResolveOptions(
+  signalOrOptions?: AbortSignal | ResolveYoutubeOptions,
+): ResolveYoutubeOptions {
+  if (!signalOrOptions) return {}
+  if (typeof AbortSignal !== 'undefined' && signalOrOptions instanceof AbortSignal) {
+    return { signal: signalOrOptions }
+  }
+  return signalOrOptions as ResolveYoutubeOptions
 }
 
 /**
@@ -222,19 +312,24 @@ function buildResolveSearchParams(track: YoutubeResolveTrack): URLSearchParams {
  */
 export async function resolveYoutubeVideoId(
   track: YoutubeResolveTrack,
-  signal?: AbortSignal,
+  signalOrOptions?: AbortSignal | ResolveYoutubeOptions,
 ): Promise<string | null> {
   clearLegacyYoutubeCaches()
 
-  const cached = readCache(track)
-  if (cached) return cached
+  const options = normalizeResolveOptions(signalOrOptions)
+  if (options.bypassCache) {
+    invalidateCache(track)
+  } else {
+    const cached = readCache(track)
+    if (cached) return cached
+  }
 
-  const params = buildResolveSearchParams(track)
+  const params = buildResolveSearchParams(track, options)
 
   try {
     const response = await fetch(`${RESOLVE_URL}?${params.toString()}`, {
       headers: { Accept: 'application/json' },
-      signal,
+      signal: options.signal,
     })
 
     let data: ResolveResponse | null = null
@@ -247,7 +342,7 @@ export async function resolveYoutubeVideoId(
     } else {
       const legacy = await fetch(
         `${STREAM_BASE}?${params.toString()}&resolve=1`,
-        { headers: { Accept: 'application/json' }, signal },
+        { headers: { Accept: 'application/json' }, signal: options.signal },
       )
       if (!legacy.ok) {
         console.error('Falha ao resolver áudio:', response.status, legacy.status)
@@ -262,12 +357,20 @@ export async function resolveYoutubeVideoId(
     }
 
     if (!isValidResolveMatch(track, data)) {
+      // Recovery (preferSource/bypassCache): backend já validou extração — não rejeitar
+      if (!options.preferSource && !options.bypassCache) {
+        console.warn(
+          '[audio-resolve] Candidato rejeitado por título/artista/duração:',
+          data.title,
+          data.duration,
+        )
+        return null
+      }
       console.warn(
-        '[audio-resolve] Candidato rejeitado por título/artista/duração:',
+        '[audio-resolve] Match frouxo no recovery — aceitando:',
         data.title,
-        data.duration,
+        data.source,
       )
-      return null
     }
 
     writeCache(track, {

@@ -22,12 +22,15 @@ import { useAuth } from '../contexts/AuthContext'
 import {
   checkDatabaseConnection,
   cleanUsername,
-  findProfileByUsername,
   getAppwriteErrorMessage,
   MIN_AGE_ERROR_MESSAGE,
   MIN_BIRTH_YEAR,
   validateMinimumAge,
 } from '../lib/appwrite'
+import {
+  checkAvailability,
+  getUsernameFormatError,
+} from '../services/authAvailabilityService'
 import {
   getAccountIntentLabel,
   maskCpf,
@@ -142,15 +145,27 @@ function formatName(value: string, maxLen = 80): string {
   return cleaned.replace(/(^|[\s\-'])(.)/g, (_, pre: string, char: string) => pre + char.toUpperCase())
 }
 
-/** Keeps @ fixed at start, lowercase, only [a-z0-9._], max 30 chars. */
-function formatHandleInput(value: string): string {
-  const withoutAt = value.replace(/^@/, '')
-  const cleaned = withoutAt
+/** Lowercase, only [a-z0-9._], max 30 — sem @ (prefixo visual fixo na UI). */
+function formatHandleBody(value: string): string {
+  return value
+    .replace(/^@+/, '')
     .replace(/[^a-zA-Z0-9._]/g, '')
     .toLowerCase()
     .slice(0, 30)
-  if (!cleaned) return ''
-  return `@${cleaned}`
+}
+
+type AvailabilityStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'taken'
+  | 'invalid'
+  | 'error'
+
+type FieldAvailability = {
+  handle: AvailabilityStatus
+  email: AvailabilityStatus
+  cpf: AvailabilityStatus
 }
 
 /** Auto-formats CPF as 000.000.000-00. */
@@ -231,6 +246,40 @@ function FieldError({
       {errors[field]}
     </p>
   )
+}
+
+/** Indicador discreto de disponibilidade (onBlur / check). Erros vão em FieldError. */
+function AvailabilityHint({
+  status,
+  takenLabel,
+  hasFieldError,
+}: {
+  status: AvailabilityStatus
+  takenLabel: string
+  hasFieldError?: boolean
+}) {
+  if (status === 'checking') {
+    return (
+      <p className="mt-1 text-[11px] text-slate-500" aria-live="polite">
+        Verificando…
+      </p>
+    )
+  }
+  if (status === 'available' && !hasFieldError) {
+    return (
+      <p className="mt-1 text-[11px] text-cyan-400" aria-live="polite">
+        ✓ Disponível
+      </p>
+    )
+  }
+  if (status === 'taken' && !hasFieldError) {
+    return (
+      <p className="mt-1 text-[11px] text-rose-400" role="alert">
+        {takenLabel}
+      </p>
+    )
+  }
+  return null
 }
 
 /** Renders a summary banner above the step button listing all missing fields. */
@@ -328,7 +377,17 @@ export function AuthModal({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [stepError, setStepError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [checkingUsername, setCheckingUsername] = useState(false)
+  const [checkingAvailability, setCheckingAvailability] = useState(false)
+  const [availability, setAvailability] = useState<FieldAvailability>({
+    handle: 'idle',
+    email: 'idle',
+    cpf: 'idle',
+  })
+  const availabilityTimers = useRef<{
+    handle?: ReturnType<typeof setTimeout>
+    email?: ReturnType<typeof setTimeout>
+    cpf?: ReturnType<typeof setTimeout>
+  }>({})
   const [dbStatus, setDbStatus] = useState<DbConnectionStatus>({
     state: 'checking',
   })
@@ -368,6 +427,7 @@ export function AuthModal({
   useEffect(() => {
     setStepError('')
     setFieldErrors({})
+    setAvailability({ handle: 'idle', email: 'idle', cpf: 'idle' })
     if (mode === 'login') setStep(1)
   }, [mode])
 
@@ -376,6 +436,14 @@ export function AuthModal({
       if (avatarPreview.startsWith('blob:')) URL.revokeObjectURL(avatarPreview)
     }
   }, [avatarPreview])
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(availabilityTimers.current)) {
+        if (timer) clearTimeout(timer)
+      }
+    }
+  }, [])
 
   if (!isOpen) return null
 
@@ -393,6 +461,134 @@ export function AuthModal({
   function resetStepErrors() {
     setFieldErrors({})
     setStepError('')
+  }
+
+  function setAvailabilityField(
+    field: keyof FieldAvailability,
+    status: AvailabilityStatus,
+  ) {
+    setAvailability((prev) =>
+      prev[field] === status ? prev : { ...prev, [field]: status },
+    )
+  }
+
+  async function runAvailabilityCheck(
+    fields: Partial<{ handle: string; email: string; cpf: string }>,
+  ): Promise<{
+    ok: boolean
+    errors: Record<string, string>
+  }> {
+    const payload: { email?: string; username?: string; cpf?: string } = {}
+    if (fields.handle !== undefined) payload.username = fields.handle
+    if (fields.email !== undefined) payload.email = fields.email
+    if (fields.cpf !== undefined) payload.cpf = fields.cpf
+
+    if (!payload.email && !payload.username && !payload.cpf) {
+      return { ok: true, errors: {} }
+    }
+
+    const keys = Object.keys(payload) as Array<'email' | 'username' | 'cpf'>
+    for (const key of keys) {
+      const uiKey = key === 'username' ? 'handle' : key
+      setAvailabilityField(uiKey, 'checking')
+    }
+
+    try {
+      const result = await checkAvailability(payload)
+      const errors: Record<string, string> = {}
+
+      if (payload.username !== undefined) {
+        if (!result.available.username) {
+          const msg =
+            result.messages.username || 'Este nome de usuário já está em uso'
+          errors.handle = msg.startsWith('✕') ? msg : `✕ ${msg}`
+          setAvailabilityField('handle', 'taken')
+        } else {
+          setAvailabilityField('handle', 'available')
+        }
+      }
+      if (payload.email !== undefined) {
+        if (!result.available.email) {
+          const msg = result.messages.email || 'E-mail já cadastrado'
+          errors.email = msg.startsWith('✕') ? msg : `✕ ${msg}`
+          setAvailabilityField('email', 'taken')
+        } else {
+          setAvailabilityField('email', 'available')
+        }
+      }
+      if (payload.cpf !== undefined) {
+        if (!result.available.cpf) {
+          const msg =
+            result.messages.cpf || 'Este CPF já está vinculado a uma conta'
+          errors.cpf = msg.startsWith('✕') ? msg : `✕ ${msg}`
+          setAvailabilityField('cpf', 'taken')
+        } else {
+          setAvailabilityField('cpf', 'available')
+        }
+      }
+
+      return { ok: Object.keys(errors).length === 0, errors }
+    } catch {
+      // Rede / Appwrite offline: soft-pass — Etapa 4 valida no account.create.
+      for (const key of keys) {
+        const uiKey = key === 'username' ? 'handle' : key
+        setAvailabilityField(uiKey, 'idle')
+      }
+      return { ok: true, errors: {} }
+    }
+  }
+
+  function scheduleAvailabilityCheck(
+    field: 'handle' | 'email' | 'cpf',
+    value: string,
+  ) {
+    if (availabilityTimers.current[field]) {
+      clearTimeout(availabilityTimers.current[field])
+    }
+    availabilityTimers.current[field] = setTimeout(() => {
+      void (async () => {
+        if (field === 'handle') {
+          const formatError = getUsernameFormatError(value)
+          if (formatError) {
+            setAvailabilityField('handle', 'invalid')
+            setFieldErrors((prev) => ({ ...prev, handle: formatError }))
+            return
+          }
+          clearError('handle')
+          const result = await runAvailabilityCheck({ handle: value })
+          if (result.errors.handle) {
+            setFieldErrors((prev) => ({
+              ...prev,
+              handle: result.errors.handle,
+            }))
+          }
+          return
+        }
+        if (field === 'email') {
+          if (!isValidEmail(value)) {
+            setAvailabilityField('email', 'invalid')
+            return
+          }
+          const result = await runAvailabilityCheck({ email: value })
+          if (result.errors.email) {
+            setFieldErrors((prev) => ({
+              ...prev,
+              email: result.errors.email,
+            }))
+          }
+          return
+        }
+        const digits = value.replace(/\D/g, '')
+        if (digits.length !== 11 || !validateCpf(digits)) {
+          setAvailabilityField('cpf', 'invalid')
+          return
+        }
+        const result = await runAvailabilityCheck({ cpf: digits })
+        if (result.errors.cpf) {
+          setFieldErrors((prev) => ({ ...prev, cpf: result.errors.cpf }))
+        }
+      })()
+    }, 350)
   }
 
   // ── Login ─────────────────────────────────────────────────────────────────
@@ -435,17 +631,17 @@ export function AuthModal({
     const errors: Record<string, string> = {}
     if (!firstName.trim()) errors.firstName = 'Informe seu primeiro nome'
     if (!lastName.trim()) errors.lastName = 'Informe seu sobrenome'
-    const usernameClean = handle.replace(/^@/, '').trim()
-    if (!usernameClean) {
-      errors.handle = 'Informe seu nome de usuário'
-    } else if (usernameClean.length < 3) {
-      errors.handle = 'O @username precisa ter pelo menos 3 caracteres'
-    }
+
+    const usernameClean = cleanUsername(handle)
+    const usernameError = getUsernameFormatError(usernameClean)
+    if (usernameError) errors.handle = usernameError
+
     if (!email.trim()) {
       errors.email = 'Informe seu e-mail'
     } else if (!isValidEmail(email)) {
       errors.email = 'E-mail inválido (usuario@dominio.com)'
     }
+
     if (!birthDate) {
       errors.birthDate = 'Informe sua data de nascimento'
     } else {
@@ -460,11 +656,12 @@ export function AuthModal({
             : MIN_AGE_ERROR_MESSAGE
       }
     }
+
     const cpfDigits = cpf.replace(/\D/g, '')
     if (!cpfDigits) {
       errors.cpf = 'Informe seu CPF'
     } else if (cpfDigits.length !== 11 || !validateCpf(cpf)) {
-      errors.cpf = 'CPF inválido'
+      errors.cpf = 'CPF inválido. Verifique os dígitos e tente novamente.'
     }
     return errors
   }
@@ -475,29 +672,34 @@ export function AuthModal({
       setFieldErrors(errors)
       return
     }
+
     const username = cleanUsername(handle)
-    if (username.length < 3) {
-      setFieldErrors({ handle: 'O @username precisa ter pelo menos 3 caracteres' })
-      return
-    }
-    setCheckingUsername(true)
+    const emailNorm = email.trim().toLowerCase()
+    const cpfDigits = cpf.replace(/\D/g, '')
+
+    setCheckingAvailability(true)
     resetStepErrors()
     try {
-      const existing = await findProfileByUsername(username)
-      if (existing) {
-        setFieldErrors({ handle: 'Este @username já está em uso. Escolha outro.' })
-        return
+      const result = await runAvailabilityCheck({
+        handle: username,
+        email: emailNorm,
+        cpf: cpfDigits,
+      })
+      // Só bloqueia se houver duplicidade confirmada; falha de rede = soft-pass.
+      if (!result.ok) {
+        const nextErrors = { ...result.errors }
+        delete nextErrors._step
+        if (Object.keys(nextErrors).length > 0) {
+          setFieldErrors(nextErrors)
+          return
+        }
       }
       setStep(2)
-    } catch (error) {
-      setStepError(
-        getAppwriteErrorMessage(
-          error,
-          'Não foi possível verificar o @username. Tente novamente.',
-        ),
-      )
+    } catch {
+      // Offline total: avança; account.create na Etapa 4 valida unicidade.
+      setStep(2)
     } finally {
-      setCheckingUsername(false)
+      setCheckingAvailability(false)
     }
   }
 
@@ -596,7 +798,7 @@ export function AuthModal({
 
   const progressPct = (step / 4) * 100
   const isSignup = mode === 'signup'
-  const busy = isSubmitting || checkingUsername
+  const busy = isSubmitting || checkingAvailability
   const pwdStrength = getPasswordStrength(password)
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -813,23 +1015,49 @@ export function AuthModal({
                   <div className="sm:col-span-2">
                     <label className="block">
                       <RequiredLabel>Nome de usuário</RequiredLabel>
-                      <input
-                        type="text"
-                        value={handle}
-                        onChange={(e) => {
-                          setHandle(formatHandleInput(e.target.value))
-                          clearError('handle')
-                        }}
-                        autoComplete="username"
-                        className={inputCls('handle', fieldErrors)}
-                        placeholder="@username"
-                      />
+                      <div
+                        className={`flex items-center overflow-hidden rounded-lg border bg-white/5 transition-colors focus-within:border-cyan-400/60 ${
+                          fieldErrors.handle
+                            ? 'border-rose-500/80 ring-1 ring-rose-500/40'
+                            : 'border-white/10'
+                        }`}
+                      >
+                        <span
+                          className="select-none pl-3.5 text-sm font-medium text-cyan-400"
+                          aria-hidden="true"
+                        >
+                          @
+                        </span>
+                        <input
+                          type="text"
+                          value={handle}
+                          onChange={(e) => {
+                            const next = formatHandleBody(e.target.value)
+                            setHandle(next)
+                            clearError('handle')
+                            setAvailabilityField('handle', 'idle')
+                          }}
+                          onBlur={() => {
+                            if (!handle.trim()) return
+                            scheduleAvailabilityCheck('handle', handle)
+                          }}
+                          autoComplete="username"
+                          spellCheck={false}
+                          className="w-full bg-transparent px-1.5 py-2.5 text-sm text-white outline-none placeholder:text-gray-600"
+                          placeholder="username"
+                        />
+                      </div>
                     </label>
                     <p className="mt-1 text-[11px] text-gray-600">
-                      Apenas letras, números,{' '}
+                      Apenas letras minúsculas, números,{' '}
                       <span className="font-mono">.</span> e{' '}
-                      <span className="font-mono">_</span> · máx. 30 caracteres
+                      <span className="font-mono">_</span> · 3 a 30 caracteres
                     </p>
+                    <AvailabilityHint
+                      status={availability.handle}
+                      takenLabel="✕ Este nome de usuário já está em uso"
+                      hasFieldError={Boolean(fieldErrors.handle)}
+                    />
                     <FieldError field="handle" errors={fieldErrors} />
                   </div>
 
@@ -845,12 +1073,22 @@ export function AuthModal({
                             e.target.value.replace(/\s/g, '').toLowerCase(),
                           )
                           clearError('email')
+                          setAvailabilityField('email', 'idle')
+                        }}
+                        onBlur={() => {
+                          if (!email.trim() || !isValidEmail(email)) return
+                          scheduleAvailabilityCheck('email', email)
                         }}
                         autoComplete="email"
                         className={inputCls('email', fieldErrors)}
                         placeholder="voce@email.com"
                       />
                     </label>
+                    <AvailabilityHint
+                      status={availability.email}
+                      takenLabel="✕ E-mail já cadastrado"
+                      hasFieldError={Boolean(fieldErrors.email)}
+                    />
                     <FieldError field="email" errors={fieldErrors} />
                   </div>
 
@@ -899,12 +1137,23 @@ export function AuthModal({
                         onChange={(e) => {
                           setCpf(formatCpfMask(e.target.value))
                           clearError('cpf')
+                          setAvailabilityField('cpf', 'idle')
+                        }}
+                        onBlur={() => {
+                          const digits = cpf.replace(/\D/g, '')
+                          if (digits.length !== 11 || !validateCpf(digits)) return
+                          scheduleAvailabilityCheck('cpf', digits)
                         }}
                         className={inputCls('cpf', fieldErrors)}
                         placeholder="000.000.000-00"
                         maxLength={14}
                       />
                     </label>
+                    <AvailabilityHint
+                      status={availability.cpf}
+                      takenLabel="✕ Este CPF já está vinculado a uma conta"
+                      hasFieldError={Boolean(fieldErrors.cpf)}
+                    />
                     <FieldError field="cpf" errors={fieldErrors} />
                   </div>
                 </div>
@@ -920,8 +1169,8 @@ export function AuthModal({
                   onClick={() => void goNextFromStep1()}
                   className="w-full rounded-full bg-cyan-400 py-3 text-sm font-bold text-[#080B12] transition-colors hover:bg-cyan-300 disabled:opacity-50"
                 >
-                  {checkingUsername
-                    ? 'Verificando username…'
+                  {checkingAvailability
+                    ? 'Verificando disponibilidade…'
                     : 'Próximo: Estilo Musical →'}
                 </button>
               </div>

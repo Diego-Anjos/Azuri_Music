@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   AtSign,
   Camera,
   Check,
@@ -36,7 +37,15 @@ import {
   type UserRelease,
 } from '../services/creatorService'
 import { useAuth } from '../contexts/AuthContext'
-import { getAppwriteErrorMessage } from '../lib/appwrite'
+import { cleanUsername, getAppwriteErrorMessage } from '../lib/appwrite'
+import {
+  getAccountDeleteConfirmPhrase,
+  isAccountDeleteConfirmation,
+} from '../services/accountService'
+import {
+  checkAvailability,
+  getUsernameFormatError,
+} from '../services/authAvailabilityService'
 import type {
   FollowingArtist,
   LikedTrackEntry,
@@ -796,8 +805,13 @@ function getProfileInitials(name: string): string {
   return `${parts[0][0] ?? ''}${parts[parts.length - 1]?.[0] ?? ''}`.toUpperCase()
 }
 
+/** Lowercase, [a-z0-9._], máx. 30 — mantém prefixo @ na UI. */
 function formatHandleInput(raw: string): string {
-  const cleaned = raw.replace(/^@+/, '').replace(/\s/g, '')
+  const cleaned = raw
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9._]/g, '')
+    .toLowerCase()
+    .slice(0, 30)
   return cleaned ? `@${cleaned}` : ''
 }
 
@@ -917,7 +931,8 @@ function EditProfileModal({
   onSaveError: (message: string) => void
 }) {
   const titleId = useId()
-  const { updateProfile } = useAuth()
+  const confirmTitleId = useId()
+  const { updateProfile, deleteAccount } = useAuth()
   const avatarFileRef = useRef<HTMLInputElement | null>(null)
   const bannerFileRef = useRef<HTMLInputElement | null>(null)
   const [name, setName] = useState(profile.name)
@@ -934,7 +949,18 @@ function EditProfileModal({
   const [bannerDirty, setBannerDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const [handleHint, setHandleHint] = useState<
+    'idle' | 'checking' | 'available' | 'taken' | 'invalid'
+  >('idle')
+  const handleCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [noChangesHint, setNoChangesHint] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [confirmText, setConfirmText] = useState('')
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
+
+  const deletePhrase = getAccountDeleteConfirmPhrase()
+  const canConfirmDelete = isAccountDeleteConfirmation(confirmText)
 
   useEffect(() => {
     if (!open) return
@@ -952,8 +978,19 @@ function EditProfileModal({
     setBannerDirty(false)
     setSaving(false)
     setSaveError('')
+    setHandleHint('idle')
     setNoChangesHint(false)
+    setConfirmDelete(false)
+    setConfirmText('')
+    setDeleting(false)
+    setDeleteError('')
   }, [open, profile])
+
+  useEffect(() => {
+    return () => {
+      if (handleCheckTimer.current) clearTimeout(handleCheckTimer.current)
+    }
+  }, [])
 
   useEffect(() => {
     setAvatarBroken(false)
@@ -966,11 +1003,19 @@ function EditProfileModal({
   useEffect(() => {
     if (!open) return
     function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !saving) onClose()
+      if (event.key !== 'Escape') return
+      if (saving || deleting) return
+      if (confirmDelete) {
+        setConfirmDelete(false)
+        setConfirmText('')
+        setDeleteError('')
+        return
+      }
+      onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [open, onClose, saving])
+  }, [open, onClose, saving, deleting, confirmDelete])
 
   const nextHandle = formatHandleInput(handle)
   const hasChanges = useMemo(() => {
@@ -1014,10 +1059,44 @@ function EditProfileModal({
   const bioLength = bio.length
   const dataAvatar = isDataImage(avatarUrl)
   const dataBanner = isDataImage(bannerUrl)
-  const busy = compressingAvatar || compressingBanner || saving
+  const busy = compressingAvatar || compressingBanner || saving || deleting
 
   function openAvatarPicker() {
     avatarFileRef.current?.click()
+  }
+
+  function exitDeleteConfirm() {
+    if (deleting) return
+    setConfirmDelete(false)
+    setConfirmText('')
+    setDeleteError('')
+  }
+
+  async function handleDeleteAccount() {
+    if (!canConfirmDelete || deleting) return
+    setDeleting(true)
+    setDeleteError('')
+    try {
+      await deleteAccount()
+      onClose()
+      showToast({
+        title: 'Sua conta foi excluída permanentemente',
+        variant: 'success',
+      })
+    } catch (error) {
+      const friendly = getAppwriteErrorMessage(
+        error,
+        'Não foi possível excluir a conta. Tente novamente.',
+      )
+      setDeleteError(friendly)
+      showToast({
+        title: 'Não foi possível excluir a conta',
+        subtitle: friendly,
+        variant: 'error',
+      })
+    } finally {
+      setDeleting(false)
+    }
   }
 
   function openBannerPicker() {
@@ -1060,6 +1139,45 @@ function EditProfileModal({
     }
   }
 
+  function scheduleHandleAvailabilityCheck(raw: string) {
+    if (handleCheckTimer.current) clearTimeout(handleCheckTimer.current)
+    handleCheckTimer.current = setTimeout(() => {
+      void (async () => {
+        const username = cleanUsername(raw)
+        const formatError = getUsernameFormatError(username)
+        if (formatError) {
+          setHandleHint('invalid')
+          setSaveError(formatError)
+          return
+        }
+        if (username === cleanUsername(profile.handle)) {
+          setHandleHint('available')
+          setSaveError('')
+          return
+        }
+        setHandleHint('checking')
+        try {
+          const result = await checkAvailability({
+            username,
+            excludeUserId: profile.userId,
+          })
+          if (!result.available.username) {
+            setHandleHint('taken')
+            setSaveError(
+              result.messages.username ||
+                'Este nome de usuário já está em uso',
+            )
+            return
+          }
+          setHandleHint('available')
+          setSaveError('')
+        } catch {
+          setHandleHint('idle')
+        }
+      })()
+    }, 350)
+  }
+
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
     if (busy) return
@@ -1071,8 +1189,11 @@ function EditProfileModal({
     }
 
     const cleanedHandle = formatHandleInput(handle)
-    if (!cleanedHandle || cleanedHandle.replace(/^@/, '').length < 3) {
-      setSaveError('O @username precisa ter pelo menos 3 caracteres')
+    const username = cleanUsername(cleanedHandle)
+    const formatError = getUsernameFormatError(username)
+    if (formatError) {
+      setSaveError(formatError)
+      setHandleHint('invalid')
       return
     }
 
@@ -1080,6 +1201,24 @@ function EditProfileModal({
     setSaveError('')
     setNoChangesHint(false)
     try {
+      if (username !== cleanUsername(profile.handle)) {
+        setHandleHint('checking')
+        const result = await checkAvailability({
+          username,
+          excludeUserId: profile.userId,
+        })
+        if (!result.available.username) {
+          const msg =
+            result.messages.username ||
+            'Este nome de usuário já está em uso'
+          setHandleHint('taken')
+          setSaveError(msg)
+          onSaveError(msg)
+          return
+        }
+        setHandleHint('available')
+      }
+
       const avatarFile =
         avatarDirty && isDataImage(avatarUrl)
           ? await dataUrlToFile(avatarUrl, `avatar-${Date.now()}.webp`)
@@ -1115,14 +1254,21 @@ function EditProfileModal({
   return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md"
-      onClick={onClose}
+      onClick={() => {
+        if (deleting) return
+        if (confirmDelete) {
+          exitDeleteConfirm()
+          return
+        }
+        if (!saving) onClose()
+      }}
     >
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
+        aria-labelledby={confirmDelete ? confirmTitleId : titleId}
         onClick={(event) => event.stopPropagation()}
-        className="flex max-h-[min(92vh,780px)] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
+        className="relative flex max-h-[min(92vh,780px)] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
       >
         <input
           ref={avatarFileRef}
@@ -1159,9 +1305,17 @@ function EditProfileModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              if (deleting) return
+              if (confirmDelete) {
+                exitDeleteConfirm()
+                return
+              }
+              onClose()
+            }}
             aria-label="Fechar"
-            className="cursor-pointer rounded-full p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
+            disabled={deleting}
+            className="cursor-pointer rounded-full p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
           >
             <X className="h-5 w-5" strokeWidth={ICON_STROKE} />
           </button>
@@ -1245,13 +1399,35 @@ function EditProfileModal({
                 onChange={setName}
                 placeholder="Seu nome"
               />
-              <IconField
-                label="@Handle"
-                icon={AtSign}
-                value={handle}
-                onChange={(value) => setHandle(formatHandleInput(value))}
-                placeholder="@seuhandle"
-              />
+              <div>
+                <IconField
+                  label="@Handle"
+                  icon={AtSign}
+                  value={handle}
+                  onChange={(value) => {
+                    const next = formatHandleInput(value)
+                    setHandle(next)
+                    setHandleHint('idle')
+                    if (saveError) setSaveError('')
+                  }}
+                  onBlur={() => {
+                    if (!handle.trim()) return
+                    scheduleHandleAvailabilityCheck(handle)
+                  }}
+                  placeholder="@seuhandle"
+                />
+                {handleHint === 'checking' ? (
+                  <p className="mt-1 text-[11px] text-slate-500">Verificando…</p>
+                ) : null}
+                {handleHint === 'available' && !saveError ? (
+                  <p className="mt-1 text-[11px] text-cyan-400">✓ Disponível</p>
+                ) : null}
+                {handleHint === 'taken' && !saveError ? (
+                  <p className="mt-1 text-[11px] text-rose-400" role="alert">
+                    ✕ Este nome de usuário já está em uso
+                  </p>
+                ) : null}
+              </div>
             </div>
 
             <label className="block">
@@ -1445,6 +1621,27 @@ function EditProfileModal({
             {saveError ? (
               <p className="text-xs text-rose-400">{saveError}</p>
             ) : null}
+
+            <div className="border-t border-white/10 pt-4 mt-4">
+              <div className="rounded-xl border border-red-500/25 bg-red-500/[0.04] p-4">
+                <p className="text-xs leading-relaxed text-slate-400">
+                  A exclusão remove permanentemente seu perfil, curtidas, artistas
+                  seguidos e histórico. Esta ação não pode ser desfeita.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDelete(true)
+                    setConfirmText('')
+                    setDeleteError('')
+                  }}
+                  disabled={busy}
+                  className="mt-3 bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/40 font-medium px-4 py-2 rounded-lg transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Excluir minha conta
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Rodapé */}
@@ -1452,7 +1649,7 @@ function EditProfileModal({
             <button
               type="button"
               onClick={onClose}
-              disabled={saving}
+              disabled={saving || deleting}
               className="cursor-pointer rounded-xl px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
             >
               Cancelar
@@ -1471,6 +1668,82 @@ function EditProfileModal({
             </button>
           </div>
         </form>
+
+        {confirmDelete ? (
+          <div className="absolute inset-0 z-20 flex flex-col bg-[#0a111a]/98 backdrop-blur-xl">
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-y-auto px-6 py-8">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-red-500/40 bg-red-500/15 text-red-400">
+                <AlertTriangle className="h-7 w-7" strokeWidth={ICON_STROKE} />
+              </div>
+              <div className="max-w-sm text-center">
+                <h3
+                  id={confirmTitleId}
+                  className="text-lg font-bold tracking-tight text-slate-50"
+                >
+                  Excluir conta definitivamente
+                </h3>
+                <p className="mt-2 text-sm leading-relaxed text-slate-400">
+                  Esta ação é irreversível. Todos os seus dados no Azuri Music
+                  serão apagados permanentemente.
+                </p>
+              </div>
+
+              <label className="w-full max-w-sm text-left">
+                <span className="mb-2 block text-xs leading-relaxed text-slate-400">
+                  Para confirmar permanentemente, digite "
+                  <span className="font-bold text-red-400">
+                    {deletePhrase}
+                  </span>
+                  " no campo abaixo:
+                </span>
+                <input
+                  type="text"
+                  value={confirmText}
+                  onChange={(event) => setConfirmText(event.target.value)}
+                  placeholder={deletePhrase}
+                  disabled={deleting}
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  className="w-full rounded-xl border border-red-500/40 bg-black/40 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-600 outline-none transition focus:border-red-500 disabled:opacity-60"
+                />
+              </label>
+
+              {deleteError ? (
+                <p className="max-w-sm text-center text-xs text-rose-400">
+                  {deleteError}
+                </p>
+              ) : null}
+
+              <div className="flex w-full max-w-sm flex-col gap-2 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  onClick={exitDeleteConfirm}
+                  disabled={deleting}
+                  className="cursor-pointer rounded-xl px-4 py-2.5 text-sm font-medium text-slate-300 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteAccount()}
+                  disabled={!canConfirmDelete || deleting}
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white shadow-[0_0_20px_rgba(239,68,68,0.35)] transition hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {deleting ? (
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      strokeWidth={ICON_STROKE}
+                    />
+                  ) : null}
+                  {deleting
+                    ? 'Apagando conta…'
+                    : 'Apagar conta definitivamente'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>,
     document.body,
@@ -1482,12 +1755,14 @@ function IconField({
   icon: Icon,
   value,
   onChange,
+  onBlur,
   placeholder,
 }: {
   label: string
   icon: LucideIcon
   value: string
   onChange: (value: string) => void
+  onBlur?: () => void
   placeholder?: string
 }) {
   return (
@@ -1504,7 +1779,9 @@ function IconField({
           type="text"
           value={value}
           onChange={(event) => onChange(event.target.value)}
+          onBlur={onBlur}
           placeholder={placeholder}
+          spellCheck={false}
           className={INPUT_FIELD_CLASS}
         />
       </div>

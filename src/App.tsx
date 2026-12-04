@@ -11,7 +11,12 @@ import { AzuriToastHost } from './components/AzuriToast'
 import { LyricsView } from './components/LyricsView'
 import { VideoStageView } from './components/VideoStageView'
 import { AppLayout } from './components/layout/AppLayout'
-import { AuthProvider, useAuth } from './contexts/AuthContext'
+import {
+  AUTH_BOOT_FAILSAFE_MS,
+  AuthNavigateBinder,
+  AuthProvider,
+  useAuth,
+} from './contexts/AuthContext'
 import { Album } from './pages/Album'
 import { Artist } from './pages/Artist'
 import { Home } from './pages/Home'
@@ -198,17 +203,30 @@ function AppRoutes() {
   const { isInitializing } = useAuth()
   const [bootVisible, setBootVisible] = useState(true)
   const [bootExiting, setBootExiting] = useState(false)
+  /** Fail-safe local: mesmo se isInitializing travar, a UI abre em ≤4s. */
+  const [bootTimedOut, setBootTimedOut] = useState(false)
 
   useEffect(() => {
-    if (isInitializing) return
+    const id = window.setTimeout(() => {
+      setBootTimedOut(true)
+      setBootExiting(true)
+      window.setTimeout(() => setBootVisible(false), BOOT_EXIT_MS)
+    }, AUTH_BOOT_FAILSAFE_MS)
+    return () => window.clearTimeout(id)
+  }, [])
+
+  useEffect(() => {
+    if (isInitializing && !bootTimedOut) return
     setBootExiting(true)
     const id = window.setTimeout(() => setBootVisible(false), BOOT_EXIT_MS)
     return () => window.clearTimeout(id)
-  }, [isInitializing])
+  }, [isInitializing, bootTimedOut])
+
+  const showApp = !isInitializing || bootTimedOut
 
   return (
     <>
-      {!isInitializing && (
+      {showApp && (
         <Routes>
           <Route path="/" element={<PublicLanding />} />
           <Route path="/welcome" element={<PublicLanding />} />
@@ -242,15 +260,25 @@ function AppRoutes() {
   )
 }
 
-function App() {
+function AppShell() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
-        <AppRoutes />
-        <AuthenticatedOverlays />
-        <AzuriToastHost />
-      </AuthProvider>
-    </BrowserRouter>
+    <>
+      <AuthNavigateBinder />
+      <AppRoutes />
+      <AuthenticatedOverlays />
+      <AzuriToastHost />
+    </>
+  )
+}
+
+function App() {
+  // AuthProvider envolve TUDO (incluindo Router) para useAuth nunca ficar órfão.
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <AppShell />
+      </BrowserRouter>
+    </AuthProvider>
   )
 }
 

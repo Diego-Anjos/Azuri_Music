@@ -1,16 +1,25 @@
-import { Play } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Play, Search } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { showToast } from '../AzuriToast'
+import { useAuth } from '../../contexts/AuthContext'
+import { syncFollowedArtistsFromRemote } from '../../services/followedArtistsService'
 import {
   getFollowingArtistIds,
+  getFollowingArtists,
   getRecentLikedTracks,
   subscribeLibraryUpdates,
   toggleFollowArtist,
   type LikedTrackEntry,
 } from '../../services/libraryStorage'
 import type { SuggestedArtist } from '../../services/recommendationService'
-import type { SpotifyArtist, SpotifyTrack } from '../../services/spotify'
+import {
+  getAlbumDetails,
+  getFollowedArtistsNewReleases,
+  type FollowedArtistRelease,
+  type SpotifyArtist,
+  type SpotifyTrack,
+} from '../../services/spotify'
 import {
   usePlayerStore,
   type PlayerTrack,
@@ -136,31 +145,145 @@ function toPlayerTrack(track: SpotifyTrack | LikedTrackEntry): PlayerTrack {
   }
 }
 
+function albumTrackToPlayerTrack(
+  track: {
+    id: string
+    name: string
+    duration_ms?: number
+    artists?: Array<{ id?: string; name: string }>
+    album?: {
+      id?: string
+      name?: string
+      images?: Array<{ url: string }> | null
+      release_date?: string
+    }
+  },
+  release: FollowedArtistRelease,
+): PlayerTrack {
+  return {
+    id: track.id,
+    name: track.name,
+    artists:
+      track.artists && track.artists.length > 0
+        ? track.artists.map((a) => ({ id: a.id, name: a.name }))
+        : [{ id: release.artistId, name: release.artistName }],
+    album: {
+      name: track.album?.name || release.name,
+      release_date: track.album?.release_date || release.releaseDate,
+      images:
+        track.album?.images?.length
+          ? track.album.images
+          : release.albumCoverUrl
+            ? [{ url: release.albumCoverUrl }]
+            : [],
+    },
+    duration_ms: track.duration_ms,
+  }
+}
+
+function releaseTooltip(release: FollowedArtistRelease): string {
+  return `${release.name} · ${release.artistName} · Lançamento recente`
+}
+
 export function RightSidebar({
   artists = [],
   newTracks = [],
   variant = 'rail',
 }: RightSidebarProps) {
+  const { isAuthenticated } = useAuth()
   const playTrack = usePlayerStore((state) => state.playTrack)
   const [followingIds, setFollowingIds] = useState<string[]>(() =>
     getFollowingArtistIds(),
   )
+  const [followingCount, setFollowingCount] = useState(
+    () => getFollowingArtists().length,
+  )
   const [likedTracks, setLikedTracks] = useState<LikedTrackEntry[]>(() =>
     getRecentLikedTracks(4),
   )
+  const [followedReleases, setFollowedReleases] = useState<
+    FollowedArtistRelease[]
+  >([])
+  const [releasesLoading, setReleasesLoading] = useState(false)
+  const [playingReleaseId, setPlayingReleaseId] = useState<string | null>(null)
+  const loadGenRef = useRef(0)
+
+  const refreshFollowState = useCallback(() => {
+    setFollowingIds(getFollowingArtistIds())
+    setFollowingCount(getFollowingArtists().length)
+    setLikedTracks(getRecentLikedTracks(4))
+  }, [])
+
+  const loadFollowedReleases = useCallback(async () => {
+    if (!isAuthenticated) {
+      setFollowedReleases([])
+      setReleasesLoading(false)
+      return
+    }
+
+    const gen = ++loadGenRef.current
+    const local = getFollowingArtists()
+    setFollowingCount(local.length)
+    setFollowingIds(local.map((a) => a.id))
+
+    if (local.length === 0) {
+      setFollowedReleases([])
+      setReleasesLoading(false)
+      // Ainda tenta sync remoto (pode haver dados só no Appwrite)
+      void syncFollowedArtistsFromRemote()
+        .then((remote) => {
+          if (gen !== loadGenRef.current) return
+          setFollowingCount(remote.length)
+          setFollowingIds(remote.map((a) => a.id))
+          if (remote.length === 0) return
+          setReleasesLoading(true)
+          return getFollowedArtistsNewReleases(remote).then((releases) => {
+            if (gen !== loadGenRef.current) return
+            setFollowedReleases(releases)
+          })
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (gen === loadGenRef.current) setReleasesLoading(false)
+        })
+      return
+    }
+
+    setReleasesLoading(true)
+    try {
+      // Sync Appwrite em paralelo; usa lista local imediata (já ordenada por followedAt)
+      void syncFollowedArtistsFromRemote().catch(() => undefined)
+      const releases = await getFollowedArtistsNewReleases(local)
+      if (gen !== loadGenRef.current) return
+      setFollowedReleases(releases)
+    } catch {
+      if (gen !== loadGenRef.current) return
+      setFollowedReleases([])
+    } finally {
+      if (gen === loadGenRef.current) setReleasesLoading(false)
+    }
+  }, [isAuthenticated])
 
   useEffect(() => {
     return subscribeLibraryUpdates(() => {
-      setFollowingIds(getFollowingArtistIds())
-      setLikedTracks(getRecentLikedTracks(4))
+      refreshFollowState()
+      void loadFollowedReleases()
     })
-  }, [])
+  }, [refreshFollowState, loadFollowedReleases])
 
-  const displayTracks =
+  useEffect(() => {
+    void loadFollowedReleases()
+  }, [loadFollowedReleases])
+
+  const guestTracks =
     newTracks.length > 0 ? newTracks.slice(0, 6) : FALLBACK_TRACKS
   const displayArtists =
     artists.length > 0 ? artists.slice(0, 5) : FALLBACK_ARTISTS
   const isStack = variant === 'stack'
+  const showFollowedEmpty =
+    isAuthenticated && followingCount === 0 && !releasesLoading
+  const showFollowedCarousel =
+    isAuthenticated && followingCount > 0
 
   function handleToggleFollow(artist: SpotifyArtist | SuggestedArtist) {
     const genreTag =
@@ -176,6 +299,7 @@ export function RightSidebar({
     setFollowingIds((prev) =>
       next ? [...prev, artist.id] : prev.filter((id) => id !== artist.id),
     )
+    setFollowingCount(getFollowingArtists().length)
     showToast({
       title: next ? 'Seguindo' : 'Deixou de seguir',
       subtitle: artist.name,
@@ -184,15 +308,145 @@ export function RightSidebar({
     })
   }
 
-  const content = (
-    <>
-      <section>
-        <h2 className="mb-4 text-sm font-semibold text-[#F8FAFC]">Novas Faixas</h2>
+  async function handlePlayRelease(release: FollowedArtistRelease) {
+    setPlayingReleaseId(release.id)
+    try {
+      const album = await getAlbumDetails(release.id)
+      const first = album?.tracks?.[0]
+      if (first?.id) {
+        const playerTrack = albumTrackToPlayerTrack(first, release)
+        const queue = (album.tracks as Array<{
+          id: string
+          name: string
+          duration_ms?: number
+          artists?: Array<{ id?: string; name: string }>
+          album?: {
+            id?: string
+            name?: string
+            images?: Array<{ url: string }> | null
+            release_date?: string
+          }
+        }>)
+          .filter((t) => t?.id)
+          .map((t) => albumTrackToPlayerTrack(t, release))
+        await playTrack(playerTrack, queue.length > 0 ? queue : [playerTrack])
+        return
+      }
+
+      // Fallback: toca metadados do lançamento como faixa sintética
+      await playTrack(
+        {
+          id: release.id,
+          name: release.name,
+          artists: [{ id: release.artistId, name: release.artistName }],
+          album: {
+            name: release.name,
+            release_date: release.releaseDate,
+            images: release.albumCoverUrl
+              ? [{ url: release.albumCoverUrl }]
+              : [],
+          },
+        },
+        [],
+      )
+    } catch {
+      showToast({
+        title: 'Não foi possível reproduzir',
+        subtitle: release.name,
+        variant: 'error',
+        durationMs: 2400,
+      })
+    } finally {
+      setPlayingReleaseId(null)
+    }
+  }
+
+  const novasFaixasSection = (
+    <section>
+      <h2 className="mb-4 text-sm font-semibold text-[#F8FAFC]">Novas Faixas</h2>
+
+      {showFollowedEmpty ? (
+        <div className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-4">
+          <p className="text-xs leading-relaxed text-[#94A3B8]">
+            Siga artistas para acompanhar novos lançamentos aqui
+          </p>
+          <Link
+            to="/search"
+            className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-[11px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/15 hover:text-cyan-200"
+          >
+            <Search className="size-3" strokeWidth={ICON_STROKE} />
+            Buscar artistas
+          </Link>
+        </div>
+      ) : showFollowedCarousel ? (
+        releasesLoading && followedReleases.length === 0 ? (
+          <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
+            {Array.from({ length: 5 }).map((_, i) => (
+              <div
+                key={`skel-${i}`}
+                className={`flex shrink-0 flex-col items-center gap-2 ${
+                  isStack ? 'w-20' : 'w-14'
+                }`}
+              >
+                <div
+                  className={`animate-pulse rounded-full bg-white/10 ${
+                    isStack ? 'size-16' : 'size-12'
+                  }`}
+                />
+                <div className="h-2 w-full animate-pulse rounded bg-white/5" />
+              </div>
+            ))}
+          </div>
+        ) : followedReleases.length === 0 ? (
+          <p className="text-xs text-[#94A3B8]">
+            Nenhum lançamento recente dos artistas que você segue.
+          </p>
+        ) : (
+          <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
+            {followedReleases.map((release) => (
+              <button
+                key={release.id}
+                type="button"
+                title={releaseTooltip(release)}
+                disabled={playingReleaseId === release.id}
+                onClick={() => void handlePlayRelease(release)}
+                className={`group flex shrink-0 flex-col items-center gap-2 transition-transform hover:scale-105 disabled:opacity-70 ${
+                  isStack ? 'w-20' : 'w-14'
+                }`}
+                aria-label={`Reproduzir ${release.name} de ${release.artistName}`}
+              >
+                <div className="relative">
+                  <img
+                    src={
+                      release.albumCoverUrl ||
+                      'https://picsum.photos/seed/azuri-fallback/80/80'
+                    }
+                    alt=""
+                    className={`rounded-full object-cover ring-2 ring-cyan-400/70 ring-offset-2 ring-offset-[#0B0F19] ${
+                      isStack ? 'size-16' : 'size-12'
+                    }`}
+                  />
+                  <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
+                    Novo
+                  </span>
+                </div>
+                <span className="w-full truncate text-center text-[10px] text-[#94A3B8] group-hover:text-[#F8FAFC]">
+                  {release.name}
+                </span>
+                <span className="w-full truncate text-center text-[9px] text-[#64748B]">
+                  {release.artistName}
+                </span>
+              </button>
+            ))}
+          </div>
+        )
+      ) : (
         <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
-          {displayTracks.map((track) => (
+          {guestTracks.map((track) => (
             <button
               key={track.id}
               type="button"
+              title={`${track.name} · ${track.artistName}`}
               onClick={() =>
                 void playTrack(toPlayerTrack(track), [toPlayerTrack(track)])
               }
@@ -217,7 +471,13 @@ export function RightSidebar({
             </button>
           ))}
         </div>
-      </section>
+      )}
+    </section>
+  )
+
+  const content = (
+    <>
+      {novasFaixasSection}
 
       <section className="border-t border-white/10 pt-5">
         <h2 className="mb-4 text-sm font-semibold text-[#F8FAFC]">

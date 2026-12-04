@@ -33,7 +33,7 @@ export function AzuriToastHost() {
 
   return createPortal(
     <div
-      className="pointer-events-none fixed inset-x-0 top-6 z-[90] flex flex-col items-center gap-2.5 px-4 sm:top-8"
+      className="pointer-events-none fixed top-16 right-4 z-[90] flex w-[min(100vw-2rem,22rem)] flex-col items-end gap-2.5 sm:top-20 sm:right-6"
       aria-live="polite"
       aria-relevant="additions"
     >
@@ -82,14 +82,18 @@ function ToastCard({
   return (
     <div
       role="status"
-      className="group pointer-events-auto relative w-full max-w-md overflow-hidden rounded-2xl border border-cyan-400/40 bg-[#0c1428]/95 shadow-[0_12px_40px_rgba(34,211,238,0.22)] backdrop-blur-xl"
+      className={`group pointer-events-auto relative w-full overflow-hidden rounded-2xl border backdrop-blur-xl ${
+        isError
+          ? 'border-rose-400/35 bg-[#1a0f14]/90 shadow-[0_0_24px_rgba(244,63,94,0.2)]'
+          : 'border-cyan-400/40 bg-[#07131c]/90 shadow-[0_0_24px_rgba(0,212,255,0.25)]'
+      }`}
     >
       <div className="flex items-start gap-3.5 p-4 pr-11 pb-5">
         <span
           className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
             isError
               ? 'border-rose-400/35 bg-rose-500/15 text-rose-300'
-              : 'border-cyan-400/35 bg-cyan-400/15 text-cyan-300'
+              : 'border-cyan-400/35 bg-cyan-400/15 text-[#00d4ff]'
           }`}
         >
           {isError ? (

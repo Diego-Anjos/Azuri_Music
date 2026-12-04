@@ -299,6 +299,10 @@ export type StreamProxyParams = {
   quality?: AudioQuality
   /** Sempre 'audio' no proxy de reprodução padrão. */
   mode?: 'audio' | 'video'
+  /** Prioriza fonte alternativa no backend (ex.: recovery SoundCloud). */
+  preferSource?: 'youtube' | 'soundcloud'
+  /** Ignora cache de resolução no backend. */
+  bypassCache?: boolean
 }
 
 /** URL do proxy CORS no backend para Web Audio API. */
@@ -321,6 +325,12 @@ export function buildStreamProxyUrl(
   }
   search.set('mode', params.mode === 'video' ? 'video' : 'audio')
   search.set('quality', q)
+  if (params.preferSource === 'youtube' || params.preferSource === 'soundcloud') {
+    search.set('preferSource', params.preferSource)
+  }
+  if (params.bypassCache) {
+    search.set('bypassCache', '1')
+  }
   return `http://localhost:3001/api/stream?${search.toString()}`
 }
 

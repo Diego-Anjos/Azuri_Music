@@ -23,6 +23,10 @@ import {
   getAudioSettings,
   subscribeAudioSettings,
 } from '../services/audioSettingsService'
+import {
+  applyUserSettingsLocally,
+  getUserSettingsLocal,
+} from '../services/userSettingsService'
 import type { VideoKind } from '../services/videoService'
 import {
   usePlayerStore,
@@ -56,7 +60,10 @@ import {
   mergeEnrichedMetadata,
   trackNeedsMetadataEnrichment,
 } from '../services/metadataEnricher'
-import { appendListeningSeconds } from '../services/listeningStats'
+import {
+  appendListeningSeconds,
+  flushListeningSecondsBuffer,
+} from '../services/listeningStats'
 
 /** Aplica volume/mute no <audio> imediatamente (antes do play). */
 function applyAudioPreferences(
@@ -337,6 +344,12 @@ export function PlayerProvider({
     ensureAudioGestureListeners()
   }, [])
 
+  // Boot: aplica espelho local de user_settings antes da resposta do Appwrite
+  useEffect(() => {
+    const userId = resolveListeningUserId()
+    applyUserSettingsLocally(getUserSettingsLocal(userId), userId)
+  }, [])
+
   // Media Session — controles do SO / teclas multimídia com o browser minimizado
   useEffect(() => {
     if (!('mediaSession' in navigator)) return
@@ -419,7 +432,7 @@ export function PlayerProvider({
     }
   }, [isPlaying, progress, duration])
 
-  // Meu Pulso — contabiliza segundos reais (áudio, vídeo e mini-player externo)
+  // Meu Pulso — acumula segundos locais; listeningStats envia ao Appwrite a cada 20s
   const listeningAccRef = useRef(0)
   const listeningTrackRef = useRef(currentTrack)
 
@@ -435,6 +448,8 @@ export function PlayerProvider({
         appendListeningSeconds(track, pending)
         listeningAccRef.current = 0
       }
+      // Pausa / fim: descarrega o buffer HTTP imediatamente
+      flushListeningSecondsBuffer()
       return
     }
 
@@ -443,6 +458,7 @@ export function PlayerProvider({
       const track = listeningTrackRef.current
       if (!track || track.id !== trackId) return
       listeningAccRef.current += 1
+      // Empurra para o buffer em memória (flush HTTP a cada 20s no service)
       if (listeningAccRef.current >= 5) {
         appendListeningSeconds(track, listeningAccRef.current)
         listeningAccRef.current = 0
@@ -457,6 +473,8 @@ export function PlayerProvider({
         appendListeningSeconds(track, pending)
         listeningAccRef.current = 0
       }
+      // Troca de faixa: flush imediato da faixa anterior
+      flushListeningSecondsBuffer()
     }
   }, [isPlaying, currentTrack?.id])
 
@@ -481,6 +499,14 @@ export function PlayerProvider({
   // Flush ao sair / minimizar a aba
   useEffect(() => {
     const flush = () => {
+      const pending = listeningAccRef.current
+      const listenTrack = listeningTrackRef.current
+      if (pending > 0 && listenTrack) {
+        appendListeningSeconds(listenTrack, pending)
+        listeningAccRef.current = 0
+      }
+      flushListeningSecondsBuffer()
+
       const s = usePlayerStore.getState()
       if (!s.currentTrack) return
       const seconds = s.duration > 0 ? s.progress * s.duration : 0
@@ -502,7 +528,7 @@ export function PlayerProvider({
     }
   }, [])
 
-  // Handoff Áudio ↔ Vídeo: silencia <audio> no clipe e restaura sync ao fechar
+  // Handoff Áudio ↔ Vídeo: silencia <audio> só quando há clipe ativo
   const wasVideoModeRef = useRef(isVideoMode)
   useEffect(() => {
     const audio = audioRef.current
@@ -511,9 +537,18 @@ export function PlayerProvider({
 
     if (!audio) return
 
-    if (isVideoMode) {
+    // Sem videoclipe encontrado: mantém o modal aberto e o áudio tocando
+    if (isVideoMode && currentVideoId) {
       audio.muted = true
       if (!audio.paused) audio.pause()
+      return
+    }
+
+    if (isVideoMode && !currentVideoId) {
+      applyAudioPreferences(audio, volume, isMuted, false)
+      if (isPlaying && audio.paused) {
+        void audio.play().catch(() => undefined)
+      }
       return
     }
 
@@ -568,7 +603,15 @@ export function PlayerProvider({
         void resume()
       }
     }
-  }, [audioRef, isVideoMode, isPlaying, progress, volume, isMuted])
+  }, [
+    audioRef,
+    isVideoMode,
+    currentVideoId,
+    isPlaying,
+    progress,
+    volume,
+    isMuted,
+  ])
 
   // Nunca pausar ao minimizar — só retoma AudioContext já desbloqueado (sem criar no boot)
   useEffect(() => {
@@ -622,6 +665,39 @@ export function PlayerProvider({
       requestId === playRequestIdRef.current && isPlayRequestCurrent(requestId)
     )
   }, [])
+
+  /**
+   * Watchdog 7s: seleção manual travada em 0:00 (readyState < 2)
+   * → recovery SoundCloud / toast — NUNCA nextTrack automático.
+   */
+  useEffect(() => {
+    if (!streamUrl || !isPlaying || !currentTrack) return
+    const trackId = currentTrack.id
+    const watchedUrl = streamUrl
+    const requestIdAtStart = playRequestIdRef.current
+
+    const timerId = window.setTimeout(() => {
+      const audio = audioRef.current
+      const state = usePlayerStore.getState()
+      if (!audio) return
+      if (playRequestIdRef.current !== requestIdAtStart) return
+      if (state.currentTrack?.id !== trackId) return
+      if (state.localAudioUrl !== watchedUrl) return
+      if (!state.isPlaying) return
+      if (state.isVideoMode && state.currentVideoId) return
+
+      const playable =
+        audio.readyState >= 2 &&
+        Number.isFinite(audio.duration) &&
+        audio.duration > 0
+      if (playable) return
+
+      // Travado em 0:00 — handleStreamLoadFailure respeita manualSelection
+      void state.handleStreamLoadFailure()
+    }, 7000)
+
+    return () => window.clearTimeout(timerId)
+  }, [audioRef, streamUrl, isPlaying, currentTrack?.id])
 
   // Stream URL: NÃO cria AudioContext aqui (evita suspended no load).
   // Só reaplica EQ se o grafo já existir de uma interação anterior.

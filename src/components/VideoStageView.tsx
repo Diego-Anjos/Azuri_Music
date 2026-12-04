@@ -473,12 +473,94 @@ function StageChrome({
   )
 }
 
+function ReactiveEqBars({ active }: { active: boolean }) {
+  const heights = [10, 18, 26, 14, 22, 12, 20, 16]
+  return (
+    <div
+      className={`flex h-10 items-end justify-center gap-1 ${
+        active ? 'azuri-wave-pulse' : 'opacity-50'
+      }`}
+      aria-hidden
+    >
+      {heights.map((h, i) => (
+        <span
+          key={i}
+          className="w-1.5 rounded-full bg-cyan-400 shadow-[0_0_10px_rgba(0,212,255,0.55)]"
+          style={{
+            height: h,
+            animationDelay: `${i * 0.08}s`,
+          }}
+        />
+      ))}
+    </div>
+  )
+}
+
+function VideoNotFoundCard({
+  coverUrl,
+  isPlaying,
+  onRetry,
+  onExpandLyrics,
+}: {
+  coverUrl?: string
+  isPlaying: boolean
+  onRetry: () => void
+  onExpandLyrics: () => void
+}) {
+  return (
+    <div className="absolute inset-0 z-10 overflow-hidden rounded-[inherit]">
+      {coverUrl ? (
+        <img
+          src={coverUrl}
+          alt=""
+          className="absolute inset-0 h-full w-full scale-110 object-cover opacity-40 blur-2xl"
+          draggable={false}
+        />
+      ) : (
+        <div className="absolute inset-0 bg-gradient-to-br from-cyan-500/10 via-[#07131c] to-[#0B0F19]" />
+      )}
+      <div className="absolute inset-0 bg-[#07131c]/75 backdrop-blur-xl" />
+      <div className="relative z-10 flex h-full flex-col items-center justify-center gap-4 px-5 text-center">
+        <div className="w-full max-w-sm rounded-2xl border border-cyan-400/40 bg-[#07131c]/90 p-5 shadow-[0_0_24px_rgba(0,212,255,0.25)] backdrop-blur-xl">
+          <ReactiveEqBars active={isPlaying} />
+          <p className="mt-4 text-sm font-semibold text-[#F8FAFC]">
+            Videoclipe oficial não encontrado para esta faixa
+          </p>
+          <p className="mt-1.5 text-xs leading-relaxed text-[#94A3B8]">
+            A letra permanece sincronizada. Tente de novo ou continue só com a
+            letra.
+          </p>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-3.5 py-2 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-400/25"
+            >
+              <RefreshCw className="size-3.5" strokeWidth={ICON_STROKE} />
+              Tentar novamente
+            </button>
+            <button
+              type="button"
+              onClick={onExpandLyrics}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-semibold text-[#F8FAFC] transition-colors hover:border-cyan-400/35 hover:text-cyan-300"
+            >
+              <Maximize2 className="size-3.5" strokeWidth={ICON_STROKE} />
+              Expandir Letra
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function VideoFrame({
   mode,
 }: {
   mode: VideoDisplayMode
 }) {
   const playerRef = useRef<ReactPlayer | null>(null)
+  const currentTrack = usePlayerStore((s) => s.currentTrack)
   const currentVideoId = usePlayerStore((s) => s.currentVideoId)
   const isLoadingVideo = usePlayerStore((s) => s.isLoadingVideo)
   const isPlaying = usePlayerStore((s) => s.isPlaying)
@@ -490,11 +572,14 @@ function VideoFrame({
   const setDuration = usePlayerStore((s) => s.setDuration)
   const clearSeekRequest = usePlayerStore((s) => s.clearSeekRequest)
   const handleNextTrack = usePlayerStore((s) => s.handleNextTrack)
+  const resolveCurrentVideo = usePlayerStore((s) => s.resolveCurrentVideo)
+  const setVideoDisplayMode = usePlayerStore((s) => s.setVideoDisplayMode)
   const { isOpen: isExternalPipOpen, mode: externalPipMode } = useExternalPiP()
   const handedOffToExternal =
     isExternalPipOpen && externalPipMode === 'document'
   const [ready, setReady] = useState(false)
   const pendingSeekRef = useRef<number | null>(null)
+  const coverUrl = currentTrack?.album?.images?.[0]?.url
 
   function tryApplyPendingSeek() {
     const target = pendingSeekRef.current
@@ -546,11 +631,14 @@ function VideoFrame({
       )}
 
       {!isLoadingVideo && !currentVideoId && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#070d14]/90 px-4 text-center">
-          <p className="text-sm text-[#94A3B8]">
-            Nenhum videoclipe oficial encontrado para esta faixa.
-          </p>
-        </div>
+        <VideoNotFoundCard
+          coverUrl={coverUrl}
+          isPlaying={isPlaying}
+          onRetry={() => {
+            void resolveCurrentVideo({ refresh: true })
+          }}
+          onExpandLyrics={() => setVideoDisplayMode('split-lyrics')}
+        />
       )}
 
       {handedOffToExternal && currentVideoId && (

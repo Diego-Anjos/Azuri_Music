@@ -559,6 +559,12 @@ export function isFollowingArtist(
   return getFollowingArtistIds(userId).includes(artistId)
 }
 
+function invalidateFollowedReleasesCacheSafe() {
+  void import('./spotify')
+    .then((mod) => mod.invalidateFollowedArtistsNewReleasesCache())
+    .catch(() => undefined)
+}
+
 /** Substitui a lista local (ex.: sync Appwrite) e notifica a UI. */
 export function replaceFollowingArtists(
   artists: FollowingArtist[],
@@ -570,6 +576,7 @@ export function replaceFollowingArtists(
   } catch {
     // ignore
   }
+  invalidateFollowedReleasesCacheSafe()
 }
 
 /**
@@ -602,6 +609,8 @@ export function toggleFollowArtist(artist: FollowingArtist): boolean {
   } catch {
     // ignore
   }
+
+  invalidateFollowedReleasesCacheSafe()
 
   void import('./followedArtistsService')
     .then((mod) => mod.persistFollowedArtistChange(entry, following))
