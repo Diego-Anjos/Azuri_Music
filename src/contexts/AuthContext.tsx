@@ -30,6 +30,13 @@ import { syncFollowedArtistsFromRemote } from '../services/followedArtistsServic
 import { syncLikedTracksFromRemote } from '../services/likedTracksService'
 import { syncListeningHistoryFromRemote } from '../services/listeningHistory'
 import {
+  getUserLastPlayed,
+  getUserLastPlayedLocal,
+  loadPlayerPreferences,
+  restorePlayerPreferencesFromRemote,
+  savePlayerPreferences,
+} from '../services/playbackStateService'
+import {
   accountIntentToType,
   applyRemoteProfile,
   clearAuthenticatedSession,
@@ -39,7 +46,33 @@ import {
   type UserProfile,
   type UserProfileUpdate,
 } from '../services/userProfileService'
-import { usePlayerStore } from '../store/usePlayerStore'
+import {
+  applyPlayerPreferencesToStore,
+  usePlayerStore,
+} from '../store/usePlayerStore'
+
+/** Restaura volume/mute/shuffle/repeat a partir de account.prefs ou localStorage. */
+function restorePlayerPreferencesForUser(
+  userId: string,
+  accountPrefs: Models.Preferences | null | undefined,
+) {
+  const remoteRaw =
+    accountPrefs &&
+    typeof accountPrefs === 'object' &&
+    'azuriPlayerPrefs' in accountPrefs
+      ? (accountPrefs as Record<string, unknown>).azuriPlayerPrefs
+      : null
+
+  const fromRemote = restorePlayerPreferencesFromRemote(remoteRaw, userId)
+  if (fromRemote) {
+    applyPlayerPreferencesToStore(fromRemote)
+    return
+  }
+
+  // Sem prefs remotas: hidrata do local do usuário (ou global).
+  const local = loadPlayerPreferences(userId)
+  applyPlayerPreferencesToStore(local)
+}
 
 export type RegisterAccountInput = {
   firstName: string
@@ -87,6 +120,30 @@ const AuthContext = createContext<AuthContextValue | null>(null)
 
 const PROFILE_MISSING_ERROR =
   'Não encontramos seu perfil Azuri. Complete o cadastro ou contate o suporte.'
+
+/** Hidrata o player com a última faixa (local instantâneo + sync Appwrite). */
+function restoreLastPlayedForUser(userId: string) {
+  const local = getUserLastPlayedLocal(userId)
+  if (local?.track) {
+    void usePlayerStore
+      .getState()
+      .restoreLastPlayed(local.track, local.progressSeconds)
+  }
+
+  void getUserLastPlayed(userId)
+    .then((remote) => {
+      if (!remote?.track) return
+      const state = usePlayerStore.getState()
+      if (state.isPlaying) return
+      if (state.currentTrack && state.currentTrack.id !== remote.track.id) {
+        return
+      }
+      void state.restoreLastPlayed(remote.track, remote.progressSeconds)
+    })
+    .catch(() => {
+      // local já aplicado; remoto opcional
+    })
+}
 
 function mapRowToLocal(row: ProfileRow, fallbackEmail = ''): UserProfile {
   return applyRemoteProfile({
@@ -148,10 +205,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setHasRemoteProfile(true)
       setProfile(localProfile)
 
-      // Cache local + sync Appwrite (histórico + curtidas + artistas seguidos)
+      // Preferências do player (volume/mute/shuffle/repeat)
+      restorePlayerPreferencesForUser(current.$id, current.prefs)
+
+      // Cache local + sync Appwrite (histórico + curtidas + artistas + última faixa)
       void syncListeningHistoryFromRemote(current.$id)
       void syncLikedTracksFromRemote(current.$id)
       void syncFollowedArtistsFromRemote(current.$id)
+      restoreLastPlayedForUser(current.$id)
     } catch {
       setUser(null)
       setHasRemoteProfile(false)
@@ -217,18 +278,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(current)
       setHasRemoteProfile(true)
       setProfile(mapRowToLocal(row, current.email))
+      restorePlayerPreferencesForUser(current.$id, current.prefs)
       void syncListeningHistoryFromRemote(current.$id)
       void syncLikedTracksFromRemote(current.$id)
       void syncFollowedArtistsFromRemote(current.$id)
+      restoreLastPlayedForUser(current.$id)
       navigate('/home', { replace: true })
     },
     [navigate],
   )
 
   const logout = useCallback(async () => {
+    // Preserva azuri_player_prefs_global (nunca localStorage.clear()).
+    const state = usePlayerStore.getState()
+    savePlayerPreferences({
+      volume: state.volume,
+      isMuted: state.isMuted,
+      shuffle: state.shuffle,
+      repeat: state.repeatMode,
+    })
+
     await clearCurrentSessionQuietly()
     setUser(null)
     setHasRemoteProfile(false)
+    // clearAuthenticatedSession só reescreve o perfil guest — não apaga prefs do player.
     setProfile(clearAuthenticatedSession())
     usePlayerStore.getState().stopPlayback()
     navigate('/', { replace: true })
@@ -322,6 +395,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(created)
     setHasRemoteProfile(true)
     setProfile(mapRowToLocal(row, email))
+    // Conta nova: espelha prefs atuais (global) na chave do usuário + Appwrite.
+    restorePlayerPreferencesForUser(created.$id, null)
     void syncListeningHistoryFromRemote(created.$id)
     void syncLikedTracksFromRemote(created.$id)
     void syncFollowedArtistsFromRemote(created.$id)

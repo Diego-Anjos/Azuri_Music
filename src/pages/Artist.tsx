@@ -19,8 +19,108 @@ import { usePlayerStore } from '../store/usePlayerStore'
 const ICON_STROKE = 1.5
 const TRACKS_PER_PAGE = 10
 
+const BEAT_LOADER_BARS = [
+  { h: 'h-3', delay: '0ms', duration: '0.75s' },
+  { h: 'h-5', delay: '80ms', duration: '0.82s' },
+  { h: 'h-8', delay: '140ms', duration: '0.7s' },
+  { h: 'h-11', delay: '40ms', duration: '0.9s' },
+  { h: 'h-7', delay: '160ms', duration: '0.78s' },
+  { h: 'h-5', delay: '100ms', duration: '0.85s' },
+  { h: 'h-3', delay: '200ms', duration: '0.72s' },
+] as const
+
 type ArtistLocationState = {
   artistName?: string
+}
+
+function ArtistBeatLoader() {
+  return (
+    <div
+      className="relative flex min-h-[70vh] w-full flex-col items-center justify-center overflow-hidden bg-gradient-to-b from-[#080f16] via-[#0B0F19] to-[#0d1d28] px-4 py-16"
+      role="status"
+      aria-live="polite"
+      aria-label="Carregando perfil do artista"
+    >
+      {/* Skeleton glass de fundo — estrutura do perfil */}
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 mx-auto w-full max-w-[1600px] px-3 opacity-40 sm:px-6 md:px-8"
+        aria-hidden
+      >
+        <div className="relative mt-2 h-56 overflow-hidden rounded-2xl border border-white/5 bg-white/[0.03] md:h-72">
+          <div className="absolute inset-0 animate-pulse bg-gradient-to-br from-cyan-500/10 via-transparent to-transparent" />
+          <div className="absolute bottom-6 left-6 flex items-end gap-5 md:left-10">
+            <div className="h-28 w-28 animate-pulse rounded-full border-2 border-[#00d4ff]/50 bg-white/[0.06] shadow-[0_0_28px_rgba(0,212,255,0.25)] md:h-36 md:w-36" />
+            <div className="mb-2 space-y-3">
+              <div className="h-3 w-28 animate-pulse rounded-full bg-white/10" />
+              <div className="h-7 w-48 animate-pulse rounded-lg bg-white/10 md:w-72" />
+              <div className="h-3 w-36 animate-pulse rounded-full bg-white/[0.07]" />
+            </div>
+          </div>
+        </div>
+        <div className="mt-8 space-y-3">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <div
+              key={i}
+              className="flex animate-pulse items-center gap-4 rounded-xl border border-white/5 bg-white/[0.03] px-4 py-3"
+              style={{ animationDelay: `${i * 90}ms` }}
+            >
+              <div className="h-4 w-4 rounded bg-white/10" />
+              <div className="h-10 w-10 rounded-md bg-white/[0.06]" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3 w-2/5 rounded bg-white/10" />
+                <div className="h-2.5 w-1/4 rounded bg-white/[0.06]" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Equalizador neon central + sonar */}
+      <div className="relative z-10 flex flex-col items-center">
+        <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+          <div className="azuri-sonar-ring absolute left-1/2 top-1/2 h-40 w-40 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#00d4ff]/25" />
+          <div className="azuri-sonar-ring-delay absolute left-1/2 top-1/2 h-56 w-56 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#00d4ff]/15" />
+          <div className="azuri-aura-breath absolute left-1/2 top-1/2 h-72 w-72 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00d4ff]/10 blur-2xl" />
+        </div>
+
+        <span
+          className="azuri-note-float-a pointer-events-none absolute -left-16 top-0 text-2xl text-[#00d4ff]/25"
+          aria-hidden
+        >
+          ♪
+        </span>
+        <span
+          className="azuri-note-float-b pointer-events-none absolute -right-14 top-4 text-xl text-[#00d4ff]/20"
+          aria-hidden
+        >
+          ♫
+        </span>
+
+        <div
+          className="relative flex h-14 items-end justify-center gap-1.5"
+          aria-hidden
+        >
+          {BEAT_LOADER_BARS.map((bar, i) => (
+            <span
+              key={i}
+              className={`azuri-boot-eq-bar w-2 rounded-full bg-[#00d4ff] ${bar.h}`}
+              style={{
+                animationDelay: bar.delay,
+                animationDuration: bar.duration,
+                boxShadow:
+                  '0 0 12px rgba(0, 212, 255, 0.75), 0 0 22px rgba(0, 212, 255, 0.35)',
+              }}
+            />
+          ))}
+        </div>
+
+        <p className="mt-8 text-sm font-medium tracking-wide text-[#00d4ff]/90">
+          Sincronizando batida Azuri…
+        </p>
+        <p className="mt-1 text-xs text-slate-400/80">Carregando perfil do artista</p>
+      </div>
+    </div>
+  )
 }
 
 function isValidHttpsUrl(url: string | null | undefined): url is string {
@@ -262,23 +362,21 @@ export function Artist() {
   }
 
   if (loading) {
-    return (
-      <div className="flex h-full flex-1 items-center justify-center text-cyan-400">
-        Carregando perfil...
-      </div>
-    )
+    return <ArtistBeatLoader />
   }
 
   if (!artist) {
     return (
-      <div className="flex-1 p-10 text-red-400">
+      <div className="flex flex-1 items-center justify-center bg-gradient-to-b from-[#080f16] to-[#0B0F19] p-10 text-red-400">
         Não foi possível carregar o perfil do artista.
       </div>
     )
   }
 
+  const atmosphereUrl = avatarUrl || bannerSrc
+
   return (
-    <div className="w-full bg-[#0B0F19]">
+    <div className="relative w-full overflow-hidden bg-gradient-to-b from-[#080f16] via-[#0B0F19] to-[#0d1d28]">
       {artist.isFallback && (
         <div
           role="status"
@@ -289,8 +387,18 @@ export function Artist() {
         </div>
       )}
 
-      {/* 1. BANNER PANORÂMICO (SoundCloud + Spotify + Azuri) */}
-      <div className="relative h-72 w-full overflow-hidden bg-[#0B0F19] pt-2 md:h-80 md:pt-4">
+      {/* 1. HERO — aura da foto + banner + avatar subwoofer */}
+      <div className="relative h-72 w-full overflow-hidden pt-2 md:h-80 md:pt-4">
+        {/* Aura dinâmica (foto ampliada + blur) */}
+        {atmosphereUrl ? (
+          <img
+            src={atmosphereUrl}
+            alt=""
+            aria-hidden
+            className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-25 blur-3xl"
+          />
+        ) : null}
+
         {bannerSrc ? (
           <img
             src={bannerSrc}
@@ -298,37 +406,85 @@ export function Artist() {
             onError={handleBannerError}
             className={`absolute inset-0 h-full w-full object-cover object-center ${
               isOfficialBanner
-                ? 'scale-100 opacity-80 blur-none'
-                : 'scale-110 opacity-60 blur-md'
+                ? 'scale-100 opacity-55 blur-none'
+                : 'scale-110 opacity-40 blur-md'
             }`}
           />
         ) : (
-          <div className="absolute inset-0 bg-gradient-to-br from-[#111827] to-[#0B0F19]" />
+          <div className="absolute inset-0 bg-gradient-to-br from-[#0d1d28] to-[#080f16]" />
         )}
 
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0B0F19] via-[#0B0F19]/40 to-black/30" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[#080f16] via-[#0B0F19]/55 to-black/40" />
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_30%_40%,rgba(0,212,255,0.08),transparent_55%)]" />
+
+        {/* Notas musicais laterais */}
+        <span
+          className="azuri-note-float-a pointer-events-none absolute top-10 left-4 text-2xl text-[#00d4ff]/15 md:left-10 md:text-3xl"
+          aria-hidden
+        >
+          ♪
+        </span>
+        <span
+          className="azuri-note-float-b pointer-events-none absolute top-20 right-6 text-xl text-[#00d4ff]/12 md:right-16 md:text-2xl"
+          aria-hidden
+        >
+          ♫
+        </span>
+        <span
+          className="azuri-note-float-a pointer-events-none absolute bottom-24 right-10 text-lg text-[#00d4ff]/10 md:bottom-28"
+          aria-hidden
+          style={{ animationDelay: '1.2s' }}
+        >
+          ♬
+        </span>
 
         <div className="absolute bottom-0 z-10 flex w-full flex-col items-center gap-4 px-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-6">
-          {avatarUrl ? (
-            <img
-              src={avatarUrl}
-              alt={artist.name}
-              className="h-36 w-36 shrink-0 rounded-full border-4 border-[#0B0F19] object-cover shadow-2xl md:h-44 md:w-44"
+          <div className="relative shrink-0">
+            <div
+              className="pointer-events-none absolute inset-[-18%] rounded-full"
+              style={{
+                background:
+                  'radial-gradient(circle, rgba(0, 212, 255, calc(0.18 + var(--led-kick, 0) * 0.45)) 0%, transparent 70%)',
+                transform: 'scale(calc(1 + var(--led-kick, 0) * 0.05))',
+                transition: 'transform 75ms linear',
+              }}
+              aria-hidden
             />
-          ) : (
-            <div className="flex h-36 w-36 shrink-0 items-center justify-center rounded-full border-4 border-[#0B0F19] bg-gray-800 shadow-2xl md:h-44 md:w-44">
-              <span className="text-gray-500">Sem foto</span>
-            </div>
-          )}
+            {avatarUrl ? (
+              <img
+                src={avatarUrl}
+                alt={artist.name}
+                className="relative z-10 h-36 w-36 rounded-full border-4 border-[#080f16] object-cover md:h-44 md:w-44"
+                style={{
+                  transform: 'scale(calc(1 + var(--led-kick, 0) * 0.03))',
+                  boxShadow:
+                    '0 0 32px rgba(0, 212, 255, calc(0.22 + var(--led-kick, 0) * 0.5)), 0 12px 40px rgba(0, 0, 0, 0.55)',
+                  transition: 'transform 75ms linear',
+                }}
+              />
+            ) : (
+              <div
+                className="relative z-10 flex h-36 w-36 items-center justify-center rounded-full border-4 border-[#080f16] bg-[#111827] md:h-44 md:w-44"
+                style={{
+                  transform: 'scale(calc(1 + var(--led-kick, 0) * 0.03))',
+                  boxShadow:
+                    '0 0 32px rgba(0, 212, 255, calc(0.22 + var(--led-kick, 0) * 0.5))',
+                  transition: 'transform 75ms linear',
+                }}
+              >
+                <span className="text-gray-500">Sem foto</span>
+              </div>
+            )}
+          </div>
 
           <div className="min-w-0 flex-1 pb-4 sm:pb-0">
             <div className="mb-2 flex items-center justify-center gap-2 sm:justify-start">
-              <span className="rounded-full border border-cyan-500/30 bg-[#111827]/80 px-3 py-1 text-xs font-bold uppercase tracking-wider text-cyan-400 backdrop-blur-sm">
+              <span className="rounded-full border border-[#00d4ff]/35 bg-[#0b1326]/80 px-3 py-1 text-xs font-bold uppercase tracking-wider text-[#00d4ff] backdrop-blur-sm">
                 Artista Verificado
               </span>
             </div>
 
-            <h1 className="mb-5 line-clamp-2 text-2xl font-bold tracking-tight text-white sm:text-4xl md:text-5xl">
+            <h1 className="mb-5 line-clamp-2 text-2xl font-bold tracking-tight text-[#F8FAFC] sm:text-4xl md:text-5xl">
               {artist.name}
             </h1>
 
@@ -338,7 +494,11 @@ export function Artist() {
                 onClick={handlePlayAll}
                 disabled={allTracks.length === 0}
                 aria-label="Tocar faixas em destaque"
-                className="flex h-14 w-14 items-center justify-center rounded-full bg-cyan-400 text-black shadow-[0_0_15px_rgba(0,229,255,0.4)] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+                className="flex h-14 w-14 items-center justify-center rounded-full bg-[#00d4ff] text-black transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+                style={{
+                  boxShadow:
+                    '0 0 22px rgba(0, 212, 255, calc(0.35 + var(--led-kick, 0) * 0.55)), 0 0 40px rgba(0, 212, 255, calc(0.12 + var(--led-mid, 0) * 0.35))',
+                }}
               >
                 <Play
                   className="ml-1 h-7 w-7 fill-current"
@@ -349,10 +509,10 @@ export function Artist() {
               <button
                 type="button"
                 onClick={handleToggleFollow}
-                className={`rounded-full border px-8 py-3 font-bold transition-colors ${
+                className={`rounded-full border px-8 py-3 font-bold backdrop-blur-md transition-colors ${
                   isFollowing
-                    ? 'border-cyan-400 bg-cyan-400/10 text-cyan-400'
-                    : 'border-gray-400 text-white hover:border-white hover:bg-white/10'
+                    ? 'border-[#00d4ff] bg-[#00d4ff]/10 text-[#00d4ff]'
+                    : 'border-white/25 bg-white/[0.03] text-white hover:border-white hover:bg-white/10'
                 }`}
               >
                 {isFollowing ? 'Seguindo' : 'Seguir'}
@@ -361,6 +521,18 @@ export function Artist() {
           </div>
         </div>
       </div>
+
+      {/* Linha LED horizonte — separa banner da lista */}
+      <div
+        className="relative h-[1px] w-full"
+        style={{
+          background:
+            'linear-gradient(90deg, transparent 0%, rgba(0, 212, 255, calc(0.25 + var(--led-mid, 0) * 0.65)) 50%, transparent 100%)',
+          boxShadow:
+            '0 0 12px rgba(0, 212, 255, calc(0.2 + var(--led-mid, 0) * 0.55))',
+        }}
+        aria-hidden
+      />
 
       {/* 2. GRID PRINCIPAL DE CONTEÚDO */}
       <div className="mx-auto max-w-[1600px] px-3 py-6 sm:px-6 md:px-8 md:py-8">
@@ -371,7 +543,7 @@ export function Artist() {
               ref={tracksSectionRef}
               className="mb-6 flex flex-wrap items-end justify-between gap-3 scroll-mt-4"
             >
-              <h2 className="text-2xl font-bold text-white">
+              <h2 className="text-2xl font-bold text-[#F8FAFC]">
                 Faixas em Destaque
               </h2>
               {loadedCount > 0 && (
@@ -500,7 +672,7 @@ export function Artist() {
             )}
 
             {/* 2. DISCOGRAFIA (ÁLBUNS E SINGLES) */}
-            <h2 className="mb-6 mt-16 text-2xl font-bold text-white">
+            <h2 className="mb-6 mt-16 text-2xl font-bold text-[#F8FAFC]">
               Discografia
             </h2>
             {artist.albums?.length > 0 ? (
@@ -509,14 +681,14 @@ export function Artist() {
                   <div
                     key={album.id}
                     onClick={() => navigate(`/album/${album.id}`)}
-                    className="group cursor-pointer rounded-xl border border-transparent bg-[#111827] p-4 transition-all hover:border-white/10 hover:bg-white/5"
+                    className="group cursor-pointer rounded-xl border border-white/5 bg-white/[0.025] p-4 transition-all duration-300 hover:border-cyan-400/30 hover:bg-cyan-500/[0.08]"
                   >
                     <div className="relative mb-4 overflow-hidden rounded-md shadow-lg">
                       {album.imageUrl ? (
                         <img
                           src={album.imageUrl}
                           alt={album.name}
-                          className="aspect-square w-full object-cover"
+                          className="aspect-square w-full object-cover transition-transform duration-500 group-hover:scale-105"
                         />
                       ) : (
                         <div className="flex aspect-square w-full items-center justify-center bg-white/5 text-xs text-gray-500">
@@ -525,7 +697,7 @@ export function Artist() {
                       )}
                       <button
                         type="button"
-                        className="absolute bottom-2 right-2 flex h-10 w-10 translate-y-4 items-center justify-center rounded-full bg-cyan-400 text-black opacity-0 shadow-lg shadow-cyan-400/50 transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                        className="absolute bottom-2 right-2 flex h-10 w-10 translate-y-4 items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-0 shadow-[0_0_18px_rgba(0,212,255,0.55)] transition-all group-hover:translate-y-0 group-hover:opacity-100"
                         aria-label={`Tocar ${album.name}`}
                       >
                         <Play
@@ -534,7 +706,7 @@ export function Artist() {
                         />
                       </button>
                     </div>
-                    <h3 className="truncate font-bold text-white transition-colors group-hover:text-cyan-400">
+                    <h3 className="truncate font-bold text-white transition-colors group-hover:text-[#00d4ff]">
                       {album.name}
                     </h3>
                     <p className="mt-1 text-sm capitalize text-gray-400">
@@ -550,7 +722,7 @@ export function Artist() {
           </div>
 
           <div className="space-y-8 lg:col-span-1">
-            <div className="rounded-2xl border border-white/5 bg-[#111827]/90 p-6">
+            <div className="rounded-2xl border border-white/5 bg-white/[0.025] p-6 backdrop-blur-md">
               <h3 className="mb-5 text-xs font-bold uppercase tracking-wider text-gray-400">
                 Resumo do Artista
               </h3>
@@ -598,9 +770,11 @@ export function Artist() {
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all duration-500"
+                    className="h-full rounded-full bg-gradient-to-r from-[#00d4ff] to-blue-500 transition-all duration-500"
                     style={{
                       width: `${Math.min(100, Math.max(0, artist.popularity ?? 0))}%`,
+                      boxShadow:
+                        '0 0 10px rgba(0, 212, 255, calc(0.25 + var(--led-mid, 0) * 0.45))',
                     }}
                   />
                 </div>
@@ -639,7 +813,7 @@ export function Artist() {
                   {artist.genres.slice(0, 6).map((genre) => (
                     <span
                       key={genre}
-                      className="rounded-full bg-cyan-500/10 px-2.5 py-0.5 text-xs text-cyan-400"
+                      className="rounded-full border border-[#00d4ff]/20 bg-[#00d4ff]/10 px-2.5 py-0.5 text-xs text-[#00d4ff]"
                     >
                       {genre}
                     </span>
@@ -648,7 +822,7 @@ export function Artist() {
               ) : null}
             </div>
 
-            <div className="rounded-xl border border-white/5 bg-[#111827] p-6">
+            <div className="rounded-xl border border-white/5 bg-white/[0.025] p-6 backdrop-blur-md">
               <h3 className="mb-4 text-xs font-bold uppercase tracking-wider text-gray-400">
                 Lançamentos Recentes
               </h3>
@@ -659,20 +833,20 @@ export function Artist() {
                     <div
                       key={album.id}
                       onClick={() => navigate(`/album/${album.id}`)}
-                      className="group min-w-0 cursor-pointer"
+                      className="group min-w-0 cursor-pointer rounded-lg border border-transparent p-1.5 transition-all hover:border-cyan-400/25 hover:bg-cyan-500/[0.06]"
                     >
                       {album.imageUrl ? (
                         <img
                           src={album.imageUrl}
                           alt={album.name}
-                          className="mb-2 aspect-square w-full rounded-md object-cover transition-opacity group-hover:opacity-80"
+                          className="mb-2 aspect-square w-full rounded-md object-cover transition-opacity group-hover:opacity-90"
                         />
                       ) : (
                         <div className="mb-2 flex aspect-square w-full items-center justify-center rounded-md bg-white/5 text-[10px] text-gray-500">
                           Sem capa
                         </div>
                       )}
-                      <p className="truncate text-sm font-medium text-white">
+                      <p className="truncate text-sm font-medium text-white transition-colors group-hover:text-[#00d4ff]">
                         {album.name}
                       </p>
                       <p className="text-xs text-gray-400">{album.year}</p>

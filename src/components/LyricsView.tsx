@@ -7,7 +7,13 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react'
 import { getPlayerAudioElement } from '../contexts/PlayerContext'
 import {
   buildExternalLyricsSearchUrl,
@@ -115,13 +121,42 @@ const LYRICS_SIDE_NOTES = [
 const SIDE_EQ_LEFT = [18, 28, 14, 32, 20, 26, 16]
 const SIDE_EQ_RIGHT = [22, 14, 30, 18, 28, 12, 24]
 
-function SoundWaveGlyph({ className }: { className?: string }) {
+/** Barras do equalizador central — busca de letra reativa ao ritmo. */
+const LYRICS_SEARCH_EQ_BARS = [
+  { h: 'h-4', delay: '0ms', duration: '0.78s' },
+  { h: 'h-7', delay: '70ms', duration: '0.86s' },
+  { h: 'h-10', delay: '130ms', duration: '0.72s' },
+  { h: 'h-14', delay: '40ms', duration: '0.92s' },
+  { h: 'h-9', delay: '150ms', duration: '0.8s' },
+  { h: 'h-6', delay: '90ms', duration: '0.84s' },
+  { h: 'h-4', delay: '180ms', duration: '0.74s' },
+] as const
+
+/** Skeleton de versos — larguras variadas, barra central destacada. */
+const LYRICS_SEARCH_SKELETON = [
+  { w: 'w-48', h: 'h-5', active: false },
+  { w: 'w-72', h: 'h-6', active: false },
+  { w: 'w-60', h: 'h-5', active: false },
+  { w: 'w-80', h: 'h-6', active: true },
+  { w: 'w-52', h: 'h-5', active: false },
+  { w: 'w-64', h: 'h-5', active: false },
+  { w: 'w-56', h: 'h-5', active: false },
+] as const
+
+function SoundWaveGlyph({
+  className,
+  style,
+}: {
+  className?: string
+  style?: CSSProperties
+}) {
   return (
     <svg
       viewBox="0 0 32 24"
       fill="none"
       aria-hidden
       className={className}
+      style={style}
     >
       <path
         d="M4 12c2-4 4-4 6 0s4 4 6 0 4-4 6 0 4 4 6 0"
@@ -143,29 +178,47 @@ function SoundWaveGlyph({ className }: { className?: string }) {
 function SideEqBars({
   heights,
   isPlaying,
+  isSearching = false,
   side,
 }: {
   heights: number[]
   isPlaying: boolean
+  isSearching?: boolean
   side: 'left' | 'right'
 }) {
+  const animate = isPlaying || isSearching
   return (
     <div
       className={`absolute top-1/2 hidden -translate-y-1/2 items-end gap-[3px] md:flex ${
         side === 'left' ? 'left-3 lg:left-5' : 'right-3 lg:right-5'
-      } ${isPlaying ? 'opacity-80' : 'opacity-30'}`}
+      } ${isSearching ? '' : isPlaying ? 'opacity-80' : 'opacity-30'}`}
+      style={
+        isSearching
+          ? {
+              opacity: 'calc(0.4 + var(--led-mid, 0.28) * 0.55)',
+              transform:
+                'translateY(-50%) scale(calc(0.96 + var(--led-mid, 0.25) * 0.1))',
+            }
+          : undefined
+      }
     >
       {heights.map((h, i) => (
         <span
           key={`${side}-${i}`}
           className={`w-[3px] rounded-full bg-[#00d4ff]/70 shadow-[0_0_10px_rgba(0,212,255,0.35)] ${
-            isPlaying ? 'azuri-wave-bar' : ''
+            animate
+              ? isSearching
+                ? 'azuri-lyrics-eq-bar'
+                : 'azuri-wave-bar'
+              : ''
           }`}
           style={{
             height: h,
-            animationDelay: isPlaying ? `${i * 0.11}s` : undefined,
-            animationDuration: isPlaying ? `${0.85 + (i % 3) * 0.12}s` : undefined,
-            transform: isPlaying ? undefined : 'scaleY(0.35)',
+            animationDelay: animate ? `${i * 0.11}s` : undefined,
+            animationDuration: animate
+              ? `${0.85 + (i % 3) * 0.12}s`
+              : undefined,
+            transform: animate ? undefined : 'scaleY(0.35)',
             transformOrigin: 'bottom',
           }}
         />
@@ -202,22 +255,40 @@ function ActiveLinePulseEq({ active }: { active: boolean }) {
 function LyricsAmbientLayer({
   coverUrl,
   isPlaying,
+  isSearching = false,
 }: {
   coverUrl?: string
   isPlaying: boolean
+  isSearching?: boolean
 }) {
+  const notesAlive = isPlaying || isSearching
+
   return (
     <div
       className="pointer-events-none absolute inset-0 overflow-hidden"
       aria-hidden="true"
     >
-      {/* Aura da capa */}
+      {/* Aura da capa — intensificada durante a busca */}
       {coverUrl ? (
         <div
           className={`absolute inset-0 scale-125 bg-cover bg-center blur-3xl transition-opacity duration-700 ${
-            isPlaying ? 'opacity-15' : 'opacity-10'
+            isSearching
+              ? isPlaying
+                ? 'opacity-28'
+                : 'opacity-20'
+              : isPlaying
+                ? 'opacity-15'
+                : 'opacity-10'
           }`}
-          style={{ backgroundImage: `url(${coverUrl})` }}
+          style={{
+            backgroundImage: `url(${coverUrl})`,
+            ...(isSearching
+              ? {
+                  filter:
+                    'blur(64px) brightness(calc(1.08 + var(--led-kick, 0.15) * 0.22))',
+                }
+              : undefined),
+          }}
         />
       ) : null}
 
@@ -233,8 +304,22 @@ function LyricsAmbientLayer({
       {/* Brilho ciano difuso central (baixo contraste) */}
       <div
         className={`absolute top-1/3 left-1/2 h-[55%] w-[70%] -translate-x-1/2 rounded-full bg-[radial-gradient(ellipse_at_center,rgba(0,212,255,0.12),transparent_68%)] blur-2xl transition-opacity duration-700 ${
-          isPlaying ? 'opacity-90' : 'opacity-45'
+          isSearching
+            ? 'opacity-100'
+            : isPlaying
+              ? 'opacity-90'
+              : 'opacity-45'
         }`}
+        style={
+          isSearching
+            ? {
+                opacity:
+                  'calc(0.7 + var(--led-kick, 0.2) * 0.35)',
+                transform:
+                  'translateX(-50%) scale(calc(1 + var(--led-kick, 0.15) * 0.06))',
+              }
+            : undefined
+        }
       />
 
       {/* Vinheta nas bordas */}
@@ -246,45 +331,206 @@ function LyricsAmbientLayer({
         }}
       />
 
-      {/* Símbolos musicais flutuantes — só laterais */}
+      {/* Símbolos musicais flutuantes — só laterais; durante busca seguem --led-mid */}
       {LYRICS_SIDE_NOTES.map((note, index) => (
         <span
           key={`${note.symbol}-${index}`}
-          className={`absolute select-none font-serif transition-opacity duration-500 ${note.className} ${
-            isPlaying
-              ? note.variant === 'a'
-                ? 'azuri-note-float-a opacity-100'
-                : 'azuri-note-float-b opacity-100'
-              : 'opacity-40'
-          }`}
-          style={{
-            animationDelay: note.delay,
-            animationDuration: isPlaying
-              ? note.variant === 'a'
-                ? '5.8s'
-                : '6.6s'
-              : undefined,
-          }}
+          className={`absolute select-none font-serif ${note.className}`}
+          style={
+            isSearching
+              ? {
+                  opacity: 'calc(0.42 + var(--led-mid, 0.25) * 0.58)',
+                  transform:
+                    'scale(calc(0.94 + var(--led-mid, 0.25) * 0.14))',
+                }
+              : undefined
+          }
         >
-          {note.symbol}
+          <span
+            className={`inline-block transition-opacity duration-500 ${
+              notesAlive
+                ? note.variant === 'a'
+                  ? 'azuri-note-float-a'
+                  : 'azuri-note-float-b'
+                : 'opacity-40'
+            }`}
+            style={{
+              animationDelay: note.delay,
+              animationDuration: notesAlive
+                ? note.variant === 'a'
+                  ? '5.8s'
+                  : '6.6s'
+                : undefined,
+            }}
+          >
+            {note.symbol}
+          </span>
         </span>
       ))}
 
       {/* Ondas sonoras SVG finas nas laterais */}
       <SoundWaveGlyph
         className={`absolute top-[30%] left-[3%] h-7 w-9 text-[#00d4ff]/20 transition-opacity duration-500 md:left-[4%] ${
-          isPlaying ? 'azuri-wave-pulse opacity-100' : 'opacity-30'
+          notesAlive ? 'azuri-wave-pulse' : 'opacity-30'
         }`}
+        style={
+          isSearching
+            ? {
+                opacity: 'calc(0.35 + var(--led-mid, 0.25) * 0.55)',
+              }
+            : notesAlive
+              ? { opacity: 1 }
+              : undefined
+        }
       />
       <SoundWaveGlyph
         className={`absolute right-[3%] bottom-[32%] h-7 w-9 text-[#00d4ff]/18 transition-opacity duration-500 md:right-[4%] ${
-          isPlaying ? 'azuri-wave-pulse opacity-100' : 'opacity-25'
+          notesAlive ? 'azuri-wave-pulse' : 'opacity-25'
         }`}
+        style={
+          isSearching
+            ? {
+                opacity: 'calc(0.3 + var(--led-mid, 0.25) * 0.5)',
+              }
+            : notesAlive
+              ? { opacity: 1 }
+              : undefined
+        }
       />
 
       {/* Barras equalizador — assinatura Azuri */}
-      <SideEqBars heights={SIDE_EQ_LEFT} isPlaying={isPlaying} side="left" />
-      <SideEqBars heights={SIDE_EQ_RIGHT} isPlaying={isPlaying} side="right" />
+      <SideEqBars
+        heights={SIDE_EQ_LEFT}
+        isPlaying={isPlaying}
+        isSearching={isSearching}
+        side="left"
+      />
+      <SideEqBars
+        heights={SIDE_EQ_RIGHT}
+        isPlaying={isPlaying}
+        isSearching={isSearching}
+        side="right"
+      />
+    </div>
+  )
+}
+
+/** Loader reativo — equalizador + sonar + skeleton de versos (modal e Clipe + Letra). */
+function LyricsSearchLoader() {
+  return (
+    <div
+      className="relative mx-auto flex min-h-[52vh] w-full max-w-3xl flex-col items-center justify-center px-2"
+      role="status"
+      aria-live="polite"
+      aria-label="A procurar letra"
+    >
+      {/* Skeleton de versos sincronizados ao fundo */}
+      <div
+        className="pointer-events-none absolute inset-x-0 top-1/2 flex -translate-y-1/2 flex-col items-center gap-4 opacity-90 sm:gap-5"
+        aria-hidden
+        style={{
+          maskImage:
+            'linear-gradient(to bottom, transparent 0%, black 18%, black 82%, transparent 100%)',
+          WebkitMaskImage:
+            'linear-gradient(to bottom, transparent 0%, black 18%, black 82%, transparent 100%)',
+        }}
+      >
+        {LYRICS_SEARCH_SKELETON.map((line, index) => (
+          <div
+            key={index}
+            className={`flex items-center gap-2.5 sm:gap-3 ${line.w}`}
+          >
+            {line.active ? (
+              <span
+                className="mt-0.5 flex h-5 w-3.5 shrink-0 items-end justify-center gap-[2px]"
+                aria-hidden
+              >
+                {[0.45, 1, 0.65].map((scale, i) => (
+                  <span
+                    key={i}
+                    className="azuri-lyrics-eq-bar w-[2px] rounded-full bg-[#00d4ff]"
+                    style={{
+                      height: `${10 * scale}px`,
+                      animationDelay: `${i * 0.14}s`,
+                      animationDuration: `${0.75 + i * 0.08}s`,
+                    }}
+                  />
+                ))}
+              </span>
+            ) : (
+              <span className="w-3.5 shrink-0" aria-hidden />
+            )}
+            <div
+              className={`${line.h} flex-1 rounded-full ${
+                line.active
+                  ? 'bg-cyan-400/20 shadow-[0_0_24px_rgba(0,212,255,0.25)]'
+                  : 'bg-white/[0.07]'
+              }`}
+              style={
+                line.active
+                  ? {
+                      opacity:
+                        'calc(0.75 + var(--led-mid, 0.25) * 0.35)',
+                    }
+                  : {
+                      opacity:
+                        'calc(0.35 + var(--led-high, 0.15) * 0.25)',
+                    }
+              }
+            />
+          </div>
+        ))}
+      </div>
+
+      {/* Indicador central — equalizador + sonar Azuri AI */}
+      <div className="relative z-10 flex flex-col items-center">
+        <div
+          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+          aria-hidden
+        >
+          <div className="azuri-sonar-ring absolute left-1/2 top-1/2 h-36 w-36 -translate-x-1/2 -translate-y-1/2 rounded-full border border-cyan-400/25 sm:h-40 sm:w-40" />
+          <div className="azuri-sonar-ring-delay absolute left-1/2 top-1/2 h-52 w-52 -translate-x-1/2 -translate-y-1/2 rounded-full border border-cyan-400/25 sm:h-56 sm:w-56" />
+          <div
+            className="azuri-aura-breath absolute left-1/2 top-1/2 h-64 w-64 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00d4ff]/10 blur-2xl sm:h-72 sm:w-72"
+            style={{
+              opacity:
+                'calc(0.35 + var(--led-kick, 0.2) * 0.45)',
+            }}
+          />
+        </div>
+
+        <div
+          className="relative flex h-14 items-end justify-center gap-1.5 sm:h-16 sm:gap-2"
+          aria-hidden
+        >
+          {LYRICS_SEARCH_EQ_BARS.map((bar, i) => (
+            <span
+              key={i}
+              className={`azuri-lyrics-eq-bar w-1.5 rounded-full bg-[#00d4ff] sm:w-2 ${bar.h}`}
+              style={{
+                animationDelay: bar.delay,
+                animationDuration: bar.duration,
+              }}
+            />
+          ))}
+        </div>
+
+        <div className="relative z-10 mt-7 inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-[#07131c]/80 px-4 py-1.5 shadow-[0_0_24px_rgba(0,212,255,0.12)] backdrop-blur-md">
+          <Sparkles
+            className="size-3.5 shrink-0 text-[#00d4ff]"
+            strokeWidth={ICON_STROKE}
+            aria-hidden
+            style={{
+              opacity: 'calc(0.7 + var(--led-high, 0.2) * 0.3)',
+              filter:
+                'drop-shadow(0 0 6px rgba(0, 212, 255, calc(0.35 + var(--led-mid, 0.25) * 0.45)))',
+            }}
+          />
+          <span className="azuri-lyrics-shimmer text-sm font-medium tracking-wide">
+            A procurar letra...
+          </span>
+        </div>
+      </div>
     </div>
   )
 }
@@ -1335,7 +1581,11 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       }
     >
       {!embedded && (
-        <LyricsAmbientLayer coverUrl={coverUrl} isPlaying={isPlaying} />
+        <LyricsAmbientLayer
+          coverUrl={coverUrl}
+          isPlaying={isPlaying}
+          isSearching={loading}
+        />
       )}
 
       {/* Cabeçalho fixo — nunca rola com as letras */}
@@ -1512,9 +1762,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
           </p>
         )}
 
-        {currentTrack && loading && (
-          <p className="text-center text-lg text-cyan-400">A procurar letra…</p>
-        )}
+        {currentTrack && loading && <LyricsSearchLoader />}
 
         {currentTrack && !loading && hasSyncedVerses && (
           <div className="mx-auto max-w-3xl space-y-5 pb-4 sm:space-y-6">

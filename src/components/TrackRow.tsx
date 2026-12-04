@@ -106,6 +106,7 @@ export function TrackRow({
   const playNext = usePlayerStore((s) => s.playNext)
   const startTrackStation = usePlayerStore((s) => s.startTrackStation)
   const currentTrack = usePlayerStore((s) => s.currentTrack)
+  const isPlaying = usePlayerStore((s) => s.isPlaying)
   const progress = usePlayerStore((s) => s.progress)
 
   const [liked, setLiked] = useState(() => isTrackLiked(track.id))
@@ -121,6 +122,7 @@ export function TrackRow({
   const menuRef = useRef<HTMLDivElement>(null)
 
   const isCurrent = currentTrack?.id === track.id
+  const isNowPlaying = isCurrent && isPlaying
   const isCompact = variant === 'compact'
   const coverUrl = track.album?.images?.[0]?.url
   const artistsLabel =
@@ -260,12 +262,12 @@ export function TrackRow({
       tabIndex={0}
       onClick={onPlay}
       onKeyDown={handleRowKeyDown}
-      className={`group flex cursor-pointer flex-col rounded-xl border transition-colors ${
+      className={`group flex cursor-pointer flex-col rounded-xl border transition-all duration-300 ${
         isCompact ? 'gap-0 px-3 py-2.5 sm:px-6' : 'px-3 py-3 sm:px-6 sm:py-4'
       } ${
         isCurrent
-          ? 'border-cyan-500/20 bg-[#111827]'
-          : 'border-transparent bg-transparent hover:border-white/5 hover:bg-[#111827]'
+          ? 'border-cyan-400/35 bg-cyan-500/[0.07] shadow-[0_0_24px_rgba(0,212,255,0.08)]'
+          : 'border-white/5 bg-white/[0.025] hover:border-cyan-400/30 hover:bg-cyan-500/[0.08]'
       }`}
     >
       {/* LINHA SUPERIOR */}
@@ -273,29 +275,52 @@ export function TrackRow({
         className={`flex ${isCompact ? 'items-center gap-3' : 'items-start gap-3 sm:gap-4'}`}
       >
         <div className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
-          <span
-            className={`absolute font-mono transition-opacity group-hover:opacity-0 ${
-              isCompact ? 'text-sm' : ''
-            } ${isCurrent ? 'text-cyan-400' : 'text-gray-500'}`}
-          >
-            {index + 1}
-          </span>
-          <button
-            type="button"
-            className={`relative z-10 flex items-center justify-center rounded-full bg-cyan-400 text-black opacity-0 transition-opacity group-hover:opacity-100 ${
-              isCompact ? 'h-7 w-7' : 'h-8 w-8 sm:h-9 sm:w-9'
-            }`}
-            onClick={(event) => {
-              event.stopPropagation()
-              onPlay()
-            }}
-            aria-label={`Tocar ${track.name}`}
-          >
-            <Play
-              className={`ml-0.5 fill-current ${isCompact ? 'h-3.5 w-3.5' : 'h-4 w-4'}`}
-              strokeWidth={ICON_STROKE}
-            />
-          </button>
+          {isNowPlaying ? (
+            <div
+              className="flex h-4 items-end gap-[3px]"
+              aria-hidden
+              title="Tocando agora"
+            >
+              {[0, 1, 2].map((i) => (
+                <span
+                  key={i}
+                  className="azuri-now-playing-bar w-[3px] rounded-full bg-[#00d4ff]"
+                  style={{
+                    height: i === 1 ? 14 : 10,
+                    animationDelay: `${i * 0.14}s`,
+                    boxShadow:
+                      '0 0 8px rgba(0, 212, 255, calc(0.35 + var(--led-mid, 0) * 0.55))',
+                  }}
+                />
+              ))}
+            </div>
+          ) : (
+            <>
+              <span
+                className={`absolute font-mono transition-opacity group-hover:opacity-0 ${
+                  isCompact ? 'text-sm' : ''
+                } ${isCurrent ? 'text-[#00d4ff]' : 'text-gray-500'}`}
+              >
+                {index + 1}
+              </span>
+              <button
+                type="button"
+                className={`relative z-10 flex items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-0 transition-opacity group-hover:opacity-100 ${
+                  isCompact ? 'h-7 w-7' : 'h-8 w-8 sm:h-9 sm:w-9'
+                }`}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onPlay()
+                }}
+                aria-label={`Tocar ${track.name}`}
+              >
+                <Play
+                  className={`ml-0.5 fill-current ${isCompact ? 'h-3.5 w-3.5' : 'h-4 w-4'}`}
+                  strokeWidth={ICON_STROKE}
+                />
+              </button>
+            </>
+          )}
         </div>
 
         {!isCompact &&
@@ -319,9 +344,9 @@ export function TrackRow({
           >
             <div className="min-w-0 flex-1 truncate">
               <span
-                className={`block truncate font-medium transition-colors group-hover:text-cyan-400 ${
+                className={`block truncate font-medium transition-colors group-hover:text-[#00d4ff] ${
                   isCompact ? 'text-sm' : 'text-base'
-                } ${isCurrent ? 'text-cyan-400' : 'text-white'}`}
+                } ${isCurrent ? 'text-[#00d4ff]' : 'text-white'}`}
               >
                 {track.name}
               </span>

@@ -306,6 +306,11 @@ export function applyRemoteProfile(input: {
   return { ...next }
 }
 
+/**
+ * Encerra a sessão local do perfil.
+ * NÃO usa localStorage.clear() — preserva chaves do player
+ * (`azuri_player_prefs_global`, `azuri_player_prefs_*`, volume legado, etc.).
+ */
 export function clearAuthenticatedSession(): UserProfile {
   const next: UserProfile = {
     ...DEFAULT_PROFILE,

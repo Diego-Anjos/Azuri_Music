@@ -190,6 +190,44 @@ async function findFollowedRow(
 }
 
 /**
+ * Busca TODOS os followed_artists remotos (Appwrite default = 25 sem Query.limit).
+ * Usa Query.limit(100) + cursorAfter até esgotar o resultado.
+ */
+async function fetchAllFollowedRows(userId: string): Promise<FollowedArtistRow[]> {
+  const all: FollowedArtistRow[] = []
+  let cursor: string | undefined
+  const pageSize = FOLLOWED_ARTISTS_REMOTE_LIMIT
+  const maxRows = 5000
+
+  while (all.length < maxRows) {
+    const queries = [
+      Query.equal('user_id', userId),
+      Query.orderDesc('followed_at'),
+      Query.limit(pageSize),
+    ]
+    if (cursor) queries.push(Query.cursorAfter(cursor))
+
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: FOLLOWED_ARTISTS_TABLE_ID,
+      queries,
+    })
+
+    const rows = result.rows as unknown as FollowedArtistRow[]
+    if (rows.length === 0) break
+
+    all.push(...rows)
+    if (rows.length < pageSize) break
+
+    const lastId = rows[rows.length - 1]?.$id
+    if (!lastId || lastId === cursor) break
+    cursor = lastId
+  }
+
+  return all
+}
+
+/**
  * Busca followed_artists remotos, mescla com cache local e atualiza a UI.
  */
 export async function syncFollowedArtistsFromRemote(
@@ -202,17 +240,8 @@ export async function syncFollowedArtistsFromRemote(
   if (!canUseRemoteFollowedArtists()) return local
 
   try {
-    const result = await tablesDB.listRows({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: FOLLOWED_ARTISTS_TABLE_ID,
-      queries: [
-        Query.equal('user_id', id),
-        Query.orderDesc('followed_at'),
-        Query.limit(FOLLOWED_ARTISTS_REMOTE_LIMIT),
-      ],
-    })
-
-    const remote = (result.rows as unknown as FollowedArtistRow[])
+    const rows = await fetchAllFollowedRows(id)
+    const remote = rows
       .map(rowToFollowingArtist)
       .filter((item): item is FollowingArtist => item != null)
 

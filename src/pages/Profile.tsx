@@ -26,6 +26,7 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Pagination, getPageSlice } from '../components/Pagination'
 import { PlaylistCover } from '../components/PlaylistCover'
 import {
   getUserReleases,
@@ -36,6 +37,11 @@ import {
 } from '../services/creatorService'
 import { useAuth } from '../contexts/AuthContext'
 import { getAppwriteErrorMessage } from '../lib/appwrite'
+import type {
+  FollowingArtist,
+  LikedTrackEntry,
+  UserPlaylist,
+} from '../services/libraryStorage'
 import {
   getAccountIntentLabel,
   getProfileStats,
@@ -48,6 +54,17 @@ import { usePlayerStore, type PlayerTrack } from '../store/usePlayerStore'
 import { showToast } from '../components/AzuriToast'
 
 const ICON_STROKE = 1.5
+
+/** Listas de faixas (Curtidas / Lançamentos). */
+const TRACK_PAGE_SIZE = 10
+/** Grades de cards (Playlists / Seguindo) — múltiplo do grid. */
+const GRID_PAGE_SIZE = 12
+
+/** Prévias da Visão Geral (sem paginação). */
+const OVERVIEW_RELEASES_PREVIEW = 3
+const OVERVIEW_PLAYLISTS_PREVIEW = 4
+const OVERVIEW_LIKED_PREVIEW = 5
+const OVERVIEW_FOLLOWING_PREVIEW = 6
 
 type ProfileTab =
   | 'overview'
@@ -69,6 +86,7 @@ export function Profile() {
   const [searchParams, setSearchParams] = useSearchParams()
   const playTrack = usePlayerStore((state) => state.playTrack)
   const { profile: authProfile } = useAuth()
+  const tabsBarRef = useRef<HTMLDivElement | null>(null)
 
   const [profile, setProfile] = useState<UserProfile>(
     () => authProfile ?? getUserProfile(),
@@ -76,6 +94,7 @@ export function Profile() {
   const [stats, setStats] = useState<UserProfileStats>(() => getProfileStats())
   const [releases, setReleases] = useState<UserRelease[]>(() => getUserReleases())
   const [activeTab, setActiveTab] = useState<ProfileTab>('overview')
+  const [currentPage, setCurrentPage] = useState(1)
   const [editOpen, setEditOpen] = useState(false)
 
   useEffect(() => {
@@ -94,6 +113,68 @@ export function Profile() {
       setReleases(getUserReleases())
     })
   }, [])
+
+  /** Ao trocar de aba, sempre volta para a página 1. */
+  useEffect(() => {
+    setCurrentPage(1)
+  }, [activeTab])
+
+  /** Se a última página ficar vazia (descurtir / deixar de seguir), recua. */
+  useEffect(() => {
+    if (activeTab === 'overview') return
+
+    const totalItems =
+      activeTab === 'releases'
+        ? releases.length
+        : activeTab === 'playlists'
+          ? stats.playlists.length
+          : activeTab === 'liked'
+            ? stats.likedTracks.length
+            : stats.following.length
+
+    const pageSize =
+      activeTab === 'playlists' || activeTab === 'following'
+        ? GRID_PAGE_SIZE
+        : TRACK_PAGE_SIZE
+
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize))
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages)
+    }
+  }, [
+    activeTab,
+    currentPage,
+    releases.length,
+    stats.playlists.length,
+    stats.likedTracks.length,
+    stats.following.length,
+  ])
+
+  const releasesPage = getPageSlice(releases, currentPage, TRACK_PAGE_SIZE)
+  const playlistsPage = getPageSlice(
+    stats.playlists,
+    currentPage,
+    GRID_PAGE_SIZE,
+  )
+  const likedPage = getPageSlice(
+    stats.likedTracks,
+    currentPage,
+    TRACK_PAGE_SIZE,
+  )
+  const followingPage = getPageSlice(
+    stats.following,
+    currentPage,
+    GRID_PAGE_SIZE,
+  )
+
+  function selectTab(tab: ProfileTab) {
+    setActiveTab(tab)
+  }
+
+  function handlePageChange(page: number) {
+    setCurrentPage(page)
+    tabsBarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   function playReleaseTrack(release: UserRelease, trackId: string) {
     const queue: PlayerTrack[] = release.tracks.map((track) =>
@@ -124,7 +205,7 @@ export function Profile() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[#070d14] pb-32">
+    <div className="min-h-0 flex-1 overflow-y-auto bg-[#070d14] pb-28">
       <div className="relative h-72 w-full overflow-hidden bg-[#070d14] pt-2 md:h-80 md:pt-4">
         {profile.bannerUrl ? (
           <img
@@ -199,14 +280,17 @@ export function Profile() {
           <StatCard label="Seguidores" value={stats.followersCount} />
         </section>
 
-        <div className="no-scrollbar flex flex-nowrap gap-2 overflow-x-auto border-b border-white/10 pb-1">
+        <div
+          ref={tabsBarRef}
+          className="no-scrollbar flex flex-nowrap gap-2 overflow-x-auto border-b border-white/10 pb-1 scroll-mt-4"
+        >
           {TABS.map((tab) => {
             const isActive = activeTab === tab.id
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => selectTab(tab.id)}
                 className={`shrink-0 rounded-full px-4 py-2 text-sm font-medium transition-colors ${
                   isActive
                     ? 'bg-cyan-400 font-bold text-[#0B0F19]'
@@ -219,286 +303,264 @@ export function Profile() {
           })}
         </div>
 
-        {(activeTab === 'overview' || activeTab === 'releases') && (
+        {/* ——— Visão Geral: prévias limitadas + Ver tudo (sem paginação) ——— */}
+        {activeTab === 'overview' && (
+          <>
+            <section>
+              <div className="mb-4 flex items-end justify-between gap-3">
+                <h2 className="text-xl font-bold text-white">Lançamentos</h2>
+                {releases.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => selectTab('releases')}
+                    className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
+                  >
+                    Ver tudo
+                  </button>
+                )}
+              </div>
+
+              {releases.length === 0 ? null : (
+                <div className="space-y-4">
+                  {releases.slice(0, OVERVIEW_RELEASES_PREVIEW).map((release) => (
+                    <ReleaseCard
+                      key={release.id}
+                      release={release}
+                      onPlayTrack={playReleaseTrack}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section>
+              <div className="mb-4 flex items-end justify-between gap-3">
+                <h2 className="text-xl font-bold text-white">Playlists</h2>
+                {stats.playlists.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => selectTab('playlists')}
+                    className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
+                  >
+                    Ver tudo
+                  </button>
+                )}
+              </div>
+
+              {stats.playlists.length === 0 ? (
+                <EmptyState message="Você ainda não criou playlists." />
+              ) : (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4">
+                  {stats.playlists
+                    .slice(0, OVERVIEW_PLAYLISTS_PREVIEW)
+                    .map((playlist) => (
+                      <PlaylistCardLink key={playlist.id} playlist={playlist} />
+                    ))}
+                </div>
+              )}
+            </section>
+
+            <section>
+              <div className="mb-4 flex items-end justify-between gap-3">
+                <h2 className="text-xl font-bold text-white">Curtidas</h2>
+                {stats.likedTracks.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => selectTab('liked')}
+                    className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
+                  >
+                    Ver tudo
+                  </button>
+                )}
+              </div>
+
+              {stats.likedTracks.length === 0 ? (
+                <EmptyState message="Nenhuma música curtida ainda." />
+              ) : (
+                <ul className="space-y-1">
+                  {stats.likedTracks
+                    .slice(0, OVERVIEW_LIKED_PREVIEW)
+                    .map((track, index) => (
+                      <LikedTrackRow
+                        key={track.id}
+                        track={track}
+                        index={index}
+                        onPlay={() =>
+                          void playTrack(
+                            track,
+                            stats.likedTracks,
+                          )
+                        }
+                      />
+                    ))}
+                </ul>
+              )}
+            </section>
+
+            <section>
+              <div className="mb-4 flex items-end justify-between gap-3">
+                <h2 className="text-xl font-bold text-white">Seguindo</h2>
+                {stats.following.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => selectTab('following')}
+                    className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
+                  >
+                    Ver tudo
+                  </button>
+                )}
+              </div>
+
+              {stats.following.length === 0 ? (
+                <EmptyState message="Você ainda não segue nenhum artista." />
+              ) : (
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                  {stats.following
+                    .slice(0, OVERVIEW_FOLLOWING_PREVIEW)
+                    .map((artist) => (
+                      <FollowingArtistCard
+                        key={artist.id}
+                        artist={artist}
+                        onOpen={() =>
+                          navigate(`/artist/${artist.id}`, {
+                            state: { artistName: artist.name },
+                          })
+                        }
+                      />
+                    ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ——— Lançamentos (paginado) ——— */}
+        {activeTab === 'releases' && (
           <section>
             <div className="mb-4 flex items-end justify-between gap-3">
               <h2 className="text-xl font-bold text-white">Lançamentos</h2>
-              {activeTab === 'overview' && releases.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('releases')}
-                  className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
-                >
-                  Ver todos
-                </button>
-              )}
             </div>
 
             {releases.length === 0 ? (
-              activeTab === 'releases' ? (
-                <EmptyState message="Nenhum lançamento publicado ainda. Use Upload no topo." />
-              ) : null
+              <EmptyState message="Nenhum lançamento publicado ainda. Use Upload no topo." />
             ) : (
-              <div className="space-y-4">
-                {(activeTab === 'overview' ? releases.slice(0, 3) : releases).map(
-                  (release) => (
-                    <article
+              <>
+                <div className="space-y-4">
+                  {releasesPage.pageItems.map((release) => (
+                    <ReleaseCard
                       key={release.id}
-                      className="rounded-2xl border border-white/10 bg-gradient-to-r from-[#111827] via-[#131C2E] to-cyan-950/20 p-4"
-                    >
-                      <div className="flex flex-col gap-4 sm:flex-row">
-                        <img
-                          src={release.coverUrl}
-                          alt={release.title}
-                          className="h-28 w-28 shrink-0 rounded-xl object-cover shadow-lg"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="mb-1 flex flex-wrap items-center gap-2">
-                            <span className="rounded-full bg-cyan-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-cyan-300">
-                              {release.type}
-                            </span>
-                            <span className="text-xs text-[#94A3B8]">
-                              {release.releaseDate}
-                            </span>
-                          </div>
-                          <h3 className="truncate text-lg font-bold text-white">
-                            {release.title}
-                          </h3>
-                          <p className="truncate text-sm text-[#94A3B8]">
-                            {release.artistName}
-                            {release.genre ? ` · ${release.genre}` : ''}
-                          </p>
-
-                          <ul className="mt-3 space-y-1">
-                            {release.tracks.map((track) => (
-                              <li key={track.id}>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    playReleaseTrack(release, track.id)
-                                  }
-                                  className="group flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/5"
-                                >
-                                  <span className="w-5 text-center text-xs text-[#94A3B8] group-hover:hidden">
-                                    {track.trackNumber}
-                                  </span>
-                                  <span className="hidden w-5 items-center justify-center text-cyan-400 group-hover:flex">
-                                    <Play
-                                      className="h-3.5 w-3.5 translate-x-px"
-                                      strokeWidth={ICON_STROKE}
-                                      fill="currentColor"
-                                    />
-                                  </span>
-                                  <div className="min-w-0 flex-1">
-                                    <p className="truncate text-sm font-medium text-white">
-                                      {track.title}
-                                      {track.featArtists
-                                        ? ` (feat. ${track.featArtists})`
-                                        : ''}
-                                    </p>
-                                  </div>
-                                  <span className="shrink-0 text-xs tabular-nums text-[#94A3B8]">
-                                    {track.durationMs > 0
-                                      ? `${Math.floor(track.durationMs / 60000)}:${String(
-                                          Math.floor((track.durationMs / 1000) % 60),
-                                        ).padStart(2, '0')}`
-                                      : '—'}
-                                  </span>
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      </div>
-                    </article>
-                  ),
-                )}
-              </div>
+                      release={release}
+                      onPlayTrack={playReleaseTrack}
+                    />
+                  ))}
+                </div>
+                <Pagination
+                  currentPage={releasesPage.safePage}
+                  totalItems={releases.length}
+                  pageSize={TRACK_PAGE_SIZE}
+                  onPageChange={handlePageChange}
+                  itemLabel="lançamentos"
+                />
+              </>
             )}
           </section>
         )}
 
-        {(activeTab === 'overview' || activeTab === 'playlists') && (
+        {/* ——— Playlists (grade paginada) ——— */}
+        {activeTab === 'playlists' && (
           <section>
             <div className="mb-4 flex items-end justify-between gap-3">
               <h2 className="text-xl font-bold text-white">Playlists</h2>
-              {activeTab === 'overview' && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('playlists')}
-                  className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
-                >
-                  Ver todas
-                </button>
-              )}
             </div>
 
             {stats.playlists.length === 0 ? (
               <EmptyState message="Você ainda não criou playlists." />
             ) : (
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {(activeTab === 'overview'
-                  ? stats.playlists.slice(0, 5)
-                  : stats.playlists
-                ).map((playlist) => (
-                  <Link
-                    key={playlist.id}
-                    to={`/playlist/${playlist.id}`}
-                    className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10"
-                  >
-                    <PlaylistCover
-                      coverUrl={playlist.coverUrl}
-                      alt={playlist.name}
-                      className="relative mb-3 aspect-square rounded-lg"
-                      imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                    />
-                    <h3 className="truncate text-sm font-semibold text-white">
-                      {playlist.name}
-                    </h3>
-                    <p className="mt-1 text-xs text-[#94A3B8]">
-                      {playlist.tracks.length}{' '}
-                      {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
-                    </p>
-                  </Link>
-                ))}
-              </div>
+              <>
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-6">
+                  {playlistsPage.pageItems.map((playlist) => (
+                    <PlaylistCardLink key={playlist.id} playlist={playlist} />
+                  ))}
+                </div>
+                <Pagination
+                  currentPage={playlistsPage.safePage}
+                  totalItems={stats.playlists.length}
+                  pageSize={GRID_PAGE_SIZE}
+                  onPageChange={handlePageChange}
+                  itemLabel="playlists"
+                />
+              </>
             )}
           </section>
         )}
 
-        {(activeTab === 'overview' || activeTab === 'liked') && (
+        {/* ——— Curtidas (lista paginada, numeração contínua) ——— */}
+        {activeTab === 'liked' && (
           <section>
             <div className="mb-4 flex items-end justify-between gap-3">
               <h2 className="text-xl font-bold text-white">Curtidas</h2>
-              {activeTab === 'overview' && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('liked')}
-                  className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
-                >
-                  Ver todas
-                </button>
-              )}
             </div>
 
             {stats.likedTracks.length === 0 ? (
               <EmptyState message="Nenhuma música curtida ainda." />
             ) : (
-              <ul className="space-y-1">
-                {(activeTab === 'overview'
-                  ? stats.likedTracks.slice(0, 5)
-                  : stats.likedTracks
-                ).map((track, index) => {
-                  const cover = track.album?.images?.[0]?.url
-                  const artistLabel =
-                    track.artists.map((a) => a.name).join(', ') || 'Artista'
-
-                  return (
-                    <li key={track.id}>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void playTrack(
-                            track,
-                            activeTab === 'overview'
-                              ? stats.likedTracks.slice(0, 5)
-                              : stats.likedTracks,
-                          )
-                        }
-                        className="group flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-white/5"
-                      >
-                        <span className="w-6 text-center text-sm text-[#94A3B8] group-hover:hidden">
-                          {index + 1}
-                        </span>
-                        <span className="hidden w-6 items-center justify-center text-cyan-400 group-hover:flex">
-                          <Play
-                            className="h-4 w-4 translate-x-px"
-                            strokeWidth={ICON_STROKE}
-                            fill="currentColor"
-                          />
-                        </span>
-                        {cover ? (
-                          <img
-                            src={cover}
-                            alt=""
-                            className="h-10 w-10 rounded-md object-cover"
-                          />
-                        ) : (
-                          <div className="h-10 w-10 rounded-md bg-[#111827]" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-medium text-white">
-                            {track.name}
-                          </p>
-                          <p className="truncate text-xs text-[#94A3B8]">
-                            {artistLabel}
-                          </p>
-                        </div>
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
+              <>
+                <ul className="space-y-1">
+                  {likedPage.pageItems.map((track, index) => (
+                    <LikedTrackRow
+                      key={track.id}
+                      track={track}
+                      index={likedPage.startIndex + index}
+                      onPlay={() =>
+                        void playTrack(track, stats.likedTracks)
+                      }
+                    />
+                  ))}
+                </ul>
+                <Pagination
+                  currentPage={likedPage.safePage}
+                  totalItems={stats.likedTracks.length}
+                  pageSize={TRACK_PAGE_SIZE}
+                  onPageChange={handlePageChange}
+                  itemLabel="músicas"
+                />
+              </>
             )}
           </section>
         )}
 
-        {(activeTab === 'overview' || activeTab === 'following') && (
+        {/* ——— Seguindo (grade paginada) ——— */}
+        {activeTab === 'following' && (
           <section>
             <div className="mb-4 flex items-end justify-between gap-3">
               <h2 className="text-xl font-bold text-white">Seguindo</h2>
-              {activeTab === 'overview' && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('following')}
-                  className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8] hover:text-cyan-400"
-                >
-                  Ver todos
-                </button>
-              )}
             </div>
 
             {stats.following.length === 0 ? (
               <EmptyState message="Você ainda não segue nenhum artista." />
             ) : (
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {(activeTab === 'overview'
-                  ? stats.following.slice(0, 5)
-                  : stats.following
-                ).map((artist) => (
-                  <button
-                    key={artist.id}
-                    type="button"
-                    onClick={() =>
-                      navigate(`/artist/${artist.id}`, {
-                        state: { artistName: artist.name },
-                      })
-                    }
-                    className="group flex flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-4 text-center transition-all hover:border-cyan-400/40 hover:bg-[#1E293B]/90"
-                  >
-                    {artist.imageUrl ? (
-                      <img
-                        src={artist.imageUrl}
-                        alt={artist.name}
-                        className="mb-3 h-24 w-24 rounded-full object-cover shadow-xl transition-transform group-hover:scale-105"
-                      />
-                    ) : (
-                      <div className="mb-3 flex h-24 w-24 items-center justify-center rounded-full bg-[#0B0F19] shadow-xl">
-                        <User
-                          className="h-8 w-8 text-[#94A3B8]"
-                          strokeWidth={ICON_STROKE}
-                        />
-                      </div>
-                    )}
-                    <h3 className="w-full truncate text-sm font-bold text-white group-hover:text-cyan-400">
-                      {artist.name}
-                    </h3>
-                    <span className="mt-1 text-[10px] uppercase tracking-wide text-cyan-400/80">
-                      Artista
-                    </span>
-                  </button>
-                ))}
-              </div>
+              <>
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-6">
+                  {followingPage.pageItems.map((artist) => (
+                    <FollowingArtistCard
+                      key={artist.id}
+                      artist={artist}
+                      onOpen={() =>
+                        navigate(`/artist/${artist.id}`, {
+                          state: { artistName: artist.name },
+                        })
+                      }
+                    />
+                  ))}
+                </div>
+                <Pagination
+                  currentPage={followingPage.safePage}
+                  totalItems={stats.following.length}
+                  pageSize={GRID_PAGE_SIZE}
+                  onPageChange={handlePageChange}
+                  itemLabel="artistas"
+                />
+              </>
             )}
           </section>
         )}
@@ -544,6 +606,182 @@ function EmptyState({ message }: { message: string }) {
     <p className="rounded-xl border border-dashed border-white/10 bg-white/[0.02] px-4 py-8 text-center text-sm text-[#94A3B8]">
       {message}
     </p>
+  )
+}
+
+function ReleaseCard({
+  release,
+  onPlayTrack,
+}: {
+  release: UserRelease
+  onPlayTrack: (release: UserRelease, trackId: string) => void
+}) {
+  return (
+    <article className="rounded-2xl border border-white/10 bg-gradient-to-r from-[#111827] via-[#131C2E] to-cyan-950/20 p-4">
+      <div className="flex flex-col gap-4 sm:flex-row">
+        <img
+          src={release.coverUrl}
+          alt={release.title}
+          className="h-28 w-28 shrink-0 rounded-xl object-cover shadow-lg"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-cyan-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-cyan-300">
+              {release.type}
+            </span>
+            <span className="text-xs text-[#94A3B8]">{release.releaseDate}</span>
+          </div>
+          <h3 className="truncate text-lg font-bold text-white">
+            {release.title}
+          </h3>
+          <p className="truncate text-sm text-[#94A3B8]">
+            {release.artistName}
+            {release.genre ? ` · ${release.genre}` : ''}
+          </p>
+
+          <ul className="mt-3 space-y-1">
+            {release.tracks.map((track) => (
+              <li key={track.id}>
+                <button
+                  type="button"
+                  onClick={() => onPlayTrack(release, track.id)}
+                  className="group flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/5"
+                >
+                  <span className="w-5 text-center text-xs text-[#94A3B8] group-hover:hidden">
+                    {track.trackNumber}
+                  </span>
+                  <span className="hidden w-5 items-center justify-center text-cyan-400 group-hover:flex">
+                    <Play
+                      className="h-3.5 w-3.5 translate-x-px"
+                      strokeWidth={ICON_STROKE}
+                      fill="currentColor"
+                    />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-white">
+                      {track.title}
+                      {track.featArtists ? ` (feat. ${track.featArtists})` : ''}
+                    </p>
+                  </div>
+                  <span className="shrink-0 text-xs tabular-nums text-[#94A3B8]">
+                    {track.durationMs > 0
+                      ? `${Math.floor(track.durationMs / 60000)}:${String(
+                          Math.floor((track.durationMs / 1000) % 60),
+                        ).padStart(2, '0')}`
+                      : '—'}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function PlaylistCardLink({ playlist }: { playlist: UserPlaylist }) {
+  return (
+    <Link
+      to={`/playlist/${playlist.id}`}
+      className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10"
+    >
+      <PlaylistCover
+        coverUrl={playlist.coverUrl}
+        alt={playlist.name}
+        className="relative mb-3 aspect-square rounded-lg"
+        imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+      />
+      <h3 className="truncate text-sm font-semibold text-white">
+        {playlist.name}
+      </h3>
+      <p className="mt-1 text-xs text-[#94A3B8]">
+        {playlist.tracks.length}{' '}
+        {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
+      </p>
+    </Link>
+  )
+}
+
+function LikedTrackRow({
+  track,
+  index,
+  onPlay,
+}: {
+  track: LikedTrackEntry
+  /** Índice global contínuo (0-based) para numeração lateral. */
+  index: number
+  onPlay: () => void
+}) {
+  const cover = track.album?.images?.[0]?.url
+  const artistLabel = track.artists.map((a) => a.name).join(', ') || 'Artista'
+
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={onPlay}
+        className="group flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-white/5"
+      >
+        <span className="w-6 text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
+          {index + 1}
+        </span>
+        <span className="hidden w-6 items-center justify-center text-cyan-400 group-hover:flex">
+          <Play
+            className="h-4 w-4 translate-x-px"
+            strokeWidth={ICON_STROKE}
+            fill="currentColor"
+          />
+        </span>
+        {cover ? (
+          <img
+            src={cover}
+            alt=""
+            className="h-10 w-10 rounded-md object-cover"
+          />
+        ) : (
+          <div className="h-10 w-10 rounded-md bg-[#111827]" />
+        )}
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium text-white">{track.name}</p>
+          <p className="truncate text-xs text-[#94A3B8]">{artistLabel}</p>
+        </div>
+      </button>
+    </li>
+  )
+}
+
+function FollowingArtistCard({
+  artist,
+  onOpen,
+}: {
+  artist: FollowingArtist
+  onOpen: () => void
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="group flex flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-4 text-center transition-all hover:border-cyan-400/40 hover:bg-[#1E293B]/90"
+    >
+      {artist.imageUrl ? (
+        <img
+          src={artist.imageUrl}
+          alt={artist.name}
+          className="mb-3 h-24 w-24 rounded-full object-cover shadow-xl transition-transform group-hover:scale-105"
+        />
+      ) : (
+        <div className="mb-3 flex h-24 w-24 items-center justify-center rounded-full bg-[#0B0F19] shadow-xl">
+          <User className="h-8 w-8 text-[#94A3B8]" strokeWidth={ICON_STROKE} />
+        </div>
+      )}
+      <h3 className="w-full truncate text-sm font-bold text-white group-hover:text-cyan-400">
+        {artist.name}
+      </h3>
+      <span className="mt-1 text-[10px] uppercase tracking-wide text-cyan-400/80">
+        Artista
+      </span>
+    </button>
   )
 }
 

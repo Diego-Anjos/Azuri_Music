@@ -86,6 +86,32 @@ export const FOLLOWED_ARTISTS_TABLE_ID = envTableId(
 
 export const APPWRITE_FOLLOWED_ARTISTS_TABLE_ID = FOLLOWED_ARTISTS_TABLE_ID
 
+/**
+ * Tabela user_last_played (azuri_db) — última faixa + progresso por usuário.
+ * Override: VITE_APPWRITE_USER_LAST_PLAYED_TABLE_ID
+ */
+export const USER_LAST_PLAYED_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_USER_LAST_PLAYED_TABLE_ID,
+  '6b12a4fe0000fb3a8717',
+)
+
+export const APPWRITE_USER_LAST_PLAYED_TABLE_ID = USER_LAST_PLAYED_TABLE_ID
+
+export type UserLastPlayedRow = {
+  $id: string
+  user_id: string
+  track_id: string
+  title?: string
+  artist?: string
+  album?: string | null
+  release_date?: string | null
+  cover_url?: string
+  duration?: number
+  progress_seconds?: number
+  track_payload?: string
+  updated_at?: string | number
+}
+
 export type ListeningHistoryRow = {
   $id: string
   user_id: string
@@ -108,6 +134,10 @@ export type LikedTrackRow = {
   genre?: string
   duration?: number
   liked_at?: string | number
+  /** Nome do álbum (opcional — criar atributo no Console Appwrite). */
+  album?: string | null
+  /** Data de lançamento YYYY-MM-DD (opcional). */
+  release_date?: string | null
 }
 
 export type FollowedArtistRow = {

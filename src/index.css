@@ -229,6 +229,102 @@ body {
   will-change: transform;
 }
 
+/* Artist / TrackRow — mini EQ da faixa tocando (responde a --led-*) */
+@keyframes azuri-now-playing-bar {
+  0%,
+  100% {
+    transform: scaleY(calc(0.35 + var(--led-kick, 0.22) * 0.45));
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(calc(0.72 + var(--led-mid, 0.35) * 0.5));
+    opacity: 1;
+  }
+}
+
+.azuri-now-playing-bar {
+  transform-origin: bottom center;
+  animation: azuri-now-playing-bar 0.85s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes azuri-sonar-ring {
+  0%,
+  100% {
+    transform: scale(calc(0.92 + var(--led-kick, 0) * 0.04));
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(calc(1.08 + var(--led-kick, 0) * 0.06));
+    opacity: 0.75;
+  }
+}
+
+.azuri-sonar-ring {
+  animation: azuri-sonar-ring 2.8s ease-in-out infinite;
+}
+
+.azuri-sonar-ring-delay {
+  animation: azuri-sonar-ring 3.6s ease-in-out infinite;
+  animation-delay: 0.45s;
+}
+
+/* LyricsView — equalizador de busca (responde a --led-* com fallback suave) */
+@keyframes azuri-lyrics-eq {
+  0%,
+  100% {
+    transform: scaleY(calc(0.32 + var(--led-kick, 0.2) * 0.42));
+    opacity: calc(0.5 + var(--led-kick, 0.2) * 0.35);
+    box-shadow:
+      0 0 10px rgba(0, 212, 255, calc(0.35 + var(--led-kick, 0.2) * 0.45)),
+      0 0 20px rgba(0, 212, 255, calc(0.12 + var(--led-kick, 0.2) * 0.3));
+  }
+  50% {
+    transform: scaleY(
+      calc(
+        0.68 + var(--led-mid, 0.35) * 0.5 + var(--led-high, 0.2) * 0.18
+      )
+    );
+    opacity: 1;
+    box-shadow:
+      0 0 16px rgba(0, 212, 255, calc(0.55 + var(--led-mid, 0.35) * 0.4)),
+      0 0 32px rgba(0, 212, 255, calc(0.2 + var(--led-high, 0.2) * 0.45));
+  }
+}
+
+.azuri-lyrics-eq-bar {
+  transform-origin: bottom center;
+  animation: azuri-lyrics-eq 0.88s ease-in-out infinite;
+  will-change: transform, opacity, box-shadow;
+}
+
+/* LyricsView — varredura luminosa no texto "A procurar letra..." */
+@keyframes azuri-lyrics-shimmer {
+  0% {
+    background-position: 200% center;
+  }
+  100% {
+    background-position: -200% center;
+  }
+}
+
+.azuri-lyrics-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    rgba(0, 212, 255, 0.5) 0%,
+    rgba(0, 212, 255, 0.55) 35%,
+    rgba(248, 250, 252, 0.98) 50%,
+    rgba(0, 212, 255, 0.55) 65%,
+    rgba(0, 212, 255, 0.5) 100%
+  );
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: azuri-lyrics-shimmer 2.6s linear infinite;
+}
+
 /* ——— MusicPlayer rhythm LED (AnalyserNode / senoide fallback) ——— */
 @property --led-kick {
   syntax: "<number>";

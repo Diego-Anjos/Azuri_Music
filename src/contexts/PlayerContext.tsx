@@ -38,7 +38,36 @@ import {
   resolveListeningUserId,
   syncListeningHistoryFromRemote,
 } from '../services/listeningHistory'
+import {
+  flushUserLastPlayedSave,
+  loadPlayerPreferences,
+  persistPlaybackForCurrentUser,
+  saveUserLastPlayed,
+  type PlayerPreferences,
+} from '../services/playbackStateService'
+import {
+  enrichTrackMetadata,
+  mergeEnrichedMetadata,
+  trackNeedsMetadataEnrichment,
+} from '../services/metadataEnricher'
 import { appendListeningSeconds } from '../services/listeningStats'
+
+/** Aplica volume/mute no <audio> imediatamente (antes do play). */
+function applyAudioPreferences(
+  audio: HTMLAudioElement,
+  volume: number,
+  isMuted: boolean,
+  forceMute = false,
+) {
+  const safeVol = clampVolume(volume)
+  const muted = forceMute || isMuted || safeVol <= 0
+  try {
+    audio.volume = muted ? 0 : safeVol
+  } catch {
+    audio.volume = muted ? 0 : clampVolume(0.5)
+  }
+  audio.muted = muted
+}
 
 type PlayerContextValue = {
   /** true quando MediaElementSource conectou sem bloqueio CORS. */
@@ -119,14 +148,48 @@ export function PlayerProvider({
   const progress = usePlayerStore((s) => s.progress)
   const duration = usePlayerStore((s) => s.duration)
   const volume = usePlayerStore((s) => s.volume)
+  const isMuted = usePlayerStore((s) => s.isMuted)
+  const shuffle = usePlayerStore((s) => s.shuffle)
+  const repeatMode = usePlayerStore((s) => s.repeatMode)
+  const patchCurrentTrackAlbum = usePlayerStore((s) => s.patchCurrentTrackAlbum)
   const togglePlay = usePlayerStore((s) => s.togglePlay)
   const seekTo = usePlayerStore((s) => s.seekTo)
   const handleNextTrack = usePlayerStore((s) => s.handleNextTrack)
   const playPrevious = usePlayerStore((s) => s.playPrevious)
 
+  /**
+   * Hidratação síncrona no 1º render — slider/ícones na posição certa
+   * sem flash (mesma fonte do Zustand via loadPlayerPreferences).
+   */
+  const [playerPrefs, setPlayerPrefs] = useState<PlayerPreferences>(() =>
+    loadPlayerPreferences(),
+  )
+
   useEffect(() => {
     playRequestIdRef.current = storePlayRequestId || getPlayRequestId()
   }, [storePlayRequestId])
+
+  // Espelha o store → estado local do contexto (prefs restauradas / UI)
+  useEffect(() => {
+    setPlayerPrefs({
+      volume,
+      isMuted,
+      shuffle,
+      repeat: repeatMode,
+    })
+  }, [volume, isMuted, shuffle, repeatMode])
+
+  // Aplica volume/mute no <audio> assim que o elemento existir / prefs mudarem
+  useEffect(() => {
+    const audio = audioRef.current
+    if (!audio) return
+    applyAudioPreferences(
+      audio,
+      playerPrefs.volume,
+      playerPrefs.isMuted,
+      isVideoMode,
+    )
+  }, [audioRef, playerPrefs.volume, playerPrefs.isMuted, isVideoMode, streamUrl])
 
   // Garante sync do listening_history quando o player monta com sessão ativa
   useEffect(() => {
@@ -134,6 +197,46 @@ export function PlayerProvider({
     if (!userId) return
     void syncListeningHistoryFromRemote(userId)
   }, [])
+
+  // Enriquecimento automático de álbum / lançamento (Spotify → iTunes)
+  useEffect(() => {
+    if (!currentTrack) return
+    if (!trackNeedsMetadataEnrichment(currentTrack)) return
+
+    const trackId = currentTrack.id
+    let cancelled = false
+
+    void (async () => {
+      const enriched = await enrichTrackMetadata(currentTrack)
+      if (cancelled || !enriched) return
+
+      const latest = usePlayerStore.getState().currentTrack
+      if (!latest || latest.id !== trackId) return
+      if (!trackNeedsMetadataEnrichment(latest)) return
+
+      const merged = mergeEnrichedMetadata(latest, enriched)
+      if (
+        merged.album?.name === latest.album?.name &&
+        merged.album?.release_date === latest.album?.release_date
+      ) {
+        return
+      }
+
+      patchCurrentTrackAlbum(merged.album ?? {})
+
+      // Persiste em user_last_played para o card não voltar a '—' no F5
+      const userId = resolveListeningUserId()
+      if (userId) {
+        const { progress, duration } = usePlayerStore.getState()
+        const progressSeconds = duration > 0 ? progress * duration : 0
+        void saveUserLastPlayed(userId, merged, progressSeconds)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [currentTrack?.id, currentTrack?.album?.name, currentTrack?.album?.release_date, patchCurrentTrackAlbum])
 
   const syncEqFlag = useCallback(
     (active: boolean) => {
@@ -312,6 +415,48 @@ export function PlayerProvider({
     }
   }, [isPlaying, currentTrack?.id])
 
+  // user_last_played — snapshot a cada 10s durante reprodução (debounce no service)
+  useEffect(() => {
+    if (!isPlaying || !currentTrack) return
+    const userId = resolveListeningUserId()
+    if (!userId) return
+
+    const persistNow = () => {
+      const s = usePlayerStore.getState()
+      if (!s.isPlaying || !s.currentTrack) return
+      const seconds = s.duration > 0 ? s.progress * s.duration : 0
+      persistPlaybackForCurrentUser(s.currentTrack, seconds)
+    }
+
+    persistNow()
+    const intervalId = window.setInterval(persistNow, 10_000)
+    return () => window.clearInterval(intervalId)
+  }, [isPlaying, currentTrack?.id])
+
+  // Flush ao sair / minimizar a aba
+  useEffect(() => {
+    const flush = () => {
+      const s = usePlayerStore.getState()
+      if (!s.currentTrack) return
+      const seconds = s.duration > 0 ? s.progress * s.duration : 0
+      flushUserLastPlayedSave()
+      persistPlaybackForCurrentUser(s.currentTrack, seconds)
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('beforeunload', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('beforeunload', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
+
   // Handoff Áudio ↔ Vídeo: silencia <audio> no clipe e restaura sync ao fechar
   const wasVideoModeRef = useRef(isVideoMode)
   useEffect(() => {
@@ -341,11 +486,8 @@ export function PlayerProvider({
         }
       }
 
-      const safeVol = clampVolume(volume)
-      audio.volume = safeVol
-      // Força saída limpa do mute residual do clipe
-      audio.muted = false
-      if (safeVol <= 0) audio.muted = true
+      const state = usePlayerStore.getState()
+      applyAudioPreferences(audio, state.volume, state.isMuted, false)
 
       if (isPlaying) {
         const requestId = playRequestIdRef.current
@@ -357,13 +499,11 @@ export function PlayerProvider({
             })
           }
           if (requestId !== playRequestIdRef.current) return
-          if (!usePlayerStore.getState().isPlaying) return
-          if (usePlayerStore.getState().isVideoMode) return
+          const latest = usePlayerStore.getState()
+          if (!latest.isPlaying) return
+          if (latest.isVideoMode) return
 
-          const vol = clampVolume(usePlayerStore.getState().volume)
-          audio.volume = vol
-          audio.muted = false
-          if (vol <= 0) audio.muted = true
+          applyAudioPreferences(audio, latest.volume, latest.isMuted, false)
 
           try {
             await unlockAudioContext(audio)
@@ -380,7 +520,7 @@ export function PlayerProvider({
         void resume()
       }
     }
-  }, [audioRef, isVideoMode, isPlaying, progress, volume])
+  }, [audioRef, isVideoMode, isPlaying, progress, volume, isMuted])
 
   // Nunca pausar ao minimizar — só retoma o AudioContext se o browser suspender
   useEffect(() => {
@@ -401,10 +541,7 @@ export function PlayerProvider({
         audio.readyState >= 2
       ) {
         const requestId = playRequestIdRef.current
-        const vol = clampVolume(state.volume)
-        audio.volume = vol
-        audio.muted = false
-        if (vol <= 0) audio.muted = true
+        applyAudioPreferences(audio, state.volume, state.isMuted, false)
         void audio.play().catch((error) => {
           if (requestId !== playRequestIdRef.current) return
           const name =

@@ -633,6 +633,17 @@ type SoundCloudArtistTrackApi = {
   durationMs: number
   artworkUrl: string | null
   permalinkUrl: string | null
+  /** Metadados do publisher (álbum / data). */
+  publisher_metadata?: {
+    album_title?: string | null
+    release_title?: string | null
+    artist?: string | null
+  } | null
+  album_title?: string | null
+  release_date?: string | number | null
+  display_date?: string | number | null
+  created_at?: string | number | null
+  upload_date?: string | number | null
 }
 
 export type AllArtistTracksResult = {
@@ -687,16 +698,30 @@ async function fetchSoundCloudArtistTracks(
 
     const tracks: ArtistProfileTrack[] = (data.tracks ?? [])
       .filter((item) => Boolean(item?.id) && Boolean(item?.name))
-      .map((item) => ({
-        id: item.id,
-        name: item.name,
-        artists: [{ name: item.artistName || artistName }],
-        duration_ms: item.durationMs || undefined,
-        album: {
+      .map((item) => {
+        const albumTitle =
+          item.publisher_metadata?.album_title?.trim() ||
+          item.publisher_metadata?.release_title?.trim() ||
+          item.album_title?.trim() ||
+          undefined
+        const releaseDate = normalizeReleaseDateYmd(
+          item.release_date ??
+            item.display_date ??
+            item.created_at ??
+            item.upload_date,
+        )
+        return {
+          id: item.id,
           name: item.name,
-          images: item.artworkUrl ? [{ url: item.artworkUrl }] : null,
-        },
-      }))
+          artists: [{ name: item.artistName || artistName }],
+          duration_ms: item.durationMs || undefined,
+          album: {
+            name: albumTitle,
+            release_date: releaseDate,
+            images: item.artworkUrl ? [{ url: item.artworkUrl }] : null,
+          },
+        }
+      })
 
     return {
       tracks,
@@ -712,9 +737,43 @@ async function fetchSoundCloudArtistTracks(
 }
 
 /** ID Spotify real (22 chars alfanuméricos). Bloqueia name: / sc- / lixo. */
-function isValidSpotifyId(id: string | null | undefined): boolean {
+export function isValidSpotifyId(id: string | null | undefined): boolean {
   if (!id?.trim()) return false
   return /^[a-zA-Z0-9]{22}$/.test(id.trim())
+}
+
+/** Token client-credentials (ou cache) — usado pelo metadataEnricher. */
+export async function getSpotifyAccessToken(): Promise<string> {
+  return getAccessToken()
+}
+
+/** Fetch Spotify com circuit breaker 429 — usado pelo metadataEnricher. */
+export async function fetchSpotifyApi(
+  url: string,
+  init?: RequestInit,
+): Promise<Response | null> {
+  return spotifyApiFetch(url, init)
+}
+
+/** Normaliza datas ISO / unix / display_date → YYYY-MM-DD (ou YYYY). */
+export function normalizeReleaseDateYmd(
+  value: string | number | null | undefined,
+): string | undefined {
+  if (value == null) return undefined
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const ms = value < 1e12 ? value * 1000 : value
+    const d = new Date(ms)
+    if (Number.isNaN(d.getTime())) return undefined
+    return d.toISOString().slice(0, 10)
+  }
+  const raw = String(value).trim()
+  if (!raw || raw === '—') return undefined
+  // Já YYYY ou YYYY-MM-DD
+  if (/^\d{4}$/.test(raw)) return raw
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10)
+  const parsed = Date.parse(raw)
+  if (!Number.isFinite(parsed)) return undefined
+  return new Date(parsed).toISOString().slice(0, 10)
 }
 
 function artistNameFromSyntheticId(id: string): string {
@@ -805,7 +864,8 @@ export async function getAllArtistTracks(
           return {
             ...track,
             album: {
-              name: track.album?.name ?? track.name,
+              name: track.album?.name,
+              release_date: track.album?.release_date,
               images: [{ url: avatarFallback }],
             },
           }
@@ -854,7 +914,8 @@ export async function getAllArtistTracks(
         return {
           ...track,
           album: {
-            name: track.album?.name ?? track.name,
+            name: track.album?.name,
+            release_date: track.album?.release_date,
             images: [{ url: avatarFallback }],
           },
         }
@@ -1404,8 +1465,8 @@ async function fetchBackendArtistTracks(
           name: item.name!,
           artists,
           album: {
-            name: item.albumName,
-            release_date: item.albumReleaseDate,
+            name: item.albumName?.trim() || undefined,
+            release_date: normalizeReleaseDateYmd(item.albumReleaseDate),
             images: item.albumCoverUrl ? [{ url: item.albumCoverUrl }] : null,
           },
           duration_ms: item.durationMs,
@@ -1984,7 +2045,12 @@ export async function getArtistProfile(
             name: item.trackName,
             artists: [{ id: item.artistId?.toString(), name: item.artistName }],
             duration_ms: item.trackTimeMillis,
-            album: { id: item.collectionId?.toString(), name: item.collectionName, images: [{ url: item.artworkUrl100?.replace('100x100bb', '300x300bb') }] }
+            album: {
+              id: item.collectionId?.toString(),
+              name: item.collectionName || 'Single',
+              release_date: normalizeReleaseDateYmd(item.releaseDate),
+              images: [{ url: item.artworkUrl100?.replace('100x100bb', '300x300bb') }],
+            },
           }));
         }
         
@@ -1994,7 +2060,7 @@ export async function getArtistProfile(
             id: item.collectionId.toString(),
             name: item.collectionName,
             album_type: 'album',
-            release_date: item.releaseDate,
+            release_date: normalizeReleaseDateYmd(item.releaseDate),
             images: [{ url: item.artworkUrl100?.replace('100x100bb', '300x300bb') }]
           }));
         }

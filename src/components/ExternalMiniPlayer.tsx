@@ -49,6 +49,7 @@ export function ExternalMiniPlayer() {
   const progress = usePlayerStore((s) => s.progress)
   const duration = usePlayerStore((s) => s.duration)
   const volume = usePlayerStore((s) => s.volume)
+  const isMuted = usePlayerStore((s) => s.isMuted)
   const isVideoMode = usePlayerStore((s) => s.isVideoMode)
   const currentVideoId = usePlayerStore((s) => s.currentVideoId)
   const seekRequest = usePlayerStore((s) => s.seekRequest)
@@ -103,13 +104,14 @@ export function ExternalMiniPlayer() {
     const n = Number(volume)
     const clamped =
       Number.isFinite(n) ? Math.min(1, Math.max(0, n > 1 && n <= 100 ? n / 100 : n)) : 0.5
+    const muted = isMuted || clamped <= 0
     try {
-      el.volume = clamped
+      el.volume = muted ? 0 : clamped
     } catch {
-      el.volume = 0.5
+      el.volume = muted ? 0 : 0.5
     }
-    el.muted = clamped === 0
-  }, [volume, nativeFailed, currentVideoId])
+    el.muted = muted
+  }, [volume, isMuted, nativeFailed, currentVideoId])
 
   useEffect(() => {
     const el = videoRef.current

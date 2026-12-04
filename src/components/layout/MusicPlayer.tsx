@@ -37,6 +37,7 @@ import {
   subscribeAudioSettings,
   type AudioSettings,
 } from '../../services/audioSettingsService'
+import { formatReleaseDateForDisplay } from '../../services/metadataEnricher'
 import {
   audioContextRef,
   getOrCreateAnalyser,
@@ -428,6 +429,8 @@ function MusicPlayerInner({
   const {
     isPlaying,
     volume,
+    isMuted: storeMuted,
+    shuffle,
     currentTrack,
     youtubeVideoId,
     localAudioUrl,
@@ -436,6 +439,8 @@ function MusicPlayerInner({
     seekRequest,
     togglePlay,
     setVolume,
+    toggleMute: toggleStoreMute,
+    toggleShuffle,
     setProgress,
     setDuration,
     clearSeekRequest,
@@ -487,8 +492,9 @@ function MusicPlayerInner({
   }, [])
 
   const prepareAudioOutput = useCallback((audio: HTMLAudioElement) => {
-    const vol = clampVolume(usePlayerStore.getState().volume)
-    const muted = vol <= 0
+    const state = usePlayerStore.getState()
+    const vol = clampVolume(state.volume)
+    const muted = state.isMuted || vol <= 0
     try {
       audio.volume = muted ? 0 : vol
     } catch {
@@ -715,15 +721,12 @@ function MusicPlayerInner({
 
   const [isExpanded, setIsExpanded] = useState(false)
   const trackInfoRef = useRef<HTMLDivElement>(null)
-  const expandButtonRef = useRef<HTMLButtonElement>(null)
   const playerBarRef = useRef<HTMLElement>(null)
   const rhythmRafRef = useRef(0)
   const [showReactions, setShowReactions] = useState(false)
   const [floatingEmojis, setFloatingEmojis] = useState<
     { id: number; emoji: string }[]
   >([])
-  const [shuffle, setShuffle] = useState(false)
-
   const syncRhythmCssVars = useCallback(
     (
       kick: number,
@@ -737,16 +740,27 @@ function MusicPlayerInner({
       // Card expandido é portal — mesmas vars + espectro por barra
       const card = trackInfoRef.current
       if (card) applyRhythmCssVars(card, kick, mid, high, volume, spectrum)
+      // Global (:root) — Artist page e qualquer consumidor CSS da app
+      applyRhythmCssVars(
+        document.documentElement,
+        kick,
+        mid,
+        high,
+        volume,
+        spectrum,
+      )
     },
     [],
   )
 
   const resetRhythmCssVars = useCallback(() => {
-    syncRhythmCssVars(0, 0, 0, 0, Array.from({ length: EXPAND_BAR_COUNT }, () => 0))
+    const zeros = Array.from({ length: EXPAND_BAR_COUNT }, () => 0)
+    syncRhythmCssVars(0, 0, 0, 0, zeros)
     const card = trackInfoRef.current
     if (card) resetSpectrumCssVars(card)
     const bar = playerBarRef.current
     if (bar) resetSpectrumCssVars(bar)
+    resetSpectrumCssVars(document.documentElement)
   }, [syncRhythmCssVars])
 
   // Ritmo por banda + espectro individual (--led-bar-N) via rAF (sem re-render)
@@ -760,8 +774,46 @@ function MusicPlayerInner({
 
     if (!isPlaying) {
       stopLoop()
-      resetRhythmCssVars()
-      return
+      // Decaimento suave até zero (evita corte seco no perfil do artista)
+      const root = document.documentElement
+      const readVar = (name: string) => {
+        const raw = root.style.getPropertyValue(name).trim()
+        const n = Number(raw)
+        return Number.isFinite(n) ? n : 0
+      }
+      const startKick = readVar('--led-kick')
+      const startMid = readVar('--led-mid')
+      const startHigh = readVar('--led-high')
+      const startVol = readVar('--led-volume')
+      if (
+        startKick <= 0.001 &&
+        startMid <= 0.001 &&
+        startHigh <= 0.001 &&
+        startVol <= 0.001
+      ) {
+        resetRhythmCssVars()
+        return
+      }
+
+      const startedAt = performance.now()
+      const FADE_MS = 280
+      const fade = (now: number) => {
+        const t = Math.min(1, (now - startedAt) / FADE_MS)
+        const ease = 1 - t
+        syncRhythmCssVars(
+          startKick * ease,
+          startMid * ease,
+          startHigh * ease,
+          startVol * ease,
+        )
+        if (t < 1) {
+          rhythmRafRef.current = requestAnimationFrame(fade)
+          return
+        }
+        resetRhythmCssVars()
+      }
+      rhythmRafRef.current = requestAnimationFrame(fade)
+      return () => stopLoop()
     }
 
     const canTapLocalAudio = Boolean(localAudioUrl) && !isVideoMode
@@ -852,51 +904,29 @@ function MusicPlayerInner({
     }
   }, [isExpanded, isPlaying])
 
-  useEffect(() => {
-    if (!isExpanded) return
-
-    function handlePointer(event: globalThis.MouseEvent) {
-      const target = event.target as Node | null
-      if (!target) return
-      if (trackInfoRef.current?.contains(target)) return
-      if (expandButtonRef.current?.contains(target)) return
-      setIsExpanded(false)
-    }
-
-    function handleKey(event: KeyboardEvent) {
-      if (event.key === 'Escape') setIsExpanded(false)
-    }
-
-    document.addEventListener('mousedown', handlePointer)
-    document.addEventListener('keydown', handleKey)
-    return () => {
-      document.removeEventListener('mousedown', handlePointer)
-      document.removeEventListener('keydown', handleKey)
-    }
-  }, [isExpanded])
-
-  useEffect(() => {
-    setIsExpanded(false)
-  }, [currentTrack?.id])
-
   const title = currentTrack?.name ?? 'Nenhuma música'
   const artists = currentTrack?.artists ?? []
   const coverUrl = currentTrack?.album?.images?.[0]?.url
-  const albumName = currentTrack?.album?.name
-  const releaseDate = currentTrack?.album?.release_date
+  const albumNameRaw = currentTrack?.album?.name?.trim()
+  const albumName =
+    albumNameRaw && albumNameRaw !== '—' ? albumNameRaw : null
+  const releaseDate = formatReleaseDateForDisplay(
+    currentTrack?.album?.release_date,
+  )
   const elapsedSeconds = duration > 0 ? progress * duration : 0
-  const volumePercent = Math.round(safeVolume * 100)
+  const isMuted = storeMuted || safeVolume <= 0
+  const volumePercent = Math.round(isMuted ? 0 : safeVolume * 100)
   const usingLocalAudio = Boolean(localAudioUrl)
   const canPlay = Boolean(youtubeVideoId || localAudioUrl)
   const qualityBadge = getQualityBadgeLabel(audioSettings)
-  const isMuted = safeVolume <= 0
   const crossfadeMul = getCrossfadeMultiplier(
     progress,
     duration,
     audioSettings.crossfadeSeconds,
   )
   const effectiveVolume = clampVolume(
-    safeVolume * (Number.isFinite(crossfadeMul) ? crossfadeMul : 1),
+    (isMuted ? 0 : safeVolume) *
+      (Number.isFinite(crossfadeMul) ? crossfadeMul : 1),
     0,
   )
 
@@ -968,10 +998,36 @@ function MusicPlayerInner({
       try {
         await waitForAudioCanPlay(audio)
         if (cancelled || requestId !== playRequestIdRef.current) return
-        if (!usePlayerStore.getState().isPlaying) {
+
+        const store = usePlayerStore.getState()
+        // Restauração F5 / última faixa: aplica progresso sem autoplay
+        if (!store.isPlaying) {
+          const fraction =
+            store.seekRequest != null ? store.seekRequest : store.progress
+          if (
+            Number.isFinite(fraction) &&
+            fraction > 0 &&
+            Number.isFinite(audio.duration) &&
+            audio.duration > 0
+          ) {
+            try {
+              audio.currentTime = Math.min(
+                audio.duration,
+                Math.max(0, fraction * audio.duration),
+              )
+            } catch {
+              // ignore seek race
+            }
+            store.clearSeekRequest()
+            if (Number.isFinite(audio.duration) && audio.duration > 0) {
+              store.setDuration(audio.duration)
+              store.setProgress(audio.currentTime / audio.duration)
+            }
+          }
           isLoadingTrackRef.current = false
           return
         }
+
         await tryPlayAudio(audio, requestId)
       } catch {
         if (requestId === playRequestIdRef.current) {
@@ -996,13 +1052,12 @@ function MusicPlayerInner({
     const audio = audioRef.current
     if (!audio || !usingLocalAudio) return
 
-    const isMuted = safeVolume <= 0
     const clamped = clampVolume(effectiveVolume, 0)
     try {
-      audio.volume = isMuted ? 0 : clamped
+      audio.volume = isMuted || isVideoMode ? 0 : clamped
     } catch (error) {
       console.error('[Azuri] audio.volume inválido:', clamped, error)
-      audio.volume = isMuted ? 0 : clampVolume(0.5)
+      audio.volume = isMuted || isVideoMode ? 0 : clampVolume(0.5)
     }
     // Modo Vídeo: silencia e pausa o <audio> de fundo (som vem do clipe)
     if (isVideoMode) {
@@ -1030,6 +1085,7 @@ function MusicPlayerInner({
     isVideoMode,
     effectiveVolume,
     safeVolume,
+    isMuted,
     usingLocalAudio,
     ensureAudioContextRunning,
     prepareAudioOutput,
@@ -1041,17 +1097,12 @@ function MusicPlayerInner({
   }, [clearAbortRetry])
 
   const toggleMute = useCallback(() => {
-    const current = clampVolume(usePlayerStore.getState().volume)
-    if (current > 0) {
-      previousVolumeRef.current = current
-      setVolume(0)
-      return
+    const state = usePlayerStore.getState()
+    if (!state.isMuted && state.volume > 0) {
+      previousVolumeRef.current = clampVolume(state.volume)
     }
-    const restored = clampVolume(
-      previousVolumeRef.current > 0 ? previousVolumeRef.current : 0.7,
-    )
-    setVolume(restored)
-  }, [setVolume])
+    toggleStoreMute()
+  }, [toggleStoreMute])
 
   const handleVolumeChange = useCallback(
     (next: number) => {
@@ -1182,6 +1233,7 @@ function MusicPlayerInner({
         crossOrigin="anonymous"
         src={usingLocalAudio ? (localAudioUrl ?? undefined) : undefined}
         preload="auto"
+        muted={isMuted}
         className="hidden"
         onTimeUpdate={(event) => {
           if (!usingLocalAudio || isVideoMode) return
@@ -1450,11 +1502,7 @@ function MusicPlayerInner({
                     <h3 className="break-words text-lg font-bold text-[#F8FAFC]">
                       {title}
                     </h3>
-                    <p className="mb-3 break-words">
-                      {renderArtistLinks({
-                        onNavigate: () => setIsExpanded(false),
-                      })}
-                    </p>
+                    <p className="mb-3 break-words">{renderArtistLinks()}</p>
                     <div className="space-y-2 border-t border-white/10 pt-3 text-xs">
                       <div className="flex items-start justify-between gap-3">
                         <span className="shrink-0 text-[#94A3B8]">Álbum</span>
@@ -1507,14 +1555,13 @@ function MusicPlayerInner({
             />
           </button>
           <button
-            ref={expandButtonRef}
             type="button"
-            onClick={() => setIsExpanded((open) => !open)}
+            onClick={() => setIsExpanded((prev) => !prev)}
             aria-label={
               isExpanded ? 'Recolher Now Playing' : 'Expandir Now Playing'
             }
             aria-expanded={isExpanded}
-            className={`cursor-pointer text-gray-400 transition-transform hover:text-white ${
+            className={`relative z-[90] cursor-pointer text-gray-400 transition-transform hover:text-white ${
               isExpanded ? 'rotate-180' : ''
             }`}
           >
@@ -1528,7 +1575,7 @@ function MusicPlayerInner({
               type="button"
               aria-label="Aleatório"
               aria-pressed={shuffle}
-              onClick={() => setShuffle((prev) => !prev)}
+              onClick={toggleShuffle}
               className={`transition-colors duration-200 ${
                 shuffle
                   ? 'text-cyan-400'
@@ -1728,16 +1775,16 @@ function MusicPlayerInner({
             <button
               type="button"
               onClick={toggleMute}
-              title={safeVolume === 0 ? 'Ativar som (M)' : 'Mutar (M)'}
-              aria-label={safeVolume === 0 ? 'Ativar som' : 'Mutar'}
-              aria-pressed={safeVolume === 0}
+              title={isMuted ? 'Ativar som (M)' : 'Mutar (M)'}
+              aria-label={isMuted ? 'Ativar som' : 'Mutar'}
+              aria-pressed={isMuted}
               className={`cursor-pointer rounded p-0.5 transition-colors ${
-                safeVolume === 0
+                isMuted
                   ? 'text-cyan-400 hover:text-cyan-300'
                   : 'text-[#94A3B8] hover:text-[#F8FAFC]'
               }`}
             >
-              {safeVolume === 0 ? (
+              {isMuted ? (
                 <VolumeX className="size-4 shrink-0" strokeWidth={ICON_STROKE} />
               ) : safeVolume < 0.5 ? (
                 <Volume1 className="size-4 shrink-0" strokeWidth={ICON_STROKE} />

@@ -7,6 +7,15 @@ import {
 import { noteSessionArtistPlay } from '../services/artistAffinity'
 import { pushRecentPlay } from '../services/libraryStorage'
 import { recordListeningPlay } from '../services/listeningHistory'
+import {
+  persistPlaybackForCurrentUser,
+  flushUserLastPlayedSave,
+  loadPlayerPreferences,
+  savePlayerPreferences,
+  syncPlayerPreferencesToAppwrite,
+  syncPlayerPreferencesToAppwriteDebounced,
+  type PlayerPreferences,
+} from '../services/playbackStateService'
 import { recordTrackPlay } from '../services/recommendationService'
 import { searchTracksByQuery } from '../services/spotify'
 import { resolveYoutubeVideoId } from '../services/youtubeResolveService'
@@ -62,13 +71,15 @@ export interface PlayerTrack {
 const PLAY_HISTORY_KEY = 'azuri_play_history'
 const PLAY_HISTORY_MAX = 50
 const PREV_RESTART_WINDOW_MS = 2500
-const VOLUME_STORAGE_KEY = 'azuri_player_volume'
 const DEFAULT_VOLUME = 0.5
 
 /** Evita empilhar a faixa atual ao navegar com playPrevious. */
 let suppressHistoryPush = false
 /** Timestamp do último clique que reiniciou a faixa (>3s → 0:00). */
 let lastPrevClickAt = 0
+
+/** Preferências hidratadas de forma síncrona (sem flash no 1º render). */
+const initialPlayerPrefs: PlayerPreferences = loadPlayerPreferences()
 
 /** Normaliza volume para [0, 1] — evita IndexSizeError em audio.volume. */
 export function clampVolume(value: unknown, fallback = DEFAULT_VOLUME): number {
@@ -79,21 +90,41 @@ export function clampVolume(value: unknown, fallback = DEFAULT_VOLUME): number {
   return Math.min(1, Math.max(0, normalized))
 }
 
-function loadPersistedVolume(): number {
-  try {
-    const raw = localStorage.getItem(VOLUME_STORAGE_KEY)
-    if (raw == null) return DEFAULT_VOLUME
-    return clampVolume(JSON.parse(raw), DEFAULT_VOLUME)
-  } catch {
-    return DEFAULT_VOLUME
+function readPrefsSnapshot(state?: {
+  volume: number
+  isMuted: boolean
+  shuffle: boolean
+  repeatMode: RepeatMode
+}): PlayerPreferences {
+  const src = state ?? {
+    volume: initialPlayerPrefs.volume,
+    isMuted: initialPlayerPrefs.isMuted,
+    shuffle: initialPlayerPrefs.shuffle,
+    repeatMode: initialPlayerPrefs.repeat,
+  }
+  return {
+    volume: clampVolume(src.volume),
+    isMuted: Boolean(src.isMuted),
+    shuffle: Boolean(src.shuffle),
+    repeat: src.repeatMode === 'all' ? 'all' : 'off',
   }
 }
 
-function persistVolume(value: number) {
-  try {
-    localStorage.setItem(VOLUME_STORAGE_KEY, JSON.stringify(clampVolume(value)))
-  } catch {
-    // quota / private mode
+function persistPlayerPrefs(
+  state: {
+    volume: number
+    isMuted: boolean
+    shuffle: boolean
+    repeatMode: RepeatMode
+  },
+  options?: { debounceVolumeRemote?: boolean },
+) {
+  const prefs = readPrefsSnapshot(state)
+  savePlayerPreferences(prefs)
+  if (options?.debounceVolumeRemote) {
+    syncPlayerPreferencesToAppwriteDebounced(prefs)
+  } else {
+    void syncPlayerPreferencesToAppwrite(prefs)
   }
 }
 
@@ -143,6 +174,10 @@ interface PlayerState {
   isEqActive: boolean
   isPlaying: boolean
   volume: number
+  /** Mute independente do valor do slider (volume permanece ao mutar). */
+  isMuted: boolean
+  /** Modo aleatório da fila. */
+  shuffle: boolean
   progress: number
   duration: number
   /** Fração 0–1 pedida ao ReactPlayer/audio; consumida e limpa pelo MusicPlayer. */
@@ -165,6 +200,14 @@ interface PlayerState {
   /** Monotonic id da última playTrack — UI / fallback checam stale loads. */
   playRequestId: number
   playTrack: (track: PlayerTrack, newQueue?: PlayerTrack[]) => Promise<void>
+  /**
+   * Restaura a última faixa (F5 / boot) em estado pausado, com progresso
+   * na barra — sem autoplay.
+   */
+  restoreLastPlayed: (
+    track: PlayerTrack,
+    progressSeconds?: number,
+  ) => Promise<void>
   addToQueue: (track: PlayerTrack) => void
   playNext: (track: PlayerTrack) => Promise<void>
   startTrackStation: (track: PlayerTrack) => Promise<void>
@@ -172,6 +215,10 @@ interface PlayerState {
   /** Interrompe reprodução e limpa faixa/fila (ex.: logout). */
   stopPlayback: () => void
   setVolume: (value: number) => void
+  setMuted: (muted: boolean) => void
+  toggleMute: () => void
+  setShuffle: (enabled: boolean) => void
+  toggleShuffle: () => void
   setProgress: (value: number) => void
   setDuration: (value: number) => void
   seekTo: (fraction: number) => void
@@ -182,6 +229,8 @@ interface PlayerState {
   playPrevious: () => Promise<void>
   setRepeatMode: (mode: RepeatMode) => void
   toggleRepeat: () => void
+  /** Mescla metadados (álbum / release) na faixa atual + item da fila. */
+  patchCurrentTrackAlbum: (album: NonNullable<PlayerTrack['album']>) => void
   toggleLyrics: () => void
   closeLyrics: () => void
   setEqActive: (active: boolean) => void
@@ -262,8 +311,10 @@ function markTrackUnavailable(track: PlayerTrack) {
 async function startPlayback(
   track: PlayerTrack,
   requestId: number,
+  options?: { autoplay?: boolean },
 ): Promise<void> {
   if (!isPlayRequestCurrent(requestId)) return
+  const autoplay = options?.autoplay !== false
 
   // Uploads locais / data URLs / blob — Web Audio direto
   if (track.audioUrl) {
@@ -281,7 +332,7 @@ async function startPlayback(
         : url,
       youtubeVideoId: null,
       isEqActive: false,
-      isPlaying: true,
+      isPlaying: autoplay,
       duration: track.duration_ms ? track.duration_ms / 1000 : 0,
     })
     return
@@ -294,12 +345,13 @@ async function startPlayback(
   )
   if (!isPlayRequestCurrent(requestId)) return
 
-  if (!resolvedId) {
+  if (!resolvedId && autoplay) {
     markTrackUnavailable(track)
     return
   }
 
   // Streams externos via proxy CORS → permite EQ / Web Audio
+  // Em restore (autoplay:false) ainda prepara a URL para o play seguinte
   const proxyUrl = buildStreamProxyUrl(trackStreamParams(track))
   if (!isPlayRequestCurrent(requestId)) return
 
@@ -307,7 +359,7 @@ async function startPlayback(
     localAudioUrl: proxyUrl,
     youtubeVideoId: null,
     isEqActive: false,
-    isPlaying: true,
+    isPlaying: autoplay,
   })
 }
 
@@ -317,7 +369,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   localAudioUrl: null,
   isEqActive: false,
   isPlaying: false,
-  volume: loadPersistedVolume(),
+  volume: clampVolume(initialPlayerPrefs.volume),
+  isMuted: Boolean(initialPlayerPrefs.isMuted),
+  shuffle: Boolean(initialPlayerPrefs.shuffle),
   progress: 0,
   duration: 0,
   seekRequest: null,
@@ -331,14 +385,53 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   videoKind: 'official_clip',
   videoAlternatives: [],
   videoChannel: null,
-  repeatMode: 'off',
+  repeatMode: initialPlayerPrefs.repeat === 'all' ? 'all' : 'off',
   playRequestId: 0,
   setEqActive: (active) => set({ isEqActive: active }),
-  setRepeatMode: (mode) => set({ repeatMode: mode }),
-  toggleRepeat: () =>
-    set((state) => ({
-      repeatMode: state.repeatMode === 'off' ? 'all' : 'off',
-    })),
+  setRepeatMode: (mode) => {
+    set({ repeatMode: mode })
+    persistPlayerPrefs({ ...get(), repeatMode: mode })
+  },
+  toggleRepeat: () => {
+    const next: RepeatMode = get().repeatMode === 'off' ? 'all' : 'off'
+    set({ repeatMode: next })
+    persistPlayerPrefs({ ...get(), repeatMode: next })
+  },
+  patchCurrentTrackAlbum: (albumPatch) => {
+    const { currentTrack, queue } = get()
+    if (!currentTrack) return
+    const nextAlbum = {
+      ...currentTrack.album,
+      ...albumPatch,
+      images:
+        currentTrack.album?.images?.length
+          ? currentTrack.album.images
+          : albumPatch.images ?? currentTrack.album?.images ?? null,
+    }
+    const nextTrack: PlayerTrack = { ...currentTrack, album: nextAlbum }
+    const nextQueue = queue.map((item) =>
+      item.id === currentTrack.id ? { ...item, album: nextAlbum } : item,
+    )
+    set({ currentTrack: nextTrack, queue: nextQueue })
+  },
+  setShuffle: (enabled) => {
+    set({ shuffle: enabled })
+    persistPlayerPrefs({ ...get(), shuffle: enabled })
+  },
+  toggleShuffle: () => {
+    const next = !get().shuffle
+    set({ shuffle: next })
+    persistPlayerPrefs({ ...get(), shuffle: next })
+  },
+  setMuted: (muted) => {
+    set({ isMuted: muted })
+    persistPlayerPrefs({ ...get(), isMuted: muted })
+  },
+  toggleMute: () => {
+    const next = !get().isMuted
+    set({ isMuted: next })
+    persistPlayerPrefs({ ...get(), isMuted: next })
+  },
   setVideoDisplayMode: (mode) => {
     set({ videoDisplayMode: mode })
     if (mode === 'split-lyrics') {
@@ -639,7 +732,72 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       } catch {
         // ignore per-user listening history failures
       }
+
+      try {
+        persistPlaybackForCurrentUser(track, 0)
+      } catch {
+        // ignore last-played persistence failures
+      }
     })
+  },
+  restoreLastPlayed: async (track, progressSeconds = 0) => {
+    const state = get()
+    // Não atropela reprodução já em andamento (corrida boot × clique do usuário)
+    if (state.isPlaying) return
+    if (state.currentTrack && state.currentTrack.id !== track.id) return
+
+    const durationSec =
+      track.duration_ms && track.duration_ms > 0
+        ? track.duration_ms / 1000
+        : 0
+    const safeSeconds = Math.max(
+      0,
+      Number.isFinite(progressSeconds) ? progressSeconds : 0,
+    )
+    const progress =
+      durationSec > 0 ? Math.min(1, Math.max(0, safeSeconds / durationSec)) : 0
+
+    const { requestId } = beginPlayRequest()
+    resetNativeAudioElement()
+
+    set({
+      currentTrack: track,
+      youtubeVideoId: null,
+      localAudioUrl: null,
+      isEqActive: false,
+      isPlaying: false,
+      progress,
+      duration: durationSec,
+      seekRequest: progress > 0 ? progress : null,
+      queue: state.queue.length > 0 ? state.queue : [track],
+      isVideoMode: false,
+      videoDisplayMode: 'stage',
+      currentVideoId: null,
+      isLoadingVideo: false,
+      isOfficialClip: true,
+      videoKind: 'official_clip',
+      videoAlternatives: [],
+      videoChannel: null,
+      playRequestId: requestId,
+    })
+
+    if (!isPlayRequestCurrent(requestId)) return
+    await startPlayback(track, requestId, { autoplay: false })
+
+    // Reaplica progresso após o stream (startPlayback não zera, mas reforça seek)
+    if (!isPlayRequestCurrent(requestId)) return
+    if (get().currentTrack?.id !== track.id) return
+    if (progress > 0) {
+      set({
+        progress,
+        seekRequest: progress,
+        isPlaying: false,
+        duration:
+          get().duration > 0
+            ? get().duration
+            : durationSec,
+      })
+    }
   },
   addToQueue: (track) => {
     const { queue, currentTrack } = get()
@@ -685,9 +843,30 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   togglePlay: () => {
     // Primeira linha: resume síncrono no gesto do usuário
     resumeAudioContextSync()
-    set((state) => ({ isPlaying: !state.isPlaying }))
+    const prev = get()
+    const nextPlaying = !prev.isPlaying
+    set({ isPlaying: nextPlaying })
+
+    // Pause → flush da posição atual; play da mesma faixa → espelha progresso
+    if (prev.currentTrack) {
+      const progressSeconds =
+        prev.duration > 0 ? prev.progress * prev.duration : 0
+      if (!nextPlaying) {
+        flushUserLastPlayedSave()
+        persistPlaybackForCurrentUser(prev.currentTrack, progressSeconds)
+      } else {
+        persistPlaybackForCurrentUser(prev.currentTrack, progressSeconds)
+      }
+    }
   },
   stopPlayback: () => {
+    const { currentTrack, progress, duration } = get()
+    if (currentTrack) {
+      const progressSeconds = duration > 0 ? progress * duration : 0
+      flushUserLastPlayedSave()
+      persistPlaybackForCurrentUser(currentTrack, progressSeconds)
+    }
+
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
     set({
@@ -713,9 +892,23 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     })
   },
   setVolume: (value) => {
-    const volume = clampVolume(value)
-    persistVolume(volume)
-    set({ volume })
+    const nextVolume = clampVolume(value)
+    const prev = get()
+    // Slider em 0 → mute preservando o último volume audível.
+    if (nextVolume <= 0) {
+      const kept = prev.volume > 0 ? prev.volume : 0.5
+      set({ volume: kept, isMuted: true })
+      persistPlayerPrefs(
+        { ...prev, volume: kept, isMuted: true },
+        { debounceVolumeRemote: true },
+      )
+      return
+    }
+    set({ volume: nextVolume, isMuted: false })
+    persistPlayerPrefs(
+      { ...prev, volume: nextVolume, isMuted: false },
+      { debounceVolumeRemote: true },
+    )
   },
   setProgress: (value) => set({ progress: value }),
   setDuration: (value) => set({ duration: value }),
@@ -784,7 +977,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     await get().handlePreviousTrack()
   },
   handleNextTrack: async () => {
-    const { queue, currentTrack, repeatMode } = get()
+    const { queue, currentTrack, repeatMode, shuffle } = get()
 
     if (queue.length === 0 || !currentTrack) {
       set({ isPlaying: false, progress: 0, isEqActive: false })
@@ -792,6 +985,24 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     }
 
     const currentIndex = queue.findIndex((item) => item.id === currentTrack.id)
+
+    // Shuffle: escolhe outra faixa aleatória da fila (se houver).
+    if (shuffle && queue.length > 1) {
+      const others = queue.filter((item) => item.id !== currentTrack.id)
+      if (others.length > 0) {
+        const pick = others[Math.floor(Math.random() * others.length)]
+        const pickIndex = queue.findIndex((item) => item.id === pick.id)
+        pushToPlayHistory(currentTrack)
+        suppressHistoryPush = true
+        const rotated =
+          pickIndex >= 0
+            ? [...queue.slice(pickIndex), ...queue.slice(0, pickIndex)]
+            : queue
+        await get().playTrack(pick, rotated)
+        return
+      }
+    }
+
     const nextTrack =
       currentIndex >= 0 && currentIndex < queue.length - 1
         ? queue[currentIndex + 1]
@@ -895,3 +1106,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     })
   },
 }))
+
+/** Aplica preferências externas (login / account.prefs) no store + localStorage. */
+export function applyPlayerPreferencesToStore(prefs: PlayerPreferences) {
+  const volume = clampVolume(prefs.volume)
+  const isMuted = Boolean(prefs.isMuted)
+  const shuffle = Boolean(prefs.shuffle)
+  const repeatMode: RepeatMode = prefs.repeat === 'all' ? 'all' : 'off'
+  savePlayerPreferences({ volume, isMuted, shuffle, repeat: repeatMode })
+  usePlayerStore.setState({ volume, isMuted, shuffle, repeatMode })
+}

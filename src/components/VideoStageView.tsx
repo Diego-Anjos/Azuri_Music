@@ -483,6 +483,7 @@ function VideoFrame({
   const isLoadingVideo = usePlayerStore((s) => s.isLoadingVideo)
   const isPlaying = usePlayerStore((s) => s.isPlaying)
   const volume = usePlayerStore((s) => s.volume)
+  const isMuted = usePlayerStore((s) => s.isMuted)
   const progress = usePlayerStore((s) => s.progress)
   const seekRequest = usePlayerStore((s) => s.seekRequest)
   const setProgress = usePlayerStore((s) => s.setProgress)
@@ -569,7 +570,8 @@ function VideoFrame({
           ref={playerRef}
           url={`https://www.youtube.com/watch?v=${currentVideoId}`}
           playing={isPlaying}
-          volume={volume}
+          muted={isMuted}
+          volume={isMuted ? 0 : volume}
           width="100%"
           height="100%"
           className="absolute inset-0"

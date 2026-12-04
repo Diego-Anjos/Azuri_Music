@@ -25,6 +25,8 @@ const REMOTE_LIMITS = {
   artist: 200,
   cover_url: 500,
   genre: 60,
+  album: 200,
+  release_date: 32,
 } as const
 
 /** Evita create/delete concorrentes duplicados para o mesmo user+track. */
@@ -75,16 +77,26 @@ function rowToLikedEntry(row: LikedTrackRow): LikedTrackEntry | null {
   const coverUrl = row.cover_url?.trim() || ''
   const title = row.title?.trim() || 'Faixa curtida'
   const artist = row.artist?.trim() || 'Artista'
+  const albumName = row.album?.trim() || undefined
+  const releaseDate = row.release_date?.trim() || undefined
   const duration =
     typeof row.duration === 'number' && Number.isFinite(row.duration)
       ? row.duration
       : undefined
 
+  const hasAlbumMeta = Boolean(albumName || releaseDate || coverUrl)
+
   return {
     id: trackId,
     name: title,
     artists: [{ name: artist }],
-    album: coverUrl ? { images: [{ url: coverUrl }] } : null,
+    album: hasAlbumMeta
+      ? {
+          name: albumName,
+          release_date: releaseDate,
+          images: coverUrl ? [{ url: coverUrl }] : null,
+        }
+      : null,
     duration_ms: duration,
     likedAt: parseLikedAt(row.liked_at),
   }
@@ -95,12 +107,16 @@ function buildRemotePayload(track: LibraryTrack | LikedTrackEntry) {
     track.artists?.map((a) => a.name).filter(Boolean).join(', ') || 'Artista'
   const coverUrl = track.album?.images?.[0]?.url ?? ''
   const genre = inferListeningGenre(track.name, artist)
+  const albumName = track.album?.name?.trim() || ''
+  const releaseDate = track.album?.release_date?.trim() || ''
 
   return {
     title: clampField(track.name, REMOTE_LIMITS.title),
     artist: clampField(artist, REMOTE_LIMITS.artist),
     cover_url: clampField(coverUrl, REMOTE_LIMITS.cover_url),
     genre: clampField(genre, REMOTE_LIMITS.genre),
+    album: clampField(albumName, REMOTE_LIMITS.album) || null,
+    release_date: clampField(releaseDate, REMOTE_LIMITS.release_date) || null,
     duration:
       typeof track.duration_ms === 'number' && Number.isFinite(track.duration_ms)
         ? Math.max(0, Math.round(track.duration_ms))
@@ -126,6 +142,44 @@ async function findLikedRow(
 }
 
 /**
+ * Busca TODAS as curtidas remotas (Appwrite default = 25 sem Query.limit).
+ * Usa Query.limit(100) + cursorAfter até esgotar o resultado.
+ */
+async function fetchAllLikedRows(userId: string): Promise<LikedTrackRow[]> {
+  const all: LikedTrackRow[] = []
+  let cursor: string | undefined
+  const pageSize = LIKED_TRACKS_REMOTE_LIMIT
+  const maxRows = 5000
+
+  while (all.length < maxRows) {
+    const queries = [
+      Query.equal('user_id', userId),
+      Query.orderDesc('liked_at'),
+      Query.limit(pageSize),
+    ]
+    if (cursor) queries.push(Query.cursorAfter(cursor))
+
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LIKED_TRACKS_TABLE_ID,
+      queries,
+    })
+
+    const rows = result.rows as unknown as LikedTrackRow[]
+    if (rows.length === 0) break
+
+    all.push(...rows)
+    if (rows.length < pageSize) break
+
+    const lastId = rows[rows.length - 1]?.$id
+    if (!lastId || lastId === cursor) break
+    cursor = lastId
+  }
+
+  return all
+}
+
+/**
  * Busca curtidas remotas e sincroniza localStorage + UI (perfil / biblioteca).
  */
 export async function syncLikedTracksFromRemote(
@@ -135,17 +189,8 @@ export async function syncLikedTracksFromRemote(
   if (!id) return getLikedTracks()
 
   try {
-    const result = await tablesDB.listRows({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: LIKED_TRACKS_TABLE_ID,
-      queries: [
-        Query.equal('user_id', id),
-        Query.orderDesc('liked_at'),
-        Query.limit(LIKED_TRACKS_REMOTE_LIMIT),
-      ],
-    })
-
-    const remote = (result.rows as unknown as LikedTrackRow[])
+    const rows = await fetchAllLikedRows(id)
+    const remote = rows
       .map(rowToLikedEntry)
       .filter((item): item is LikedTrackEntry => item != null)
 
@@ -177,22 +222,47 @@ async function createLikedTrackRemote(
   if (existing) return
 
   const meta = buildRemotePayload(track)
-  await tablesDB.createRow({
-    databaseId: APPWRITE_DATABASE_ID,
-    tableId: LIKED_TRACKS_TABLE_ID,
-    rowId: ID.unique(),
-    data: {
-      user_id: userId,
-      track_id: track.id,
-      ...meta,
-      liked_at: likedAtIso,
-    },
-    permissions: [
-      Permission.read(Role.user(userId)),
-      Permission.update(Role.user(userId)),
-      Permission.delete(Role.user(userId)),
-    ],
-  })
+  const permissions = [
+    Permission.read(Role.user(userId)),
+    Permission.update(Role.user(userId)),
+    Permission.delete(Role.user(userId)),
+  ]
+
+  try {
+    await tablesDB.createRow({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LIKED_TRACKS_TABLE_ID,
+      rowId: ID.unique(),
+      data: {
+        user_id: userId,
+        track_id: track.id,
+        ...meta,
+        liked_at: likedAtIso,
+      },
+      permissions,
+    })
+  } catch (error) {
+    // Tabela ainda sem atributos album/release_date — grava o núcleo.
+    const { album: _a, release_date: _r, ...core } = meta
+    void _a
+    void _r
+    await tablesDB.createRow({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LIKED_TRACKS_TABLE_ID,
+      rowId: ID.unique(),
+      data: {
+        user_id: userId,
+        track_id: track.id,
+        ...core,
+        liked_at: likedAtIso,
+      },
+      permissions,
+    })
+    console.info(
+      '[Azuri] liked_tracks sem album/release_date no schema — gravado sem esses campos',
+      error instanceof Error ? error.message : error,
+    )
+  }
 }
 
 async function deleteLikedTrackRemote(
