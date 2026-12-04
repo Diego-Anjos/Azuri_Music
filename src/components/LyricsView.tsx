@@ -20,6 +20,7 @@ import {
   buildLyricsTrackKey,
   clearLyricsCache,
   clearLyricsSession,
+  ensureSuggestedOffsetApplied,
   fetchLyrics,
   fetchLyricsFromCandidate,
   getPlainLyricLines,
@@ -535,8 +536,8 @@ function LyricsSearchLoader() {
   )
 }
 
-/** Intervalo do relógio da letra (YouTube / <audio>) — destaque cravado na voz. */
-const LYRICS_CLOCK_MS = 120
+/** Antecipação perceptiva mínima — destaque ciano no ataque da sílaba. */
+const LYRICS_PERCEPTUAL_LEAD_SEC = 0.12
 
 /** Busca binária — O(log n) para destacar o verso ativo. */
 function findActiveLineIndex(lines: LyricLine[], currentTime: number): number {
@@ -678,6 +679,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   const [manualError, setManualError] = useState<string | null>(null)
   const [activeLineIndex, setActiveLineIndex] = useState(-1)
   const [clockTime, setClockTime] = useState(0)
+  const [syncOffset, setSyncOffset] = useState(0)
   const [aiSyncStatus, setAiSyncStatus] = useState<AiSyncUiStatus>('idle')
   const [isAiSyncing, setIsAiSyncing] = useState(false)
   const [backendOffline, setBackendOffline] = useState(false)
@@ -708,6 +710,8 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     isPlaying: false,
     preferStoreClock: false,
   })
+  /** Offset automático (LRC / Azuri AI) — sem ajuste manual na UI. */
+  const syncOffsetRef = useRef(0)
   const [retryNonce, setRetryNonce] = useState(0)
   /** Re-dispara o efeito de AI-Sync quando o anterior ainda estava em voo. */
   const [aiSyncRetryTick, setAiSyncRetryTick] = useState(0)
@@ -762,6 +766,13 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   tapSyncActiveRef.current = tapSyncActive
   currentTimeRef.current = clockTime
   trackIdRef.current = currentTrack?.id ?? null
+  syncOffsetRef.current = syncOffset
+
+  // Offset automático reinicia ao trocar faixa (Azuri AI calibra os timestamps)
+  useEffect(() => {
+    setSyncOffset(0)
+    syncOffsetRef.current = 0
+  }, [currentTrack?.id])
 
   // Só rebases quando o player store muda — NÃO a cada frame do RAF
   useEffect(() => {
@@ -858,6 +869,14 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         setError(null)
         setLoading(false)
         if (sessionHit.isAiSynced) setAiSyncStatus('done')
+        if (!sessionHit.isAiSynced) {
+          const applied = ensureSuggestedOffsetApplied(
+            targetTrackId,
+            sessionHit.suggestedOffset,
+          )
+          setSyncOffset(applied)
+          syncOffsetRef.current = applied
+        }
         return
       }
 
@@ -930,6 +949,14 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         } else if (result?.isAiSynced) {
           setAiSyncStatus('done')
         }
+        if (hasVerses && result && !result.isAiSynced) {
+          const applied = ensureSuggestedOffsetApplied(
+            targetTrackId,
+            result.suggestedOffset,
+          )
+          setSyncOffset(applied)
+          syncOffsetRef.current = applied
+        }
         lastFetchedKeyRef.current = targetTrackKey
       } catch (error) {
         console.warn('[Azuri Lyrics]', 'LyricsView.load', error)
@@ -986,11 +1013,19 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     }, 450)
   }
 
+  /** Tempo efetivo da letra: áudio + offset automático (Azuri AI) + lead perceptivo. */
+  function resolveLyricsClockTime(rawTime: number): number {
+    return (
+      rawTime + syncOffsetRef.current + LYRICS_PERCEPTUAL_LEAD_SEC
+    )
+  }
+
   /** Recalcula destaque + rolagem com o currentTime atual (pós ai-sync). */
   function resyncHighlightToPlayerClock(lines: LyricLine[]) {
-    const { currentTime: now } = readHybridClock(storeClockRef.current)
-    currentTimeRef.current = now
-    setClockTime(now)
+    const { currentTime: raw } = readHybridClock(storeClockRef.current)
+    const now = resolveLyricsClockTime(raw)
+    currentTimeRef.current = raw
+    setClockTime(raw)
     if (lines.length === 0) {
       setActiveLineIndex(-1)
       return
@@ -1006,18 +1041,47 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     })
   }
 
-  // Clock 120ms: <audio> nativo OU vídeo YouTube (Clipe / Clipe + Letra)
+  // Clock ~60fps via rAF: lê audioRef.current.currentTime (Azuri AI sync)
   useEffect(() => {
-    let timer = 0
+    let rafId = 0
     let running = true
+    let lastUiFrame = 0
 
-    const tick = () => {
+    const tick = (frameTime: number) => {
       if (!running) return
-      const { currentTime: now } = readHybridClock(storeClockRef.current)
-      setClockTime(now)
-      currentTimeRef.current = now
+      const { currentTime: raw } = readHybridClock(storeClockRef.current)
+      const lyricTime = resolveLyricsClockTime(raw)
+      currentTimeRef.current = raw
 
-      // Sempre linesRef — nunca closure antiga após troca de timestamps
+      // Throttle setState ~60fps (evita excesso se o monitor for 120/144Hz)
+      if (frameTime - lastUiFrame >= 16) {
+        lastUiFrame = frameTime
+        setClockTime(raw)
+
+        const lines = linesRef.current
+        const current = lyricsRef.current
+        if (tapSyncActiveRef.current) {
+          setActiveLineIndex(
+            Math.min(tapIndexRef.current, Math.max(lines.length - 1, 0)),
+          )
+        } else if (current?.synced && lines.length > 0) {
+          setActiveLineIndex(findActiveLineIndex(lines, lyricTime))
+        } else {
+          setActiveLineIndex(-1)
+        }
+      }
+
+      if (isPlaying || tapSyncActive) {
+        rafId = requestAnimationFrame(tick)
+      }
+    }
+
+    // Tick imediato (pause também atualiza uma vez)
+    {
+      const { currentTime: raw } = readHybridClock(storeClockRef.current)
+      const lyricTime = resolveLyricsClockTime(raw)
+      currentTimeRef.current = raw
+      setClockTime(raw)
       const lines = linesRef.current
       const current = lyricsRef.current
       if (tapSyncActiveRef.current) {
@@ -1025,22 +1089,21 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
           Math.min(tapIndexRef.current, Math.max(lines.length - 1, 0)),
         )
       } else if (current?.synced && lines.length > 0) {
-        setActiveLineIndex(findActiveLineIndex(lines, now))
+        setActiveLineIndex(findActiveLineIndex(lines, lyricTime))
       } else {
         setActiveLineIndex(-1)
       }
     }
 
-    tick()
     if (isPlaying || tapSyncActive) {
-      timer = window.setInterval(tick, LYRICS_CLOCK_MS)
+      rafId = requestAnimationFrame(tick)
     }
 
     return () => {
       running = false
-      if (timer) window.clearInterval(timer)
+      if (rafId) cancelAnimationFrame(rafId)
     }
-  }, [isPlaying, tapSyncActive, lyrics?.isAiSynced, lyrics?.lines?.length, embedded, isVideoMode])
+  }, [isPlaying, tapSyncActive, lyrics?.isAiSynced, lyrics?.lines?.length, embedded, isVideoMode, syncOffset])
 
   // Quando o player revela a duração real, recalcula smart sync (sem depender de progress)
   useEffect(() => {
@@ -1217,6 +1280,9 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       linesRef.current = merged.lines
       lyricsRef.current = merged
       setLyrics(merged)
+      // AI já alinhou ao áudio — zera offset fino (syncLyricsWithGemini também persiste 0)
+      setSyncOffset(0)
+      syncOffsetRef.current = 0
       // Destaca o verso certo no currentTime atual (evita freeze no índice antigo)
       resyncHighlightToPlayerClock(merged.lines)
       setAiSyncStatus('done')
@@ -1390,7 +1456,8 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     if (tapSyncActive || !hasLiveSync) return
     const audioDuration = resolveTrackDurationSec()
     if (audioDuration <= 0) return
-    const targetTime = Math.max(0, line.time)
+    // LRC time → áudio: compensa offset automático (Azuri AI / LRC)
+    const targetTime = Math.max(0, line.time - syncOffsetRef.current)
     seekTo(Math.min(1, Math.max(0, targetTime / audioDuration)))
   }
 
@@ -1554,12 +1621,13 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     Boolean(currentTrack) && !loading && !hasSyncedVerses
   const trackDurationSec = resolveTrackDurationSec()
   const lastSyncedTime = syncedLines[syncedLines.length - 1]?.time ?? 0
+  const lyricClockTime = clockTime + syncOffset
   const showInstrumentalOutro =
     !tapSyncActive &&
     hasLiveSync &&
     hasSyncedVerses &&
     activeLineIndex === syncedLines.length - 1 &&
-    clockTime >= lastSyncedTime &&
+    lyricClockTime >= lastSyncedTime &&
     trackDurationSec > 0 &&
     trackDurationSec - lastSyncedTime > 2.5 &&
     clockTime < trackDurationSec - 0.25
@@ -1705,15 +1773,17 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={handleSwapLyrics}
-              title="Remover esta letra e buscar outra versão"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
-            >
-              <RefreshCw className="size-3" strokeWidth={ICON_STROKE} />
-              Trocar letra
-            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSwapLyrics}
+                title="Remover esta letra e buscar outra versão"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
+              >
+                <RefreshCw className="size-3" strokeWidth={ICON_STROKE} />
+                Trocar letra
+              </button>
+            </div>
           </div>
         )}
 

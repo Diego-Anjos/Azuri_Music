@@ -1,37 +1,77 @@
-# Environment / secrets — nunca commitar chaves
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-*.local
-!.env.example
-!server/.env.example
+# =============================================================================
+# Azuri Music — .gitignore unificado (raiz; cobre client + server/)
+# =============================================================================
 
-# Dependencies
+# --- Dependências e Builds ---
 node_modules/
-
-# Build / distribution / caches
 dist/
 dist-ssr/
+build/
+server/dist/
 .vite/
+.cache/
 *.tsbuildinfo
+.output/
+.turbo
+.next
 
-# Logs / lint cache
+# --- Segredos e Variáveis de Ambiente ---
+.env
+.env.*
+!.env.example
+!server/.env.example
+server/.env
+server/.env.*
+*.pem
+*.key
+*.local
+
+# --- Artefatos de Stream / yt-dlp / Áudio Temporário ---
+*.part
+*.ytdl
+*.tmp
+*.temp
+cookies.txt
+*cookies*.txt
+server/cache/**
+!server/cache/.gitkeep
+server/tmp/
+server/temp/
+server/downloads/
+*.m4a
+*.opus
+*.webm
+*.mp3
+*-watch.html
+
+# --- Appwrite Local ---
+.appwrite/
+
+# --- Logs e Diagnósticos ---
+logs/
+*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 .eslintcache
 
-# OS / editors
-.DS_Store
-Thumbs.db
-.idea/
+# --- Editores e Sistema Operacional (Windows/macOS) ---
+.cursor/
 .vscode/*
 !.vscode/extensions.json
+.idea/
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
 
-# Uploads / temporários locais de teste
+# --- Uploads / temporários locais de teste ---
 uploads/
 !uploads/.gitkeep
 tmp/

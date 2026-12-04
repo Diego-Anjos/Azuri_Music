@@ -11,9 +11,14 @@ const CACHE_DIR = resolve(SERVER_ROOT, 'cache')
 const CACHE_FILE = resolve(CACHE_DIR, 'ai-lyrics.json')
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024
 const MIN_AUDIO_BYTES = 10_000
-const MIN_GAP_SEC = 0.25
+/** Timestamps estritamente crescentes: t[i] > t[i-1] + 0.6 */
+const MIN_GAP_SEC = 0.6
 /** Último verso deve chegar pelo menos até ~75% da duração. */
 const MIN_END_COVERAGE = 0.75
+/** Última linha cantada ~6–12s antes do fim; hard cap = duration − 2. */
+const HARD_CAP_TAIL_SEC = 2
+const LAST_LINE_OUTRO_MIN = 6
+const LAST_LINE_OUTRO_MAX = 12
 /** Salto máximo aceitável entre versos consecutivos (anomalia Gemini). */
 const MAX_LINE_JUMP_SEC = 35
 /** Fração máxima de linhas amontoadas nos últimos 10s da faixa. */
@@ -626,9 +631,26 @@ function isGeminiUnavailableError(err: unknown): boolean {
   )
 }
 
+/** Intro instrumental realista (8–22s) conforme duração/estilo. */
+function resolveIntroSeconds(durationSec: number, lineCount: number): number {
+  if (durationSec <= 90) return Math.min(12, Math.max(8, durationSec * 0.1))
+  if (durationSec >= 240 || lineCount <= 16) {
+    return Math.min(22, Math.max(14, durationSec * 0.12))
+  }
+  return Math.min(18, Math.max(10, durationSec * 0.11))
+}
+
+function resolveOutroLeadSeconds(durationSec: number): number {
+  const lead = Math.min(
+    LAST_LINE_OUTRO_MAX,
+    Math.max(LAST_LINE_OUTRO_MIN, durationSec * 0.04),
+  )
+  return Math.min(lead, Math.max(HARD_CAP_TAIL_SEC + 1, durationSec * 0.08))
+}
+
 /**
- * Timestamps proporcionais pela duração — fallback garantido quando a IA falha.
- * Nunca descartar letra já encontrada (lyrics.ovh / LRCLIB / Genius).
+ * Timestamps com intro/outro reais — fallback quando a IA falha.
+ * NÃO distribui linearmente de 0:00 até o fim.
  */
 export function buildProportionalSyncedLines(
   lines: string[],
@@ -642,17 +664,115 @@ export function buildProportionalSyncedLines(
     durationSeconds && durationSeconds > 0
       ? durationSeconds
       : Math.max(30, n * 3)
-  const start = Math.min(1.2, dur * 0.02)
-  const end = Math.max(start + (n - 1) * MIN_GAP_SEC, dur * 0.92)
+  const intro = resolveIntroSeconds(dur, n)
+  const outroLead = resolveOutroLeadSeconds(dur)
+  const hardCap = Math.max(intro + MIN_GAP_SEC, dur - HARD_CAP_TAIL_SEC)
+  const end = Math.min(hardCap, Math.max(intro + (n - 1) * MIN_GAP_SEC, dur - outroLead))
+  const start = Math.min(intro, end - (n - 1) * MIN_GAP_SEC)
   const span = Math.max(end - start, (n - 1) * MIN_GAP_SEC)
 
-  return cleaned.map((text, i) => {
+  const raw = cleaned.map((text, i) => {
     const time =
       n === 1
         ? start
         : Number((start + (span * i) / (n - 1)).toFixed(2))
     return { time, text }
   })
+  return normalizeAiTimestamps(raw, dur)
+}
+
+/**
+ * Normaliza timestamps Gemini: estritamente crescentes (gap ≥ 0.6s),
+ * nunca ultrapassam durationSeconds − 2, última linha 6–12s antes do fim.
+ */
+export function normalizeAiTimestamps(
+  synced: AiSyncedLine[],
+  durationSec: number | null,
+): AiSyncedLine[] {
+  if (synced.length === 0) return synced
+
+  const dur =
+    durationSec && durationSec > 0 ? durationSec : null
+  const hardCap = dur != null ? Math.max(0, dur - HARD_CAP_TAIL_SEC) : null
+  const preferredLast =
+    dur != null
+      ? Math.min(
+          hardCap ?? dur,
+          Math.max(
+            resolveIntroSeconds(dur, synced.length) +
+              (synced.length - 1) * MIN_GAP_SEC,
+            dur - resolveOutroLeadSeconds(dur),
+          ),
+        )
+      : null
+
+  let prev = -MIN_GAP_SEC
+  const next = synced.map((line, idx) => {
+    const remaining = synced.length - idx - 1
+    let time = Number(line.time)
+    if (!Number.isFinite(time) || time < 0) time = prev + MIN_GAP_SEC
+    if (time <= prev + MIN_GAP_SEC) time = prev + MIN_GAP_SEC + 0.01
+
+    if (hardCap != null) {
+      const maxAllowed = hardCap - remaining * MIN_GAP_SEC
+      if (time > maxAllowed) time = Math.max(prev + MIN_GAP_SEC + 0.01, maxAllowed)
+      if (time > hardCap) time = hardCap
+    }
+
+    // Última linha: reserva outro instrumental
+    if (idx === synced.length - 1 && preferredLast != null) {
+      time = Math.min(time, preferredLast)
+      if (time <= prev + MIN_GAP_SEC) {
+        time = Math.min(hardCap ?? preferredLast, prev + MIN_GAP_SEC + 0.01)
+      }
+    }
+
+    time = Number(time.toFixed(2))
+    prev = time
+    return { ...line, time }
+  })
+
+  return next
+}
+
+/** Espalha timestamps para cobrir a janela vocal (intro→outro) sem linear 0→fim. */
+function stretchTimestampsToDuration(
+  synced: AiSyncedLine[],
+  durationSeconds: number | null,
+): AiSyncedLine[] {
+  if (synced.length === 0) return synced
+  if (!durationSeconds || durationSeconds <= 0) {
+    return normalizeAiTimestamps(synced, null)
+  }
+
+  const intro = resolveIntroSeconds(durationSeconds, synced.length)
+  const end = Math.max(
+    intro + (synced.length - 1) * MIN_GAP_SEC,
+    durationSeconds - resolveOutroLeadSeconds(durationSeconds),
+  )
+  const hardCap = durationSeconds - HARD_CAP_TAIL_SEC
+  const targetEnd = Math.min(end, hardCap)
+
+  const times = synced.map((line) => line.time)
+  const minT = Math.min(...times)
+  const maxT = Math.max(...times)
+  const span = Math.max(maxT - minT, 1e-3)
+
+  const stretched = synced.map((line, i) => {
+    const ratio = (line.time - minT) / span
+    const time = intro + ratio * Math.max(targetEnd - intro, (synced.length - 1) * MIN_GAP_SEC)
+    return { ...line, time: Number(time.toFixed(2)) }
+  })
+
+  // Garante última linha no alvo
+  if (stretched.length > 0) {
+    stretched[stretched.length - 1] = {
+      ...stretched[stretched.length - 1],
+      time: Number(targetEnd.toFixed(2)),
+    }
+  }
+
+  return normalizeAiTimestamps(stretched, durationSeconds)
 }
 
 /** gemini-2.5-flash → em 503/429 tenta 2.0-flash / 2.5-flash-lite uma vez. */
@@ -712,7 +832,7 @@ function hasTimestampAnomalies(
   }
 
   if (durationSec && durationSec > 0) {
-    const hardCap = Math.max(0, durationSec - 0.5)
+    const hardCap = Math.max(0, durationSec - HARD_CAP_TAIL_SEC)
     if (synced.some((line) => line.time > hardCap + 1e-6)) return true
 
     const tailStart = Math.max(0, durationSec - TAIL_WINDOW_SEC)
@@ -724,39 +844,14 @@ function hasTimestampAnomalies(
 }
 
 /**
- * Força ordem estritamente crescente (gap ≥ 0.25s) e teto duration-0.5.
+ * Força ordem estritamente crescente (t[i] > t[i-1] + 0.6) e teto duration−2.
  * Não faz stretch global — evita jogar versos para o fim da faixa.
  */
 function enforceMonotonicTimestamps(
   synced: AiSyncedLine[],
   durationSec: number | null,
 ): AiSyncedLine[] {
-  if (synced.length === 0) return synced
-
-  const hardCap =
-    durationSec && durationSec > 0
-      ? Math.max(0, durationSec - 0.5)
-      : Number.POSITIVE_INFINITY
-
-  let prev = -MIN_GAP_SEC
-  return synced.map((line, idx) => {
-    const remaining = synced.length - idx - 1
-    let time = Number(line.time)
-    if (!Number.isFinite(time) || time < 0) time = prev + MIN_GAP_SEC
-    if (time < prev + MIN_GAP_SEC) time = prev + MIN_GAP_SEC
-
-    if (Number.isFinite(hardCap)) {
-      const maxAllowed = hardCap - remaining * MIN_GAP_SEC
-      if (time > maxAllowed) {
-        time = Math.max(prev + MIN_GAP_SEC, maxAllowed)
-      }
-      if (time > hardCap) time = hardCap
-    }
-
-    time = Number(time.toFixed(2))
-    prev = time
-    return { ...line, time }
-  })
+  return normalizeAiTimestamps(synced, durationSec)
 }
 
 /**
@@ -801,7 +896,8 @@ function sanitizeSyncedTimestamps(
     if (
       durationSec &&
       durationSec > 0 &&
-      (right - left > durationSec * 0.6 || right > durationSec - 0.5)
+      (right - left > durationSec * 0.6 ||
+        right > durationSec - HARD_CAP_TAIL_SEC)
     ) {
       continue
     }
@@ -892,6 +988,78 @@ function rebuildSyncedLines(
   return sanitizeSyncedTimestamps(synced, durationSec)
 }
 
+/** Infere gênero/idioma a partir de título, artista e texto das linhas. */
+function inferGenreAndLanguage(
+  title: string,
+  artist: string,
+  lines: string[],
+): string {
+  const blob = `${title} ${artist} ${lines.slice(0, 12).join(' ')}`
+  const hasKana = /[\u3040-\u30ff]/.test(blob)
+  const hasCJK = /[\u4e00-\u9fff]/.test(blob)
+  const hasHangul = /[\uac00-\ud7af]/.test(blob)
+  const lower = blob.toLowerCase()
+
+  if (
+    /vtuber|hololive|nijisanji|phase connect|vspo|virtua|remilia|bandxz/i.test(
+      blob,
+    )
+  ) {
+    return hasKana || hasCJK ? 'J-Pop / Anime / VTuber' : 'VTuber / Online pop'
+  }
+  if (hasKana || /anime|j-?pop|vocaloid|utsuro|yorushika/i.test(lower)) {
+    return 'J-Pop / Anime'
+  }
+  if (hasHangul || /k-?pop|kpop/i.test(lower)) return 'K-Pop'
+  if (hasCJK) return 'C-Pop / Mandopop'
+  if (/trap|drill|808|phonk/i.test(lower)) return 'Trap / Hip-Hop'
+  if (/edm|techno|house|trance|dnb|drum\s*&?\s*bass|electronic/i.test(lower)) {
+    return 'Eletrônica'
+  }
+  if (/rock|metal|punk|indie/i.test(lower)) return 'Rock / Indie'
+  if (/r&b|rnb|soul/i.test(lower)) return 'R&B'
+  return 'Pop / Geral'
+}
+
+function buildDurationSyncPrompt(options: {
+  title: string
+  artist: string
+  lines: string[]
+  durationSeconds: number
+  genreHint: string
+}): string {
+  const { title, artist, lines, durationSeconds, genreHint } = options
+  const numbered = lines.map((line, i) => `${i}: ${line}`).join('\n')
+  const introMin = 8
+  const introMax = 22
+  const introHint = resolveIntroSeconds(durationSeconds, lines.length)
+  const outroHint = resolveOutroLeadSeconds(durationSeconds)
+  const lastCap = Math.max(0, durationSeconds - HARD_CAP_TAIL_SEC)
+
+  return `Você é um sincronizador de letras LRC profissional (NÃO distribua linearmente de 0:00 ao fim).
+
+DADOS OBRIGATÓRIOS:
+- durationSeconds (exato): ${durationSeconds}
+- gênero/idioma inferido: ${genreHint}
+- totalLines: ${lines.length}
+- Faixa: "${title}" — ${artist}
+
+ESTRUTURA TEMPORAL OBRIGATÓRIA:
+1. Reserve uma INTRODUÇÃO INSTRUMENTAL realista de ${introMin}s a ${introMax}s (sugestão para este estilo/duração: ~${introHint.toFixed(1)}s) ANTES da primeira linha cantada.
+2. Inclua PAUSAS INSTRUMENTAIS entre estrofes/refrões (1.5–4s) — não cole verso atrás de verso.
+3. A ÚLTIMA linha cantada deve terminar cerca de ${LAST_LINE_OUTRO_MIN}s a ${LAST_LINE_OUTRO_MAX}s antes do fim (alvo ~${(durationSeconds - outroHint).toFixed(1)}s), deixando outro instrumental.
+4. Timestamps estritamente crescentes: startTime[i] > startTime[i-1] + ${MIN_GAP_SEC}.
+5. Nenhum startTime pode ultrapassar durationSeconds - ${HARD_CAP_TAIL_SEC} (= ${lastCap.toFixed(1)}s).
+
+NÃO faça distribuição uniforme 0→${durationSeconds}. Siga intro → versos → refrões → ponte → refrão final → outro.
+Preserve TODAS as ${lines.length} linhas (índices 0…${lines.length - 1}). Não invente nem omita texto.
+
+Versos:
+${numbered}
+
+Responda apenas JSON: { "alignments": [{ "index": number, "startTime": number }] }`
+}
+
 function buildAlignmentPrompt(
   title: string,
   artist: string,
@@ -900,12 +1068,23 @@ function buildAlignmentPrompt(
   retry = false,
 ) {
   const numbered = lines.map((line, i) => `${i}: ${line}`).join('\n')
-  const durationLabel =
-    durationSeconds && durationSeconds > 0
-      ? `${Math.round(durationSeconds)}s (${Math.floor(durationSeconds / 60)}:${String(
-          Math.round(durationSeconds % 60),
-        ).padStart(2, '0')})`
-      : 'desconhecida'
+  const genreHint = inferGenreAndLanguage(title, artist, lines)
+  const durationExact =
+    durationSeconds && durationSeconds > 0 ? durationSeconds : null
+  const durationLabel = durationExact
+    ? `${durationExact.toFixed(2)}s (${Math.floor(durationExact / 60)}:${String(
+        Math.round(durationExact % 60),
+      ).padStart(2, '0')})`
+    : 'desconhecida'
+  const introHint = durationExact
+    ? resolveIntroSeconds(durationExact, lines.length)
+    : 12
+  const outroHint = durationExact
+    ? resolveOutroLeadSeconds(durationExact)
+    : 8
+  const lastCap = durationExact
+    ? Math.max(0, durationExact - HARD_CAP_TAIL_SEC)
+    : null
 
   const retryBlock = retry
     ? `
@@ -916,30 +1095,39 @@ Você DEVE retornar alignments com TODOS os índices de 0 até ${lines.length - 
 
   return `Ouça atentamente a faixa de áudio COMPLETA e alinhe CADA índice da letra com o segundo exato (startTime, número decimal) em que a voz começa a cantar aquela linha.
 ${retryBlock}
-Duração real da faixa (durationSeconds): ${durationLabel}.
-Use essa duração como âncora absoluta. Distribua os timestamps pela estrutura REAL da música:
-introdução → versos → refrões → ponte (bridge) → refrão final → finalização/outro.
-NÃO comprima tudo nos primeiros 75% do tempo. Os últimos versos (ponte, refrão final, vocalizações finais) devem cair perto do encerramento vocal, tipicamente após ${
-    durationSeconds && durationSeconds > 0
-      ? Math.round(durationSeconds * 0.75)
-      : '75% da duração'
-  }s e próximos do fim da faixa.
+DADOS OBRIGATÓRIOS DA FAIXA:
+- durationSeconds (exato): ${durationExact ?? 'null'} (${durationLabel})
+- gênero/idioma inferido: ${genreHint}
+- totalLines: ${lines.length}
 
-REGRAS OBRIGATÓRIAS — LETRA INTEGRAL:
-1. Nunca resuma, abrevie ou omita refrões repetidos, pontes (bridge), vocalizações finais (outro) ou qualquer linha.
-2. Retorne absolutamente TODAS as ${lines.length} linhas fornecidas (índices 0…${lines.length - 1}).
-3. Preserve a letra de referência (LRCLIB/Genius) linha a linha — não invente, não funda e não pule versos.
-4. alignments DEVE conter exatamente um objeto por índice (cobertura 100%).
-5. Ignore apenas intros instrumentais sem voz e tags estruturais que não estejam na lista; NÃO ignore linhas listadas.
+NÃO distribua as linhas linearmente de 0:00 até o fim. Use a estrutura REAL:
+introdução instrumental (~${introHint.toFixed(1)}s, faixa típica 8–22s conforme estilo) → versos → refrões → pausas instrumentais entre estrofes → ponte → refrão final → outro.
 
-IMPORTANTE — compatibilidade áudio↔letra:
-Retorne matchesAudio: true somente se a letra fornecida corresponder claramente à música ouvida.
-Retorne matchesAudio: false se a letra for claramente de outra música, for tradução intercalada, ou não bater com o que se ouve no áudio.
-Se matchesAudio for false, ainda assim pode devolver alignments vazios.
+REGRAS DE TIMING:
+1. Primeira linha cantada DEPOIS da intro instrumental (não em 0.0s salvo se a voz entrar imediatamente).
+2. Pausas instrumentais entre estrofes/refrões quando o áudio silencia ou só tem beat.
+3. Última linha cantada ~${LAST_LINE_OUTRO_MIN}–${LAST_LINE_OUTRO_MAX}s antes do fim (alvo ~${
+    durationExact ? (durationExact - outroHint).toFixed(1) : 'fim−8'
+  }s).
+4. startTime estritamente crescentes: t[i] > t[i-1] + ${MIN_GAP_SEC}.
+5. Nenhum startTime > durationSeconds - ${HARD_CAP_TAIL_SEC}${
+    lastCap != null ? ` (= ${lastCap.toFixed(1)}s)` : ''
+  }.
+
+REGRAS — LETRA INTEGRAL:
+1. Nunca resuma, abrevie ou omita refrões, pontes, outro ou qualquer linha.
+2. Retorne TODAS as ${lines.length} linhas (índices 0…${lines.length - 1}).
+3. Preserve a letra de referência linha a linha — não invente, não funda, não pule.
+4. alignments com exatamente um objeto por índice.
+5. Ignore só intros instrumentais sem voz; NÃO ignore linhas listadas.
+
+COMPATIBILIDADE áudio↔letra:
+matchesAudio: true só se a letra corresponder ao áudio; false se for outra música/tradução intercalada.
 
 Faixa: "${title}" — ${artist}
-durationSeconds: ${durationSeconds && durationSeconds > 0 ? durationSeconds : 'null'}
+durationSeconds: ${durationExact ?? 'null'}
 totalLines: ${lines.length}
+genreHint: ${genreHint}
 
 Versos numerados (NÃO OMITA NENHUM):
 ${numbered}
@@ -1250,12 +1438,12 @@ export async function trySyncPlainLyricsWithGemini(input: {
       })
     }
 
-    const syncedLines = rebuildSyncedLines(
+    const rebuilt = rebuildSyncedLines(
       lines,
       parsed.alignments ?? [],
       durationSeconds,
     )
-    if (!syncedLines || syncedLines.length !== lines.length) {
+    if (!rebuilt || rebuilt.length !== lines.length) {
       console.warn(
         '[Azuri Lyrics]',
         'gemini.sync',
@@ -1270,6 +1458,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
         trackId,
       })
     }
+    const syncedLines = normalizeAiTimestamps(rebuilt, durationSeconds)
 
     writeCachedLines(
       artist,
@@ -1334,7 +1523,7 @@ async function trySyncPlainLyricsByDuration(input: {
   })
 
   try {
-    const numbered = lines.map((line, i) => `${i}: ${line}`).join('\n')
+    const genreHint = inferGenreAndLanguage(title, artist, lines)
     const response = await withTimeout(
       generateContentWithModelFallback(
         apiKey,
@@ -1344,19 +1533,13 @@ async function trySyncPlainLyricsByDuration(input: {
               role: 'user',
               parts: [
                 {
-                  text: `Você é um sincronizador de letras LRC. Gere timestamps aproximados (startTime em segundos) para CADA linha da letra abaixo, cobrindo a duração total da faixa (${Math.round(durationSeconds)}s).
-
-Estrutura típica: intro → versos → refrões → ponte → refrão final → outro.
-NÃO comprima nos primeiros 75%. O último verso deve cair perto do fim (~${Math.round(durationSeconds * 0.9)}s).
-Preserve TODAS as ${lines.length} linhas (índices 0…${lines.length - 1}). Não invente nem omita texto.
-
-Faixa: "${title}" — ${artist}
-durationSeconds: ${durationSeconds}
-
-Versos:
-${numbered}
-
-Responda apenas JSON: { "alignments": [{ "index": number, "startTime": number }] }`,
+                  text: buildDurationSyncPrompt({
+                    title,
+                    artist,
+                    lines,
+                    durationSeconds,
+                    genreHint,
+                  }),
                 },
               ],
             },
@@ -1395,18 +1578,19 @@ Responda apenas JSON: { "alignments": [{ "index": number, "startTime": number }]
     }
 
     const parsed = JSON.parse(rawText) as GeminiParseResult
-    const syncedLines = rebuildSyncedLines(
+    const rebuilt = rebuildSyncedLines(
       lines,
       parsed.alignments ?? [],
       durationSeconds,
     )
-    if (!syncedLines || syncedLines.length !== lines.length) {
+    if (!rebuilt || rebuilt.length !== lines.length) {
       return proportionalSyncResult(
         lines,
         durationSeconds,
         'Alignments incompletos no duration-sync',
       )
     }
+    const syncedLines = normalizeAiTimestamps(rebuilt, durationSeconds)
 
     // Cache por trackId mesmo sem áudio — evita reprocessar
     writeCachedLines(
@@ -1705,8 +1889,13 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
       `[AI-Sync] Concluído (${outcome.syncedLines.length} versos, last=${outcome.syncedLines.at(-1)?.time ?? 0}s / ${outcome.durationSeconds ?? '?'}s)`,
     )
 
+    const normalized = normalizeAiTimestamps(
+      outcome.syncedLines,
+      outcome.durationSeconds,
+    )
+
     res.status(200).json({
-      syncedLines: outcome.syncedLines,
+      syncedLines: normalized,
       source: outcome.source,
       matchesAudio: true,
       durationSeconds: outcome.durationSeconds,

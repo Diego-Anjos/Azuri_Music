@@ -6,20 +6,22 @@
  * - Table ID: 6b12a4fe0000fb3a8717
  * - Env: VITE_APPWRITE_USER_LAST_PLAYED_TABLE_ID
  *
- * ### Atributos (criar no Console Appwrite → Databases → azuri_db → user_last_played)
- * | Key              | Type     | Size  | Required | Default | Index                          |
- * |------------------|----------|-------|----------|---------|--------------------------------|
- * | user_id          | string   | 64    | yes      | —       | unique (key: user_id_unique)   |
- * | track_id         | string   | 64    | yes      | —       | —                              |
- * | title            | string   | 200   | yes      | —       | —                              |
- * | artist           | string   | 200   | yes      | —       | —                              |
- * | album            | string   | 200   | no       | —       | —                              |
- * | release_date     | string   | 32    | no       | —       | —                              |
- * | cover_url        | string   | 500   | no       | —       | —                              |
- * | duration         | float    | —     | no       | 0       | —                              |
- * | progress_seconds | float    | —     | no       | 0       | —                              |
- * | track_payload    | string   | 16384 | no       | —       | —                              |
- * | updated_at       | datetime | —     | no       | —       | —                              |
+ * ### Atributos (camelCase estrito no Console Appwrite)
+ * | Key             | Type    | Size | Required | Default | Index                       |
+ * |-----------------|---------|------|----------|---------|-----------------------------|
+ * | userId          | string  | 64   | yes      | —       | unique (key: userId_unique) |
+ * | trackId         | string  | 64   | yes      | —       | —                           |
+ * | title           | string  | 200  | yes      | —       | —                           |
+ * | artist          | string  | 200  | yes      | —       | —                           |
+ * | album           | string  | 200  | no       | —       | —                           |
+ * | releaseDate     | string  | 32   | no       | —       | —                           |
+ * | coverUrl        | string  | 500  | no       | —       | —                           |
+ * | duration        | float   | —    | no       | 0       | —                           |
+ * | progressSeconds | float   | —    | no       | 0       | —                           |
+ * | shuffle         | boolean | —    | no       | false   | —                           |
+ * | repeatMode      | string  | 8    | no       | off     | —                           |
+ * | volume          | float   | —    | no       | 0.5     | —                           |
+ * | isMuted         | boolean | —    | no       | false   | —                           |
  *
  * ### Permissões da tabela (Row security / Permissions)
  * - Create: Users (qualquer autenticado) — ou Role.users()
@@ -32,7 +34,6 @@
  */
 
 import {
-  account,
   APPWRITE_DATABASE_ID,
   USER_LAST_PLAYED_TABLE_ID,
   ID,
@@ -55,13 +56,21 @@ export const PLAYER_PREFS_USER_PREFIX = 'azuri_player_prefs_'
 /** Chave legada (só volume) — migrada automaticamente. */
 const LEGACY_VOLUME_STORAGE_KEY = 'azuri_player_volume'
 
-export type PlayerRepeatPreference = 'off' | 'all'
+export type PlayerRepeatPreference = 'off' | 'all' | 'one'
 
 export type PlayerPreferences = {
   volume: number
   isMuted: boolean
   shuffle: boolean
   repeat: PlayerRepeatPreference
+}
+
+/** Controles gravados nas colunas de user_last_played. */
+export type UserLastPlayedControls = {
+  shuffle: boolean
+  repeatMode: PlayerRepeatPreference
+  volume: number
+  isMuted: boolean
 }
 
 export type AzuriPlayerPrefsRemote = PlayerPreferences & {
@@ -75,20 +84,26 @@ const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
   repeat: 'off',
 }
 
-const VOLUME_PREFS_DEBOUNCE_MS = 500
+/** Fallback quando o usuário altera controles sem faixa atual (schema required). */
+export const EMPTY_LAST_PLAYED_TRACK: PlayerTrack = {
+  id: 'none',
+  name: 'Nenhuma música',
+  artists: [{ name: '' }],
+}
+
+const VOLUME_PREFS_DEBOUNCE_MS = 600
 let volumePrefsDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let volumePrefsDebouncePayload: PlayerPreferences | null = null
 let prefsAuthFailureSilenced = false
 
 const REMOTE_LIMITS = {
-  user_id: 64,
-  track_id: 64,
+  userId: 64,
+  trackId: 64,
   title: 200,
   artist: 200,
   album: 200,
-  release_date: 32,
-  cover_url: 500,
-  track_payload: 16384,
+  releaseDate: 32,
+  coverUrl: 500,
 } as const
 
 const REMOTE_DEBOUNCE_MS = 750
@@ -107,6 +122,11 @@ export type UserLastPlayedState = {
   track: PlayerTrack
   updatedAt: string
   remoteRowId?: string
+  /** Presentes quando o documento/local já tem as colunas de controles. */
+  shuffle?: boolean
+  repeatMode?: PlayerRepeatPreference
+  volume?: number
+  isMuted?: boolean
 }
 
 /** Evita upserts concorrentes duplicados para o mesmo usuário. */
@@ -117,8 +137,9 @@ let authFailureSilenced = false
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let debouncePayload: {
   userId: string
-  track: PlayerTrack
+  track: PlayerTrack | null
   progressSeconds: number
+  controls?: Partial<UserLastPlayedControls>
 } | null = null
 
 function storageKey(userId: string): string {
@@ -232,14 +253,54 @@ function parseUpdatedAt(value: string | number | undefined): string {
   return new Date().toISOString()
 }
 
+function normalizeRepeatMode(value: unknown): PlayerRepeatPreference {
+  if (value === 'all' || value === 'one') return value
+  return 'off'
+}
+
+function controlsFromUnknown(
+  source: Record<string, unknown> | null | undefined,
+): Partial<UserLastPlayedControls> {
+  if (!source) return {}
+  const out: Partial<UserLastPlayedControls> = {}
+
+  if ('shuffle' in source && source.shuffle != null) {
+    out.shuffle = Boolean(source.shuffle)
+  }
+  if ('repeatMode' in source && source.repeatMode != null) {
+    out.repeatMode = normalizeRepeatMode(source.repeatMode)
+  } else if ('repeat' in source && source.repeat != null) {
+    out.repeatMode = normalizeRepeatMode(source.repeat)
+  }
+  if ('volume' in source && source.volume != null) {
+    const n = Number(source.volume)
+    if (Number.isFinite(n)) out.volume = clampPrefVolume(n)
+  }
+  if ('isMuted' in source && source.isMuted != null) {
+    out.isMuted = Boolean(source.isMuted)
+  }
+  return out
+}
+
+function resolveTrackForSave(
+  track: PlayerTrack | null | undefined,
+  fallback?: PlayerTrack | null,
+): PlayerTrack {
+  if (track?.id) return track
+  if (fallback?.id && fallback.id !== 'none') return fallback
+  return EMPTY_LAST_PLAYED_TRACK
+}
+
 function stateFromParts(
   userId: string,
   track: PlayerTrack,
   progressSeconds: number,
   updatedAt = new Date().toISOString(),
   remoteRowId?: string,
+  controls?: Partial<UserLastPlayedControls>,
 ): UserLastPlayedState {
-  const duration = trackDurationSeconds(track)
+  const safeTrack = track?.id ? track : EMPTY_LAST_PLAYED_TRACK
+  const duration = trackDurationSeconds(safeTrack)
   const safeProgress = Math.max(
     0,
     Math.min(
@@ -248,19 +309,30 @@ function stateFromParts(
     ),
   )
 
+  const isPlaceholder = safeTrack.id === 'none'
+  const artistLabel = isPlaceholder
+    ? (safeTrack.artists?.[0]?.name ?? '')
+    : buildArtistLabel(safeTrack)
+
   return {
     userId,
-    trackId: track.id,
-    title: track.name,
-    artist: buildArtistLabel(track),
-    album: track.album?.name?.trim() || null,
-    releaseDate: track.album?.release_date?.trim() || null,
-    coverUrl: track.album?.images?.[0]?.url ?? '',
+    trackId: safeTrack.id || 'none',
+    title: safeTrack.name?.trim() || 'Nenhuma música',
+    artist: artistLabel,
+    album: safeTrack.album?.name?.trim() || null,
+    releaseDate: safeTrack.album?.release_date?.trim() || null,
+    coverUrl: safeTrack.album?.images?.[0]?.url ?? '',
     duration,
     progressSeconds: Number.isFinite(safeProgress) ? safeProgress : 0,
-    track,
+    track: safeTrack,
     updatedAt,
     remoteRowId,
+    ...(controls?.shuffle !== undefined ? { shuffle: controls.shuffle } : {}),
+    ...(controls?.repeatMode !== undefined
+      ? { repeatMode: controls.repeatMode }
+      : {}),
+    ...(controls?.volume !== undefined ? { volume: controls.volume } : {}),
+    ...(controls?.isMuted !== undefined ? { isMuted: controls.isMuted } : {}),
   }
 }
 
@@ -269,21 +341,24 @@ function rowToState(
   row: UserLastPlayedRow,
 ): UserLastPlayedState | null {
   let track: PlayerTrack | null = null
-  if (row.track_payload?.trim()) {
+  const legacyPayload = row.track_payload?.trim()
+  if (legacyPayload) {
     try {
-      const parsed = JSON.parse(row.track_payload) as unknown
+      const parsed = JSON.parse(legacyPayload) as unknown
       if (isValidPlayerTrack(parsed)) track = parsed
     } catch {
       // fallback abaixo
     }
   }
 
-  const trackId = row.track_id?.trim() || track?.id
+  const trackId =
+    row.trackId?.trim() || row.track_id?.trim() || track?.id
   if (!trackId) return null
 
-  const cover = row.cover_url?.trim() || ''
+  const cover = row.coverUrl?.trim() || row.cover_url?.trim() || ''
   const rowAlbum = row.album?.trim() || undefined
-  const rowRelease = row.release_date?.trim() || undefined
+  const rowRelease =
+    row.releaseDate?.trim() || row.release_date?.trim() || undefined
 
   if (!track) {
     track = {
@@ -303,7 +378,7 @@ function rowToState(
       },
     }
   } else {
-    // Mescla colunas album/release_date do row quando o payload veio incompleto
+    // Mescla colunas album/releaseDate do row quando o payload veio incompleto
     const albumName = track.album?.name?.trim() || rowAlbum
     const releaseDate = track.album?.release_date?.trim() || rowRelease
     const images =
@@ -337,15 +412,26 @@ function rowToState(
     track = { ...track, duration_ms: durationFromRow * 1000 }
   }
 
+  const controls = controlsFromUnknown(
+    row as unknown as Record<string, unknown>,
+  )
+
+  const progress =
+    typeof row.progressSeconds === 'number' &&
+    Number.isFinite(row.progressSeconds)
+      ? row.progressSeconds
+      : typeof row.progress_seconds === 'number' &&
+          Number.isFinite(row.progress_seconds)
+        ? row.progress_seconds
+        : 0
+
   return stateFromParts(
     userId,
     track,
-    typeof row.progress_seconds === 'number' &&
-      Number.isFinite(row.progress_seconds)
-      ? row.progress_seconds
-      : 0,
-    parseUpdatedAt(row.updated_at),
+    progress,
+    parseUpdatedAt(row.updatedAt ?? row.updated_at),
     row.$id,
+    controls,
   )
 }
 
@@ -356,6 +442,9 @@ function readLocal(userId: string): UserLastPlayedState | null {
     const parsed = JSON.parse(raw) as Partial<UserLastPlayedState>
     if (!parsed || typeof parsed !== 'object') return null
     if (!isValidPlayerTrack(parsed.track)) return null
+    const controls = controlsFromUnknown(
+      parsed as unknown as Record<string, unknown>,
+    )
     return stateFromParts(
       userId,
       parsed.track,
@@ -364,6 +453,7 @@ function readLocal(userId: string): UserLastPlayedState | null {
         ? parsed.updatedAt
         : new Date().toISOString(),
       parsed.remoteRowId,
+      controls,
     )
   } catch {
     return null
@@ -385,36 +475,43 @@ function writeLocal(state: UserLastPlayedState) {
   }
 }
 
+/**
+ * Payload camelCase estrito para user_last_played.
+ * Sempre inclui os 4 obrigatórios (userId, trackId, title, artist) —
+ * inclusive em updates só de volume/shuffle/repeatMode.
+ */
 function buildRemoteData(state: UserLastPlayedState) {
-  let payload = ''
-  try {
-    payload = JSON.stringify(state.track)
-  } catch {
-    payload = ''
-  }
-  if (payload.length > REMOTE_LIMITS.track_payload) {
-    payload = payload.slice(0, REMOTE_LIMITS.track_payload)
-  }
+  const trackId =
+    clampField(state.trackId, REMOTE_LIMITS.trackId) || 'none'
+  const title =
+    clampField(state.title, REMOTE_LIMITS.title) || 'Nenhuma música'
+  const artist = clampField(state.artist, REMOTE_LIMITS.artist)
 
-  return {
-    user_id: clampField(state.userId, REMOTE_LIMITS.user_id),
-    track_id: clampField(state.trackId, REMOTE_LIMITS.track_id),
-    title: clampField(state.title, REMOTE_LIMITS.title) || 'Faixa',
-    artist: clampField(state.artist, REMOTE_LIMITS.artist) || 'Artista',
+  const data: Record<string, unknown> = {
+    userId: clampField(state.userId, REMOTE_LIMITS.userId),
+    trackId,
+    title,
+    artist,
     album: state.album
       ? clampField(state.album, REMOTE_LIMITS.album)
       : null,
-    release_date: state.releaseDate
-      ? clampField(state.releaseDate, REMOTE_LIMITS.release_date)
+    releaseDate: state.releaseDate
+      ? clampField(state.releaseDate, REMOTE_LIMITS.releaseDate)
       : null,
-    cover_url: clampField(state.coverUrl, REMOTE_LIMITS.cover_url),
+    coverUrl: clampField(state.coverUrl, REMOTE_LIMITS.coverUrl),
     duration: Number.isFinite(state.duration) ? state.duration : 0,
-    progress_seconds: Number.isFinite(state.progressSeconds)
+    progressSeconds: Number.isFinite(state.progressSeconds)
       ? state.progressSeconds
       : 0,
-    track_payload: payload,
-    updated_at: state.updatedAt,
+    shuffle: Boolean(state.shuffle ?? false),
+    repeatMode: normalizeRepeatMode(state.repeatMode ?? 'off'),
+    volume: clampPrefVolume(
+      state.volume !== undefined ? state.volume : DEFAULT_PLAYER_PREFERENCES.volume,
+    ),
+    isMuted: Boolean(state.isMuted ?? false),
   }
+
+  return data
 }
 
 async function findRowByUserId(
@@ -423,22 +520,34 @@ async function findRowByUserId(
   const result = await tablesDB.listRows({
     databaseId: APPWRITE_DATABASE_ID,
     tableId: USER_LAST_PLAYED_TABLE_ID,
-    queries: [Query.equal('user_id', userId), Query.limit(1)],
+    queries: [Query.equal('userId', userId), Query.limit(1)],
   })
   const row = result.rows[0] as unknown as UserLastPlayedRow | undefined
   return row ?? null
 }
 
+function prefsToControls(prefs: PlayerPreferences): UserLastPlayedControls {
+  return {
+    shuffle: Boolean(prefs.shuffle),
+    repeatMode: normalizeRepeatMode(prefs.repeat),
+    volume: clampPrefVolume(prefs.volume),
+    isMuted: Boolean(prefs.isMuted),
+  }
+}
+
 /**
  * Upsert remoto + espelho local. Preferir `saveUserLastPlayedDebounced` na UI.
+ * `track` pode ser null — usa última faixa local ou fallbacks obrigatórios
+ * (`none` / `Nenhuma música` / `''`) para não quebrar validação do Appwrite.
  */
 export async function saveUserLastPlayed(
   userId: string,
-  track: PlayerTrack,
+  track: PlayerTrack | null | undefined,
   progressSeconds: number,
+  controls?: Partial<UserLastPlayedControls>,
 ): Promise<void> {
   const id = userId?.trim()
-  if (!id || !track?.id) return
+  if (!id) return
 
   try {
     const profile = getUserProfile()
@@ -447,7 +556,54 @@ export async function saveUserLastPlayed(
     return
   }
 
-  const state = stateFromParts(id, track, progressSeconds)
+  const previousLocal = readLocal(id)
+  const resolvedTrack = resolveTrackForSave(track, previousLocal?.track)
+  // Não sobrescreve faixa real com placeholder se já houver histórico
+  const trackForSave =
+    resolvedTrack.id === 'none' &&
+    previousLocal?.track?.id &&
+    previousLocal.track.id !== 'none'
+      ? previousLocal.track
+      : resolvedTrack
+  const progressForSave =
+    trackForSave.id === previousLocal?.track?.id
+      ? Number.isFinite(progressSeconds)
+        ? progressSeconds
+        : (previousLocal?.progressSeconds ?? 0)
+      : track?.id
+        ? progressSeconds
+        : (previousLocal?.progressSeconds ?? 0)
+
+  const mergedControls: Partial<UserLastPlayedControls> = {
+    ...(previousLocal?.shuffle !== undefined
+      ? { shuffle: previousLocal.shuffle }
+      : {}),
+    ...(previousLocal?.repeatMode !== undefined
+      ? { repeatMode: previousLocal.repeatMode }
+      : {}),
+    ...(previousLocal?.volume !== undefined
+      ? { volume: previousLocal.volume }
+      : {}),
+    ...(previousLocal?.isMuted !== undefined
+      ? { isMuted: previousLocal.isMuted }
+      : {}),
+    ...controlsFromUnknown(
+      prefsToControls(loadPlayerPreferences(id)) as unknown as Record<
+        string,
+        unknown
+      >,
+    ),
+    ...controls,
+  }
+
+  const state = stateFromParts(
+    id,
+    trackForSave,
+    progressForSave,
+    new Date().toISOString(),
+    previousLocal?.remoteRowId,
+    mergedControls,
+  )
   writeLocal(state)
 
   const previous = upsertInFlight.get(id)
@@ -504,16 +660,35 @@ export async function saveUserLastPlayed(
 /** Espelho local imediato + upsert remoto com debounce (não trava a UI). */
 export function saveUserLastPlayedDebounced(
   userId: string,
-  track: PlayerTrack,
+  track: PlayerTrack | null | undefined,
   progressSeconds: number,
+  controls?: Partial<UserLastPlayedControls>,
 ): void {
   const id = userId?.trim()
-  if (!id || !track?.id) return
+  if (!id) return
 
-  const state = stateFromParts(id, track, progressSeconds)
+  const previousLocal = readLocal(id)
+  const trackForSave = resolveTrackForSave(track, previousLocal?.track)
+  const state = stateFromParts(
+    id,
+    trackForSave.id === 'none' &&
+      previousLocal?.track?.id &&
+      previousLocal.track.id !== 'none'
+      ? previousLocal.track
+      : trackForSave,
+    progressSeconds,
+    new Date().toISOString(),
+    previousLocal?.remoteRowId,
+    controls,
+  )
   writeLocal(state)
 
-  debouncePayload = { userId: id, track, progressSeconds }
+  debouncePayload = {
+    userId: id,
+    track: track ?? null,
+    progressSeconds,
+    controls,
+  }
   if (debounceTimer != null) clearTimeout(debounceTimer)
   debounceTimer = setTimeout(() => {
     const pending = debouncePayload
@@ -524,6 +699,7 @@ export function saveUserLastPlayedDebounced(
       pending.userId,
       pending.track,
       pending.progressSeconds,
+      pending.controls,
     )
   }, REMOTE_DEBOUNCE_MS)
 }
@@ -541,6 +717,7 @@ export function flushUserLastPlayedSave(): void {
     pending.userId,
     pending.track,
     pending.progressSeconds,
+    pending.controls,
   )
 }
 
@@ -619,7 +796,7 @@ function clampPrefVolume(value: unknown, fallback = 0.5): number {
 }
 
 function normalizeRepeat(value: unknown): PlayerRepeatPreference {
-  return value === 'all' ? 'all' : 'off'
+  return normalizeRepeatMode(value)
 }
 
 function normalizePlayerPreferences(raw: unknown): PlayerPreferences | null {
@@ -631,6 +808,36 @@ function normalizePlayerPreferences(raw: unknown): PlayerPreferences | null {
     shuffle: Boolean(obj.shuffle),
     repeat: normalizeRepeat(obj.repeat ?? obj.repeatMode),
   }
+}
+
+/** Extrai preferências de um estado user_last_played (?? preserva 0/false). */
+export function playerPreferencesFromLastPlayed(
+  state: UserLastPlayedState | null | undefined,
+  fallback?: PlayerPreferences | null,
+): PlayerPreferences {
+  const base = fallback ?? DEFAULT_PLAYER_PREFERENCES
+  return {
+    volume: state?.volume ?? base.volume,
+    isMuted: state?.isMuted ?? base.isMuted,
+    shuffle: state?.shuffle ?? base.shuffle,
+    repeat: state?.repeatMode ?? base.repeat,
+  }
+}
+
+/**
+ * Indica se o documento/local já trouxe alguma coluna de controle.
+ * Evita sobrescrever prefs locais com defaults ao hidratar rows antigos.
+ */
+export function lastPlayedHasPlayerControls(
+  state: UserLastPlayedState | null | undefined,
+): boolean {
+  if (!state) return false
+  return (
+    state.volume !== undefined ||
+    state.isMuted !== undefined ||
+    state.shuffle !== undefined ||
+    state.repeatMode !== undefined
+  )
 }
 
 function readPrefsFromKey(key: string): PlayerPreferences | null {
@@ -735,8 +942,8 @@ export function parseRemotePlayerPreferences(
 }
 
 /**
- * Atualiza account prefs no Appwrite sem sobrescrever outras chaves.
- * `account.getPrefs()` → merge → `account.updatePrefs(...)`.
+ * Persiste controles do player nas colunas de user_last_played
+ * (shuffle / repeatMode / volume / isMuted), com fallbacks de faixa se necessário.
  */
 export async function syncPlayerPreferencesToAppwrite(
   prefs: PlayerPreferences,
@@ -748,22 +955,17 @@ export async function syncPlayerPreferencesToAppwrite(
     return
   }
 
-  try {
-    const currentPrefs = await account.getPrefs()
-    const payload: AzuriPlayerPrefsRemote = {
-      volume: clampPrefVolume(prefs.volume),
-      isMuted: Boolean(prefs.isMuted),
-      shuffle: Boolean(prefs.shuffle),
-      repeat: normalizeRepeat(prefs.repeat),
-      updatedAt: new Date().toISOString(),
-    }
+  const userId = resolveListeningUserId()
+  if (!userId) return
 
-    await account.updatePrefs({
-      prefs: {
-        ...currentPrefs,
-        azuriPlayerPrefs: payload,
-      },
-    })
+  try {
+    const local = readLocal(userId)
+    await saveUserLastPlayed(
+      userId,
+      local?.track?.id && local.track.id !== 'none' ? local.track : null,
+      local?.progressSeconds ?? 0,
+      prefsToControls(prefs),
+    )
     prefsAuthFailureSilenced = false
   } catch (error) {
     if (isUnauthorizedError(error)) {
@@ -780,7 +982,7 @@ export async function syncPlayerPreferencesToAppwrite(
 }
 
 /**
- * Debounce de 500ms só para arraste contínuo do volume.
+ * Debounce de 600ms só para arraste contínuo do volume.
  * Shuffle / repeat / mute devem chamar `syncPlayerPreferencesToAppwrite` direto.
  */
 export function syncPlayerPreferencesToAppwriteDebounced(

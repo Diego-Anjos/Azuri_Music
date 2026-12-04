@@ -32,9 +32,12 @@ import { syncListeningHistoryFromRemote } from '../services/listeningHistory'
 import {
   getUserLastPlayed,
   getUserLastPlayedLocal,
+  lastPlayedHasPlayerControls,
   loadPlayerPreferences,
+  playerPreferencesFromLastPlayed,
   restorePlayerPreferencesFromRemote,
   savePlayerPreferences,
+  type UserLastPlayedState,
 } from '../services/playbackStateService'
 import {
   accountIntentToType,
@@ -121,10 +124,28 @@ const AuthContext = createContext<AuthContextValue | null>(null)
 const PROFILE_MISSING_ERROR =
   'Não encontramos seu perfil Azuri. Complete o cadastro ou contate o suporte.'
 
-/** Hidrata o player com a última faixa (local instantâneo + sync Appwrite). */
+/** Aplica shuffle/repeat/volume/mute de user_last_played (?? preserva 0/false). */
+function applyLastPlayedControls(state: UserLastPlayedState | null | undefined) {
+  if (!lastPlayedHasPlayerControls(state)) return
+  const current = usePlayerStore.getState()
+  const currentRepeat =
+    current.repeatMode === 'all' || current.repeatMode === 'one'
+      ? current.repeatMode
+      : 'off'
+  const prefs = playerPreferencesFromLastPlayed(state, {
+    volume: current.volume,
+    isMuted: current.isMuted,
+    shuffle: current.shuffle,
+    repeat: currentRepeat,
+  })
+  applyPlayerPreferencesToStore(prefs)
+}
+
+/** Hidrata o player com a última faixa + controles (local instantâneo + sync Appwrite). */
 function restoreLastPlayedForUser(userId: string) {
   const local = getUserLastPlayedLocal(userId)
-  if (local?.track) {
+  applyLastPlayedControls(local)
+  if (local?.track && local.track.id !== 'none') {
     void usePlayerStore
       .getState()
       .restoreLastPlayed(local.track, local.progressSeconds)
@@ -132,7 +153,8 @@ function restoreLastPlayedForUser(userId: string) {
 
   void getUserLastPlayed(userId)
     .then((remote) => {
-      if (!remote?.track) return
+      applyLastPlayedControls(remote)
+      if (!remote?.track || remote.track.id === 'none') return
       const state = usePlayerStore.getState()
       if (state.isPlaying) return
       if (state.currentTrack && state.currentTrack.id !== remote.track.id) {

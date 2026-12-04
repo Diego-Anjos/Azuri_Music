@@ -12,8 +12,6 @@ import {
   flushUserLastPlayedSave,
   loadPlayerPreferences,
   savePlayerPreferences,
-  syncPlayerPreferencesToAppwrite,
-  syncPlayerPreferencesToAppwriteDebounced,
   type PlayerPreferences,
 } from '../services/playbackStateService'
 import { recordTrackPlay } from '../services/recommendationService'
@@ -49,7 +47,7 @@ function resumeAudioContextSync() {
 }
 
 export type VideoDisplayMode = 'stage' | 'split-lyrics' | 'pip'
-export type RepeatMode = 'off' | 'all'
+export type RepeatMode = 'off' | 'all' | 'one'
 
 export interface PlayerTrack {
   id: string
@@ -106,26 +104,21 @@ function readPrefsSnapshot(state?: {
     volume: clampVolume(src.volume),
     isMuted: Boolean(src.isMuted),
     shuffle: Boolean(src.shuffle),
-    repeat: src.repeatMode === 'all' ? 'all' : 'off',
+    repeat:
+      src.repeatMode === 'all' || src.repeatMode === 'one'
+        ? src.repeatMode
+        : 'off',
   }
 }
 
-function persistPlayerPrefs(
-  state: {
-    volume: number
-    isMuted: boolean
-    shuffle: boolean
-    repeatMode: RepeatMode
-  },
-  options?: { debounceVolumeRemote?: boolean },
-) {
-  const prefs = readPrefsSnapshot(state)
-  savePlayerPreferences(prefs)
-  if (options?.debounceVolumeRemote) {
-    syncPlayerPreferencesToAppwriteDebounced(prefs)
-  } else {
-    void syncPlayerPreferencesToAppwrite(prefs)
-  }
+/** Espelho local imediato — sync Appwrite fica no PlayerContext (debounce de volume). */
+function persistPlayerPrefs(state: {
+  volume: number
+  isMuted: boolean
+  shuffle: boolean
+  repeatMode: RepeatMode
+}) {
+  savePlayerPreferences(readPrefsSnapshot(state))
 }
 
 function loadPlayHistory(): PlayerTrack[] {
@@ -898,17 +891,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (nextVolume <= 0) {
       const kept = prev.volume > 0 ? prev.volume : 0.5
       set({ volume: kept, isMuted: true })
-      persistPlayerPrefs(
-        { ...prev, volume: kept, isMuted: true },
-        { debounceVolumeRemote: true },
-      )
+      persistPlayerPrefs({ ...prev, volume: kept, isMuted: true })
       return
     }
     set({ volume: nextVolume, isMuted: false })
-    persistPlayerPrefs(
-      { ...prev, volume: nextVolume, isMuted: false },
-      { debounceVolumeRemote: true },
-    )
+    persistPlayerPrefs({ ...prev, volume: nextVolume, isMuted: false })
   },
   setProgress: (value) => set({ progress: value }),
   setDuration: (value) => set({ duration: value }),
@@ -1107,12 +1094,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 }))
 
-/** Aplica preferências externas (login / account.prefs) no store + localStorage. */
+/** Aplica preferências externas (user_last_played / local) no store + localStorage. */
 export function applyPlayerPreferencesToStore(prefs: PlayerPreferences) {
   const volume = clampVolume(prefs.volume)
   const isMuted = Boolean(prefs.isMuted)
   const shuffle = Boolean(prefs.shuffle)
-  const repeatMode: RepeatMode = prefs.repeat === 'all' ? 'all' : 'off'
+  const repeatMode: RepeatMode =
+    prefs.repeat === 'all' || prefs.repeat === 'one' ? prefs.repeat : 'off'
   savePlayerPreferences({ volume, isMuted, shuffle, repeat: repeatMode })
   usePlayerStore.setState({ volume, isMuted, shuffle, repeatMode })
 }

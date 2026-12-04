@@ -97,19 +97,42 @@ export const USER_LAST_PLAYED_TABLE_ID = envTableId(
 
 export const APPWRITE_USER_LAST_PLAYED_TABLE_ID = USER_LAST_PLAYED_TABLE_ID
 
+/**
+ * Tabela track_reactions (azuri_db) — reações emoji na waveform por faixa.
+ * Override: VITE_APPWRITE_TRACK_REACTIONS_TABLE_ID
+ */
+export const TRACK_REACTIONS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_TRACK_REACTIONS_TABLE_ID,
+  '6b12ce62000b0059e5ce',
+)
+
+export const APPWRITE_TRACK_REACTIONS_TABLE_ID = TRACK_REACTIONS_TABLE_ID
+
 export type UserLastPlayedRow = {
   $id: string
-  user_id: string
-  track_id: string
+  /** Colunas Appwrite em camelCase (user_last_played). */
+  userId: string
+  trackId: string
   title?: string
   artist?: string
   album?: string | null
+  releaseDate?: string | null
+  coverUrl?: string
+  duration?: number
+  progressSeconds?: number
+  /** Controles do player. */
+  shuffle?: boolean | null
+  repeatMode?: string | null
+  volume?: number | null
+  isMuted?: boolean | null
+  /** Legado (leitura defensiva se a tabela ainda tiver snake_case). */
+  track_id?: string
   release_date?: string | null
   cover_url?: string
-  duration?: number
   progress_seconds?: number
   track_payload?: string
   updated_at?: string | number
+  updatedAt?: string | number
 }
 
 export type ListeningHistoryRow = {

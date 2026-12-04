@@ -60,6 +60,9 @@ export type LyricLine = {
   text: string
 }
 
+/** Tolerância estrita |lrcDuration − áudio| para aceitar LRC real do search. */
+export const STRICT_LRC_DURATION_TOLERANCE = 4
+
 export type LyricsResult = {
   lines: LyricLine[]
   /** Tem timestamps (oficiais, estimados ou manuais). */
@@ -74,6 +77,10 @@ export type LyricsResult = {
   /** Alinhamento feito pelo Gemini a partir do áudio real. */
   isAiSynced?: boolean
   plainText: string | null
+  /** Compensa intro de MV (áudio YouTube > duração LRC). */
+  suggestedOffset?: number
+  /** Duração reportada pelo LRCLIB. */
+  lrcDuration?: number | null
   source:
     | 'lrclib'
     | 'lrclib-synced'
@@ -130,6 +137,8 @@ type BackendLyricsPayload = {
   /** true = timestamps proporcionais / precisam de AI-Sync */
   isEstimated?: boolean
   needsGeminiSync?: boolean
+  suggestedOffset?: number
+  lrcDuration?: number | null
 }
 
 type CachedLyricsPayload = {
@@ -236,6 +245,28 @@ function isLyricsDurationMatch(
   if (candidateDurationSec == null || candidateDurationSec <= 0) return true
   const diff = Math.abs(trackDurationSec - candidateDurationSec)
   return diff <= Math.max(20, trackDurationSec * 0.15)
+}
+
+/**
+ * Offset sugerido quando o áudio (YouTube/MV) é mais longo que o LRC oficial.
+ * Negativo → atrasa o relógio da letra (`currentTime + offset`).
+ */
+export function computeSuggestedLyricOffset(
+  actualAudioDuration: number | null | undefined,
+  lrcDuration: number | null | undefined,
+): number {
+  if (
+    actualAudioDuration == null ||
+    actualAudioDuration <= 0 ||
+    lrcDuration == null ||
+    lrcDuration <= 0
+  ) {
+    return 0
+  }
+  const delta = actualAudioDuration - lrcDuration
+  if (delta >= 8 && delta <= 30) return Number((-delta).toFixed(2))
+  if (delta > 4 && delta < 8) return Number((-delta).toFixed(2))
+  return 0
 }
 
 function normalizeStrictTitle(raw: string): string {
@@ -1047,16 +1078,38 @@ function syncedFromLrc(
   lrc: string,
   plainText: string | null,
   source: LyricsResult['source'],
+  options?: {
+    suggestedOffset?: number
+    lrcDuration?: number | null
+    actualAudioDuration?: number | null
+  },
 ): LyricsResult | null {
   // Preserva timestamps LRC originais intactos (só ignora linhas vazias).
   const lines = parseLrc(lrc).filter((line) => line.text.trim().length > 0)
   if (lines.length === 0) return null
+
+  const lrcDuration =
+    options?.lrcDuration != null && options.lrcDuration > 0
+      ? options.lrcDuration
+      : lines.length > 0
+        ? lines[lines.length - 1].time
+        : null
+  const suggestedOffset =
+    options?.suggestedOffset != null && Number.isFinite(options.suggestedOffset)
+      ? options.suggestedOffset
+      : computeSuggestedLyricOffset(
+          options?.actualAudioDuration,
+          lrcDuration,
+        )
+
   return {
     lines,
     synced: true,
     isEstimated: false,
     plainText: plainText?.trim() || plainText,
     source,
+    lrcDuration,
+    suggestedOffset: suggestedOffset !== 0 ? suggestedOffset : undefined,
   }
 }
 
@@ -1095,6 +1148,8 @@ function payloadToResult(
     isAiSynced?: boolean
     isEstimated?: boolean
     needsGeminiSync?: boolean
+    suggestedOffset?: number
+    lrcDuration?: number | null
   },
   durationSec: number | undefined,
 ): LyricsResult | null {
@@ -1104,6 +1159,11 @@ function payloadToResult(
       synced,
       payload.plainLyrics?.trim() || synced,
       payload.source || 'lrclib',
+      {
+        suggestedOffset: payload.suggestedOffset,
+        lrcDuration: payload.lrcDuration,
+        actualAudioDuration: durationSec,
+      },
     )
     if (official) {
       // Backend marca isEstimated/needsGeminiSync em timestamps proporcionais (Etapa 1)
@@ -1206,12 +1266,22 @@ export type LyricsTimingState = {
   offsetSeconds: number
 }
 
+/** Chave canónica pedida: azuri_lyric_offset_${trackId} */
+export function lyricOffsetKey(trackId: string) {
+  return `azuri_lyric_offset_${trackId}`
+}
+
 export function lyricsTimingKey(trackId: string) {
   return `azuri_lyrics_timing_${trackId}`
 }
 
 export function readLyricsTiming(trackId: string): LyricsTimingState {
   try {
+    const primary = localStorage.getItem(lyricOffsetKey(trackId))
+    if (primary != null) {
+      const value = Number(primary)
+      if (Number.isFinite(value)) return { offsetSeconds: value }
+    }
     const raw = localStorage.getItem(lyricsTimingKey(trackId))
     if (raw) {
       const parsed = JSON.parse(raw) as LyricsTimingState
@@ -1219,7 +1289,7 @@ export function readLyricsTiming(trackId: string): LyricsTimingState {
         return { offsetSeconds: parsed.offsetSeconds }
       }
     }
-    // Compat: offset legado
+    // Compat: offset plural legado
     const legacy = localStorage.getItem(`azuri_lyrics_offset_${trackId}`)
     if (legacy != null) {
       const value = Number(legacy)
@@ -1236,19 +1306,38 @@ export function writeLyricsTiming(
   timing: LyricsTimingState,
 ) {
   try {
-    localStorage.setItem(lyricsTimingKey(trackId), JSON.stringify(timing))
-    // Mantém espelho legado para compatibilidade
-    if (Math.abs(timing.offsetSeconds) < 0.001) {
+    const rounded = Number(timing.offsetSeconds.toFixed(2))
+    localStorage.setItem(lyricsTimingKey(trackId), JSON.stringify({ offsetSeconds: rounded }))
+    if (Math.abs(rounded) < 0.001) {
+      localStorage.removeItem(lyricOffsetKey(trackId))
       localStorage.removeItem(`azuri_lyrics_offset_${trackId}`)
     } else {
-      localStorage.setItem(
-        `azuri_lyrics_offset_${trackId}`,
-        String(timing.offsetSeconds),
-      )
+      localStorage.setItem(lyricOffsetKey(trackId), String(rounded))
+      localStorage.setItem(`azuri_lyrics_offset_${trackId}`, String(rounded))
     }
   } catch {
     /* ignore quota */
   }
+}
+
+/**
+ * Aplica suggestedOffset automático do LRC (intro MV, etc.).
+ * Sem ajuste manual na UI — Azuri AI calibra timestamps quando não há .lrc exato.
+ */
+export function ensureSuggestedOffsetApplied(
+  trackId: string,
+  suggestedOffset: number | undefined,
+): number {
+  if (
+    suggestedOffset == null ||
+    !Number.isFinite(suggestedOffset) ||
+    Math.abs(suggestedOffset) < 0.05
+  ) {
+    writeLyricsTiming(trackId, { offsetSeconds: 0 })
+    return 0
+  }
+  writeLyricsTiming(trackId, { offsetSeconds: suggestedOffset })
+  return suggestedOffset
 }
 
 /** Limpa cache de letras (v7 + legado) para rebuscar/recalcular. */
@@ -1393,6 +1482,8 @@ function persistAndConvert(
       source,
       isEstimated: data.isEstimated,
       needsGeminiSync: data.needsGeminiSync,
+      suggestedOffset: data.suggestedOffset,
+      lrcDuration: data.lrcDuration,
     },
     durationSec,
   )
@@ -1419,13 +1510,25 @@ type LrclibHit = {
   plainLyrics?: string | null
 }
 
-function lrclibHitToPayload(hit: LrclibHit): BackendLyricsPayload | null {
+function lrclibHitToPayload(
+  hit: LrclibHit,
+  targetDuration?: number,
+): BackendLyricsPayload | null {
+  const lrcDuration =
+    typeof hit.duration === 'number' && hit.duration > 0 ? hit.duration : null
+  const suggestedOffset =
+    hit.syncedLyrics?.trim() && targetDuration && lrcDuration
+      ? computeSuggestedLyricOffset(targetDuration, lrcDuration)
+      : 0
+
   if (hit.syncedLyrics?.trim()) {
     return {
       syncedLyrics: hit.syncedLyrics.trim(),
       plainLyrics: hit.plainLyrics?.trim() || null,
       source: 'lrclib-synced',
       found: true,
+      lrcDuration,
+      suggestedOffset: suggestedOffset !== 0 ? suggestedOffset : undefined,
     }
   }
   if (hit.plainLyrics?.trim()) {
@@ -1434,6 +1537,7 @@ function lrclibHitToPayload(hit: LrclibHit): BackendLyricsPayload | null {
       plainLyrics: hit.plainLyrics.trim(),
       source: 'lrclib',
       found: true,
+      lrcDuration,
     }
   }
   return null
@@ -1521,7 +1625,7 @@ async function fetchFromLrclibProvider(
       })
       return null
     }
-    const payload = lrclibHitToPayload(hit)
+    const payload = lrclibHitToPayload(hit, durationSec)
     if (payload) lyricsDebug(label, 'hit', { score })
     return payload
   }
@@ -1681,15 +1785,51 @@ function pickBestLrclibHit(
   if (!Array.isArray(results) || results.length === 0) return null
   if (!artist.trim()) return null
 
-  let best: { hit: LrclibHit; score: number } | null = null
+  type Ranked = {
+    hit: LrclibHit
+    score: number
+    durDiff: number
+    hasSynced: boolean
+  }
+  const ranked: Ranked[] = []
+
   for (const hit of results) {
     const score = scoreClientLrclibHit(hit, title, artist, durationSec)
     if (score < 0) continue
-    if (!best || score > best.score) best = { hit, score }
+    const hasSynced = Boolean(hit.syncedLyrics?.trim())
+    const durDiff =
+      durationSec != null &&
+      durationSec > 0 &&
+      typeof hit.duration === 'number' &&
+      hit.duration > 0
+        ? Math.abs(hit.duration - durationSec)
+        : Number.POSITIVE_INFINITY
+    ranked.push({ hit, score, durDiff, hasSynced })
   }
 
-  if (!best || best.score < MIN_LYRICS_CONFIDENCE) return null
-  return lrclibHitToPayload(best.hit)
+  if (ranked.length === 0) return null
+
+  // 1) LRC real com |diff| ≤ 4s — menor diferença absoluta
+  const strictSynced = ranked
+    .filter(
+      (row) =>
+        row.hasSynced &&
+        (durationSec == null ||
+          durationSec <= 0 ||
+          row.durDiff <= STRICT_LRC_DURATION_TOLERANCE),
+    )
+    .sort((a, b) => a.durDiff - b.durDiff || b.score - a.score)
+  if (strictSynced[0]) {
+    return lrclibHitToPayload(strictSynced[0].hit, durationSec)
+  }
+
+  // 2) Sem LRC cravado → plain para AI-Sync (não aceita LRC desalinhado)
+  const plain = ranked
+    .filter((row) => !row.hasSynced && Boolean(row.hit.plainLyrics?.trim()))
+    .sort((a, b) => b.score - a.score || a.durDiff - b.durDiff)
+  if (plain[0]) return lrclibHitToPayload(plain[0].hit, durationSec)
+
+  return null
 }
 
 async function fetchFromGeniusProvider(

@@ -20,17 +20,27 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent,
   type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
 import ReactPlayer from 'react-player/youtube'
 import { Link, useNavigate } from 'react-router-dom'
+import { useAuth } from '../../contexts/AuthContext'
 import {
   PlayerProvider,
   usePlayerAudio,
 } from '../../contexts/PlayerContext'
 import { useExternalPiP } from '../../hooks/useExternalPiP'
+import {
+  addTrackReaction,
+  getTrackReactions,
+  loadLocalTrackReactions,
+  resolveTrackReactionKey,
+  saveLocalTrackReactions,
+  type TrackReaction,
+} from '../../services/reactionService'
 import {
   getAudioSettings,
   getQualityBadgeLabel,
@@ -40,7 +50,9 @@ import {
 import { formatReleaseDateForDisplay } from '../../services/metadataEnricher'
 import {
   audioContextRef,
+  getExistingGraph,
   getOrCreateAnalyser,
+  hasAudioUserGesture,
   unlockAudioContext,
 } from '../../services/audioEngine'
 import {
@@ -392,6 +404,112 @@ const ARTIST_LINK_CLASS =
 const ICON_STROKE = 1.5
 
 const REACTION_EMOJIS = ['🔥', '🚀', '🎵', '💙', '🤯'] as const
+const REACTION_PIN_WINDOW_S = 0.4
+const REACTION_START_THRESHOLD_PCT = 1.5
+const REACTION_GROUP_WINDOW_PCT = 2.5
+
+const REACTION_EMOJI_GLOW: Record<string, string> = {
+  '🔥': 'drop-shadow(0 0 10px rgba(255, 110, 40, 0.95))',
+  '🚀': 'drop-shadow(0 0 10px rgba(120, 190, 255, 0.95))',
+  '🎵': 'drop-shadow(0 0 10px rgba(210, 120, 255, 0.95))',
+  '💙': 'drop-shadow(0 0 10px rgba(60, 150, 255, 0.95))',
+  '🤯': 'drop-shadow(0 0 10px rgba(255, 210, 70, 0.95))',
+}
+
+type ReactionBurstParticle = {
+  id: string
+  emoji: string
+  origin: 'waveform' | 'button'
+  progressPercent: number
+  dx: number
+  rot: number
+  delayMs: number
+  durationMs: number
+  sizeClass: string
+}
+
+type ReactionShockwave = {
+  id: string
+  progressPercent: number
+}
+
+type ReactionCluster = {
+  id: string
+  progressPercent: number
+  emoji: string
+  count: number
+  memberIds: string[]
+  reactions: TrackReaction[]
+}
+
+function randomBetween(min: number, max: number): number {
+  return min + Math.random() * (max - min)
+}
+
+function createReactionBurst(
+  emoji: string,
+  progressPercent: number,
+  origin: 'waveform' | 'button',
+): ReactionBurstParticle[] {
+  const count = 6 + Math.floor(Math.random() * 3) // 6–8
+  const sizes = ['text-sm', 'text-base', 'text-lg'] as const
+  return Array.from({ length: count }, (_, index) => ({
+    id: `burst-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+    emoji,
+    origin,
+    progressPercent,
+    dx: randomBetween(-36, 36),
+    rot: randomBetween(-25, 25),
+    delayMs: randomBetween(0, 180),
+    durationMs: randomBetween(1100, 1600),
+    sizeClass: index === 0 ? 'text-2xl' : sizes[index % sizes.length],
+  }))
+}
+
+/** Agrupa pins vizinhos (≤ 2.5% da waveform) num marcador compacto. */
+function clusterTrackReactions(pins: TrackReaction[]): ReactionCluster[] {
+  if (pins.length === 0) return []
+
+  const sorted = [...pins].sort(
+    (a, b) => a.progressPercent - b.progressPercent,
+  )
+  const groups: TrackReaction[][] = []
+
+  for (const pin of sorted) {
+    const current = groups[groups.length - 1]
+    if (!current) {
+      groups.push([pin])
+      continue
+    }
+    const anchor = current[0]?.progressPercent ?? pin.progressPercent
+    if (Math.abs(pin.progressPercent - anchor) <= REACTION_GROUP_WINDOW_PCT) {
+      current.push(pin)
+    } else {
+      groups.push([pin])
+    }
+  }
+
+  return groups.map((reactions) => {
+    const newest = [...reactions].sort((a, b) => {
+      if (a.timestampSeconds !== b.timestampSeconds) {
+        return b.timestampSeconds - a.timestampSeconds
+      }
+      return b.id.localeCompare(a.id)
+    })[0]
+    const progressPercent =
+      reactions.reduce((sum, item) => sum + item.progressPercent, 0) /
+      reactions.length
+
+    return {
+      id: `cluster-${reactions.map((item) => item.id).join('-')}`,
+      progressPercent,
+      emoji: newest?.emoji ?? reactions[0]?.emoji ?? '🎵',
+      count: reactions.length,
+      memberIds: reactions.map((item) => item.id),
+      reactions,
+    }
+  })
+}
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
@@ -425,6 +543,7 @@ function MusicPlayerInner({
   audioRef: RefObject<HTMLAudioElement | null>
 }) {
   const navigate = useNavigate()
+  const { user, profile, isAuthenticated } = useAuth()
   const { resumeAudioContext, markExternalFallback } = usePlayerAudio()
   const {
     isPlaying,
@@ -504,14 +623,16 @@ function MusicPlayerInner({
   }, [])
 
   const ensureAudioContextRunning = useCallback(async () => {
+    // Só cria/resume sob gesto (play) — evita autoplay warning no boot
     const audio = audioRef.current
     if (audio) {
+      // MediaElementSource → destination (estéreo) + analyser em paralelo (tap)
       unlockAudioContext(audio)
       getOrCreateAnalyser(audio)
     }
     await resumeAudioContext()
     const ctx = audioContextRef.current
-    if (ctx?.state === 'suspended') {
+    if (ctx?.state === 'suspended' && hasAudioUserGesture()) {
       await ctx.resume()
     }
   }, [audioRef, resumeAudioContext])
@@ -724,9 +845,73 @@ function MusicPlayerInner({
   const playerBarRef = useRef<HTMLElement>(null)
   const rhythmRafRef = useRef(0)
   const [showReactions, setShowReactions] = useState(false)
-  const [floatingEmojis, setFloatingEmojis] = useState<
-    { id: number; emoji: string }[]
+  const [reactionBursts, setReactionBursts] = useState<ReactionBurstParticle[]>(
+    [],
+  )
+  const [reactionShockwaves, setReactionShockwaves] = useState<
+    ReactionShockwave[]
   >([])
+  const [reactionPins, setReactionPins] = useState<TrackReaction[]>([])
+  const [poppingEmoji, setPoppingEmoji] = useState<string | null>(null)
+  const [bouncingPinIds, setBouncingPinIds] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const firedPinsRef = useRef<Set<string>>(new Set())
+  const prevElapsedRef = useRef(0)
+  const reactionCloseTimerRef = useRef<number | null>(null)
+  const poppingTimerRef = useRef<number | null>(null)
+  const reactionTrackKey = currentTrack
+    ? resolveTrackReactionKey(currentTrack)
+    : ''
+  const reactionClusters = clusterTrackReactions(reactionPins)
+
+  useEffect(() => {
+    if (!currentTrack || !reactionTrackKey) {
+      setReactionPins([])
+      firedPinsRef.current.clear()
+      prevElapsedRef.current = 0
+      return
+    }
+
+    // Cache local imediato + sync Appwrite em background
+    setReactionPins(loadLocalTrackReactions(reactionTrackKey))
+    firedPinsRef.current.clear()
+    prevElapsedRef.current = 0
+
+    let cancelled = false
+    void getTrackReactions(reactionTrackKey).then((remote) => {
+      if (cancelled) return
+      setReactionPins((prev) => {
+        const pendingOptimistic = prev.filter(
+          (pin) =>
+            pin.id.startsWith('temp-') || pin.id.startsWith('local-'),
+        )
+        const remoteIds = new Set(remote.map((pin) => pin.id))
+        const merged = [
+          ...remote,
+          ...pendingOptimistic.filter((pin) => !remoteIds.has(pin.id)),
+        ]
+        return merged.sort(
+          (a, b) => a.timestampSeconds - b.timestampSeconds,
+        )
+      })
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [currentTrack?.id, reactionTrackKey])
+
+  useEffect(() => {
+    return () => {
+      if (reactionCloseTimerRef.current != null) {
+        window.clearTimeout(reactionCloseTimerRef.current)
+      }
+      if (poppingTimerRef.current != null) {
+        window.clearTimeout(poppingTimerRef.current)
+      }
+    }
+  }, [])
   const syncRhythmCssVars = useCallback(
     (
       kick: number,
@@ -820,14 +1005,16 @@ function MusicPlayerInner({
     let analyser: AnalyserNode | null = null
     let bins: Uint8Array | null = null
 
-    if (canTapLocalAudio) {
+    if (canTapLocalAudio && hasAudioUserGesture()) {
       const audio = audioRef.current
-      // Reaproveita MediaElementSource (WeakMap) e garante gain → analyser → destination
-      if (audio) {
-        unlockAudioContext(audio)
+      // Só toca o grafo se já houve gesto — nunca cria AudioContext no mount
+      if (audio && getExistingGraph(audio)) {
         analyser = getOrCreateAnalyser(audio)
-        if (audioContextRef.current?.state === 'suspended') {
-          void audioContextRef.current.resume()
+        if (
+          audioContextRef.current?.state === 'suspended' &&
+          hasAudioUserGesture()
+        ) {
+          void audioContextRef.current.resume().catch(() => undefined)
         }
       }
       if (analyser) bins = new Uint8Array(analyser.frequencyBinCount)
@@ -914,6 +1101,78 @@ function MusicPlayerInner({
     currentTrack?.album?.release_date,
   )
   const elapsedSeconds = duration > 0 ? progress * duration : 0
+
+  useEffect(() => {
+    if (!currentTrack || reactionPins.length === 0) {
+      prevElapsedRef.current = elapsedSeconds
+      return
+    }
+
+    const prev = prevElapsedRef.current
+    const current = elapsedSeconds
+    const jumpedBack = current + 0.15 < prev
+    const seekedForward = current - prev > 1
+
+    if (jumpedBack) {
+      for (const pin of reactionPins) {
+        if (pin.timestampSeconds > current) {
+          firedPinsRef.current.delete(pin.id)
+        }
+      }
+    }
+
+    if (seekedForward || !isPlaying) {
+      for (const pin of reactionPins) {
+        if (pin.timestampSeconds <= current) {
+          firedPinsRef.current.add(pin.id)
+        }
+      }
+      prevElapsedRef.current = current
+      return
+    }
+
+    for (const pin of reactionPins) {
+      if (firedPinsRef.current.has(pin.id)) continue
+      const reached =
+        current >= pin.timestampSeconds &&
+        current <= pin.timestampSeconds + REACTION_PIN_WINDOW_S &&
+        prev < pin.timestampSeconds + REACTION_PIN_WINDOW_S
+      if (!reached) continue
+      if (prev > pin.timestampSeconds + 0.02 && current - prev > REACTION_PIN_WINDOW_S) {
+        continue
+      }
+      firedPinsRef.current.add(pin.id)
+      setBouncingPinIds((prevIds) => {
+        const next = new Set(prevIds)
+        next.add(pin.id)
+        return next
+      })
+      window.setTimeout(() => {
+        setBouncingPinIds((prevIds) => {
+          const next = new Set(prevIds)
+          next.delete(pin.id)
+          return next
+        })
+      }, 420)
+      setReactionBursts((prevBursts) => [
+        ...prevBursts,
+        {
+          id: `pin-float-${pin.id}-${Date.now()}`,
+          emoji: pin.emoji,
+          origin: 'waveform' as const,
+          progressPercent: pin.progressPercent,
+          dx: randomBetween(-18, 18),
+          rot: randomBetween(-18, 18),
+          delayMs: 0,
+          durationMs: randomBetween(1100, 1400),
+          sizeClass: 'text-sm',
+        },
+      ])
+    }
+
+    prevElapsedRef.current = current
+  }, [elapsedSeconds, isPlaying, currentTrack?.id, reactionPins])
+
   const isMuted = storeMuted || safeVolume <= 0
   const volumePercent = Math.round(isMuted ? 0 : safeVolume * 100)
   const usingLocalAudio = Boolean(localAudioUrl)
@@ -931,20 +1190,31 @@ function MusicPlayerInner({
   )
 
   const unlockYoutubeInternalPlayer = useCallback(() => {
-    if (isMuted) return
     const internal = playerRef.current?.getInternalPlayer?.() as
       | {
+          mute?: () => void
           unMute?: () => void
           setVolume?: (value: number) => void
         }
       | undefined
     try {
+      if (isMuted || effectiveVolume <= 0) {
+        internal?.mute?.()
+        internal?.setVolume?.(0)
+        return
+      }
       internal?.unMute?.()
       internal?.setVolume?.(Math.round(effectiveVolume * 100))
     } catch {
       // player YouTube ainda não pronto
     }
   }, [effectiveVolume, isMuted])
+
+  // Restaura volume/mute no ReactPlayer assim que as prefs hidratam
+  useEffect(() => {
+    if (usingLocalAudio) return
+    unlockYoutubeInternalPlayer()
+  }, [usingLocalAudio, unlockYoutubeInternalPlayer, volume, storeMuted])
 
   useEffect(() => {
     if (seekRequest == null) return
@@ -1096,6 +1366,53 @@ function MusicPlayerInner({
     return () => clearAbortRetry()
   }, [clearAbortRetry])
 
+  /**
+   * Progresso ~60fps a partir de audioRef.currentTime (não só onTimeUpdate ~4Hz).
+   * Mantém o relógio do store alinhado às letras / seek bar.
+   */
+  useEffect(() => {
+    if (!usingLocalAudio || isVideoMode || !isPlaying) return
+
+    let rafId = 0
+    let running = true
+    let lastWrite = 0
+
+    const tick = (now: number) => {
+      if (!running) return
+      const el = audioRef.current
+      if (
+        el &&
+        Number.isFinite(el.duration) &&
+        el.duration > 0 &&
+        Number.isFinite(el.currentTime) &&
+        now - lastWrite >= 16
+      ) {
+        lastWrite = now
+        setProgress(el.currentTime / el.duration)
+        if (Number.isFinite(el.duration) && el.duration > 0) {
+          const storeDur = usePlayerStore.getState().duration
+          if (Math.abs(storeDur - el.duration) > 0.35) {
+            setDuration(el.duration)
+          }
+        }
+      }
+      rafId = requestAnimationFrame(tick)
+    }
+
+    rafId = requestAnimationFrame(tick)
+    return () => {
+      running = false
+      cancelAnimationFrame(rafId)
+    }
+  }, [
+    usingLocalAudio,
+    isVideoMode,
+    isPlaying,
+    audioRef,
+    setProgress,
+    setDuration,
+  ])
+
   const toggleMute = useCallback(() => {
     const state = usePlayerStore.getState()
     if (!state.isMuted && state.volume > 0) {
@@ -1177,19 +1494,106 @@ function MusicPlayerInner({
     ))
   }
 
-  function handleReaction(emoji: string) {
-    showToast({
-      title: 'Reação enviada',
-      subtitle: `Você reagiu com ${emoji}`,
-      variant: 'success',
-    })
-    setShowReactions(false)
+  function removeBurstParticle(id: string) {
+    setReactionBursts((prev) => prev.filter((item) => item.id !== id))
+  }
 
-    const id = Date.now()
-    setFloatingEmojis((prev) => [...prev, { id, emoji }])
-    window.setTimeout(() => {
-      setFloatingEmojis((prev) => prev.filter((item) => item.id !== id))
-    }, 1000)
+  function removeShockwave(id: string) {
+    setReactionShockwaves((prev) => prev.filter((item) => item.id !== id))
+  }
+
+  function handleReaction(emoji: string) {
+    if (!currentTrack || !reactionTrackKey) return
+
+    const progressPercent = Math.min(
+      100,
+      Math.max(0, (Number.isFinite(progress) ? progress : 0) * 100),
+    )
+    const timestampSeconds =
+      duration > 0 && Number.isFinite(duration)
+        ? Math.max(0, progress * duration)
+        : 0
+    const fromStart = progressPercent < REACTION_START_THRESHOLD_PCT
+    const origin: 'waveform' | 'button' = fromStart ? 'button' : 'waveform'
+
+    const userId = isAuthenticated ? (user?.$id ?? profile.userId ?? '') : ''
+    const userName =
+      profile.name?.trim() ||
+      [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim() ||
+      user?.name?.trim() ||
+      'Ouvinte'
+
+    setPoppingEmoji(emoji)
+    if (poppingTimerRef.current != null) {
+      window.clearTimeout(poppingTimerRef.current)
+    }
+    poppingTimerRef.current = window.setTimeout(() => {
+      setPoppingEmoji(null)
+      poppingTimerRef.current = null
+    }, 250)
+
+    // Mantém a pílula aberta para spam; só agenda fechamento após 250ms ocioso
+    setShowReactions(true)
+    if (reactionCloseTimerRef.current != null) {
+      window.clearTimeout(reactionCloseTimerRef.current)
+    }
+    reactionCloseTimerRef.current = window.setTimeout(() => {
+      setShowReactions(false)
+      reactionCloseTimerRef.current = null
+    }, 250)
+
+    const burst = createReactionBurst(emoji, progressPercent, origin)
+    setReactionBursts((prev) => [...prev, ...burst])
+
+    const shockId = `shock-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    setReactionShockwaves((prev) => [
+      ...prev,
+      { id: shockId, progressPercent },
+    ])
+
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const optimistic: TrackReaction = {
+      id: tempId,
+      trackId: reactionTrackKey,
+      userId,
+      userName,
+      emoji,
+      timestampSeconds,
+      progressPercent,
+    }
+
+    // Evita replay imediato no instante em que a reação é criada
+    firedPinsRef.current.add(tempId)
+    setReactionPins((prev) => {
+      const next = [...prev, optimistic]
+      saveLocalTrackReactions(reactionTrackKey, next)
+      return next
+    })
+
+    void addTrackReaction({
+      trackId: reactionTrackKey,
+      userId,
+      userName,
+      emoji,
+      timestampSeconds,
+      progressPercent,
+    }).then((saved) => {
+      if (saved.id === tempId) return
+      firedPinsRef.current.delete(tempId)
+      firedPinsRef.current.add(saved.id)
+      setBouncingPinIds((prev) => {
+        if (!prev.has(tempId)) return prev
+        const next = new Set(prev)
+        next.delete(tempId)
+        next.add(saved.id)
+        return next
+      })
+      setReactionPins((prev) => {
+        const next = prev.map((pin) => (pin.id === tempId ? saved : pin))
+        saveLocalTrackReactions(reactionTrackKey, next)
+        return next
+      })
+    })
   }
 
   function handleToggleLike() {
@@ -1293,7 +1697,7 @@ function MusicPlayerInner({
           width="0"
           height="0"
           className="hidden"
-          progressInterval={200}
+          progressInterval={50}
         />
       ) : null}
     </>
@@ -1302,7 +1706,7 @@ function MusicPlayerInner({
   return (
     <footer
       ref={playerBarRef}
-      className="fixed inset-x-0 bottom-14 z-40 h-16 border-t border-white/10 bg-[#0B0F19]/95 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-6"
+      className="fixed inset-x-0 bottom-14 z-40 h-16 overflow-visible border-t border-white/10 bg-[#0B0F19]/95 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-6"
     >
       {mediaElements}
 
@@ -1644,19 +2048,137 @@ function MusicPlayerInner({
             <span className="w-9 shrink-0 text-right text-[10px] tabular-nums text-[#94A3B8]">
               {formatTime(elapsedSeconds)}
             </span>
-            <div className="group relative h-5 flex-1 overflow-hidden rounded-md bg-white/5 transition-transform hover:scale-y-110 sm:h-6">
-              {currentTrack ? (
-                <TrackWaveform
-                  trackId={currentTrack.id}
-                  trackName={currentTrack.name}
-                  durationMs={currentTrack.duration_ms ?? duration * 1000}
-                  barCount={72}
-                  variant="player"
-                  className="h-full"
-                />
-              ) : (
-                <div className="h-full w-full rounded-md bg-white/10" />
-              )}
+            <div className="group relative h-5 flex-1 sm:h-6">
+              <div className="h-full overflow-hidden rounded-md bg-white/5 transition-transform hover:scale-y-110">
+                {currentTrack ? (
+                  <TrackWaveform
+                    trackId={currentTrack.id}
+                    trackName={currentTrack.name}
+                    durationMs={currentTrack.duration_ms ?? duration * 1000}
+                    barCount={72}
+                    variant="player"
+                    className="h-full"
+                  />
+                ) : (
+                  <div className="h-full w-full rounded-md bg-white/10" />
+                )}
+              </div>
+
+              <div className="pointer-events-none absolute inset-0 z-20 overflow-visible">
+                {reactionShockwaves.map((wave) => (
+                  <span
+                    key={wave.id}
+                    aria-hidden
+                    className="animate-reaction-shockwave absolute top-1/2 h-[140%] w-[3px] -translate-y-1/2 rounded-full bg-[#00d4ff]"
+                    style={{
+                      left: `${wave.progressPercent}%`,
+                      boxShadow:
+                        '0 0 10px 2px rgba(0, 212, 255, 0.95), 0 0 22px 6px rgba(0, 212, 255, 0.45)',
+                    }}
+                    onAnimationEnd={() => removeShockwave(wave.id)}
+                  />
+                ))}
+
+                {reactionClusters.map((cluster) => {
+                  const isBouncing = cluster.memberIds.some((id) =>
+                    bouncingPinIds.has(id),
+                  )
+                  const isGrouped = cluster.count > 1
+
+                  return (
+                    <div
+                      key={cluster.id}
+                      className={`group/pin absolute bottom-0 z-30 ${
+                        isBouncing ? 'animate-reaction-pin-bounce' : ''
+                      }`}
+                      style={{
+                        left: `${cluster.progressPercent}%`,
+                        transform: isBouncing
+                          ? undefined
+                          : 'translate(-50%, 18%)',
+                      }}
+                    >
+                      <div
+                        className={`pointer-events-auto flex cursor-default items-center gap-0.5 select-none ${
+                          isGrouped
+                            ? 'rounded-full border border-white/10 bg-[#0B0F19]/75 px-1.5 py-0.5 shadow-[0_2px_8px_rgba(0,0,0,0.45)] backdrop-blur-md'
+                            : ''
+                        }`}
+                      >
+                        <span
+                          className="text-[13px] leading-none"
+                          style={{
+                            textShadow:
+                              '0 1px 2px rgba(0,0,0,0.85), 0 0 6px rgba(0,0,0,0.55)',
+                            filter:
+                              'drop-shadow(0 0 3px rgba(11, 15, 25, 0.75))',
+                          }}
+                        >
+                          {cluster.emoji}
+                        </span>
+                        {isGrouped && (
+                          <span className="text-[10px] font-medium tabular-nums text-[#E2E8F0]/90">
+                            {cluster.count}
+                          </span>
+                        )}
+                      </div>
+
+                      <div
+                        role="tooltip"
+                        className="pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-50 hidden w-max max-w-[220px] -translate-x-1/2 rounded-lg border border-white/10 bg-[#0B0F19]/92 px-2.5 py-1.5 shadow-lg shadow-black/40 backdrop-blur-md group-hover/pin:block"
+                      >
+                        <ul className="space-y-1">
+                          {[...cluster.reactions]
+                            .sort(
+                              (a, b) =>
+                                a.timestampSeconds - b.timestampSeconds,
+                            )
+                            .map((reaction) => (
+                              <li
+                                key={reaction.id}
+                                className="whitespace-nowrap text-[11px] text-[#E2E8F0]"
+                              >
+                                <span className="mr-1" aria-hidden>
+                                  {reaction.emoji}
+                                </span>
+                                {reaction.userName || 'Ouvinte'}
+                                <span className="text-[#94A3B8]">
+                                  {' '}
+                                  • {formatTime(reaction.timestampSeconds)}
+                                </span>
+                              </li>
+                            ))}
+                        </ul>
+                      </div>
+                    </div>
+                  )
+                })}
+
+                {reactionBursts
+                  .filter((particle) => particle.origin === 'waveform')
+                  .map((particle) => (
+                    <span
+                      key={particle.id}
+                      aria-hidden
+                      className={`animate-reaction-burst absolute top-1/2 select-none ${particle.sizeClass}`}
+                      style={
+                        {
+                          left: `${particle.progressPercent}%`,
+                          '--rx': `${particle.dx}px`,
+                          '--rrot': `${particle.rot}deg`,
+                          animationDuration: `${particle.durationMs}ms`,
+                          animationDelay: `${particle.delayMs}ms`,
+                          filter:
+                            REACTION_EMOJI_GLOW[particle.emoji] ??
+                            'drop-shadow(0 0 8px rgba(0, 212, 255, 0.7))',
+                        } as CSSProperties
+                      }
+                      onAnimationEnd={() => removeBurstParticle(particle.id)}
+                    >
+                      {particle.emoji}
+                    </span>
+                  ))}
+              </div>
             </div>
             <span className="w-9 shrink-0 text-[10px] tabular-nums text-[#94A3B8]">
               {formatTime(duration)}
@@ -1665,7 +2187,13 @@ function MusicPlayerInner({
             <div className="relative ml-3 flex items-center">
               <button
                 type="button"
-                onClick={() => setShowReactions(!showReactions)}
+                onClick={() => {
+                  if (reactionCloseTimerRef.current != null) {
+                    window.clearTimeout(reactionCloseTimerRef.current)
+                    reactionCloseTimerRef.current = null
+                  }
+                  setShowReactions((open) => !open)
+                }}
                 aria-label="Reagir"
                 aria-expanded={showReactions}
                 className="cursor-pointer text-gray-400 transition-all hover:scale-110 hover:text-cyan-400"
@@ -1673,14 +2201,28 @@ function MusicPlayerInner({
                 <Smile className="size-5" strokeWidth={ICON_STROKE} />
               </button>
 
-              {floatingEmojis.map((item) => (
-                <div
-                  key={item.id}
-                  className="pointer-events-none absolute right-0 bottom-6 z-50 animate-float-up select-none text-3xl drop-shadow-lg"
-                >
-                  {item.emoji}
-                </div>
-              ))}
+              {reactionBursts
+                .filter((particle) => particle.origin === 'button')
+                .map((particle) => (
+                  <span
+                    key={particle.id}
+                    className={`animate-reaction-burst pointer-events-none absolute bottom-1 left-1/2 z-50 select-none ${particle.sizeClass}`}
+                    style={
+                      {
+                        '--rx': `${particle.dx}px`,
+                        '--rrot': `${particle.rot}deg`,
+                        animationDuration: `${particle.durationMs}ms`,
+                        animationDelay: `${particle.delayMs}ms`,
+                        filter:
+                          REACTION_EMOJI_GLOW[particle.emoji] ??
+                          'drop-shadow(0 0 8px rgba(0, 212, 255, 0.7))',
+                      } as CSSProperties
+                    }
+                    onAnimationEnd={() => removeBurstParticle(particle.id)}
+                  >
+                    {particle.emoji}
+                  </span>
+                ))}
 
               {showReactions && (
                 <div className="absolute right-[-10px] bottom-8 flex animate-in fade-in slide-in-from-bottom-2 gap-2 rounded-full border border-gray-700 bg-[#0B0F19]/95 p-2 shadow-lg shadow-cyan-500/20 backdrop-blur-md">
@@ -1690,7 +2232,15 @@ function MusicPlayerInner({
                       type="button"
                       onClick={() => handleReaction(emoji)}
                       aria-label={`Reagir com ${emoji}`}
-                      className="cursor-pointer text-xl transition-all hover:-translate-y-1 hover:scale-125"
+                      className={`cursor-pointer text-xl transition-all hover:-translate-y-1 hover:scale-125 ${
+                        poppingEmoji === emoji ? 'animate-reaction-pop' : ''
+                      }`}
+                      style={{
+                        filter:
+                          poppingEmoji === emoji
+                            ? REACTION_EMOJI_GLOW[emoji]
+                            : undefined,
+                      }}
                     >
                       {emoji}
                     </button>

@@ -169,6 +169,9 @@ export function durationClose(
   return Math.abs(candidateSec - targetSec) <= tolerance
 }
 
+/** Tolerância estrita para aceitar LRC real do LRCLIB search (≤4s). */
+export const STRICT_LRC_DURATION_TOLERANCE = 4
+
 /**
  * Duration Gatekeeper para letras:
  * rejeita se |track − candidate| > max(20s, 15% da duração da faixa).
@@ -183,6 +186,51 @@ export function isLyricsDurationMatch(
   const diff = Math.abs(trackDurationSec - candidateDurationSec)
   const maxDiff = Math.max(20, trackDurationSec * 0.15)
   return diff <= maxDiff
+}
+
+/**
+ * Offset sugerido quando o áudio do YouTube/MV é mais longo que o LRC oficial
+ * (intro de clipe ~8–30s). Negativo → atrasa o relógio da letra
+ * (`audio.currentTime + offset`).
+ */
+export function computeSuggestedLyricOffset(
+  actualAudioDuration: number | null | undefined,
+  lrcDuration: number | null | undefined,
+): number {
+  if (
+    actualAudioDuration == null ||
+    actualAudioDuration <= 0 ||
+    lrcDuration == null ||
+    lrcDuration <= 0
+  ) {
+    return 0
+  }
+  const delta = actualAudioDuration - lrcDuration
+  if (delta >= 8 && delta <= 30) {
+    return Number((-delta).toFixed(2))
+  }
+  if (delta > 4 && delta < 8) {
+    return Number((-delta).toFixed(2))
+  }
+  return 0
+}
+
+/** Primeiro timestamp [mm:ss.xx] de um bloco LRC. */
+export function parseFirstLrcTimestamp(lrc: string | null | undefined): number | null {
+  if (!lrc?.trim()) return null
+  const match = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/.exec(lrc)
+  if (!match) return null
+  const mins = Number(match[1])
+  const secs = Number(match[2])
+  const frac = match[3] ?? '0'
+  const fraction =
+    frac.length === 1
+      ? Number(frac) / 10
+      : frac.length === 2
+        ? Number(frac) / 100
+        : Number(frac) / 1000
+  const time = mins * 60 + secs + fraction
+  return Number.isFinite(time) ? time : null
 }
 
 /** Normaliza artista para comparação: minúsculas, sem acentos/#tags/sufixos técnicos. */

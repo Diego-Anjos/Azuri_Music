@@ -137,9 +137,17 @@ const SEARCH_TRACKS_CACHE_PREFIX = 'azuri_sp_tracks:'
 const SEARCH_CATALOG_CACHE_PREFIX = 'azuri_sp_catalog:'
 const ARTIST_PROFILE_CACHE_PREFIX = 'azuri_artist_profile_'
 const ARTIST_PROFILE_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+/** Cache persistente de entidades GET /v1/artists/{id} e /v1/tracks/{id}. */
+const SPOTIFY_ENTITY_CACHE_TTL_MS = 30 * 60 * 1000
+const SPOTIFY_ARTIST_ENTITY_PREFIX = 'azuri_sp_artist_entity:'
+const SPOTIFY_TRACK_ENTITY_PREFIX = 'azuri_sp_track_entity:'
 const SPOTIFY_COOLDOWN_MS = 45_000
+/** Mínimo de cooldown após 429 (sobrevive a F5 via localStorage). */
+const SPOTIFY_COOLDOWN_MIN_MS = 30_000
 /** Teto máximo do circuit breaker 429 (evita Retry-After de dezenas de minutos). */
 const SPOTIFY_COOLDOWN_MAX_MS = 60_000
+/** Persistência do cooldown — evita 429 vermelho no console após F5. */
+const SPOTIFY_COOLDOWN_STORAGE_KEY = 'azuri_spotify_cooldown_until'
 const BACKEND_SEARCH_URL = 'http://localhost:3001/api/search'
 const LISTENING_HISTORY_KEY = 'azuri_listening_history'
 
@@ -179,11 +187,69 @@ let cachedAccessToken: string | null = null
 let cachedExpiresAt = 0
 /** Evita N tokens em paralelo quando Promise.all dispara várias buscas. */
 let inFlightTokenPromise: Promise<string> | null = null
-/** Circuit breaker: pausa todas as chamadas à api.spotify.com após 429. */
-let spotifyCooldownUntil = 0
+/**
+ * Dedup de requisições Spotify em andamento (mesma URL/endpoint).
+ * Evita rajadas paralelas idênticas que disparam 429.
+ */
+const inFlightSpotifyRequests = new Map<string, Promise<Response | null>>()
+
+function readPersistedCooldownUntil(): number {
+  try {
+    const raw = localStorage.getItem(SPOTIFY_COOLDOWN_STORAGE_KEY)
+    if (!raw) return 0
+    const until = Number(raw)
+    if (!Number.isFinite(until) || until <= 0) {
+      localStorage.removeItem(SPOTIFY_COOLDOWN_STORAGE_KEY)
+      return 0
+    }
+    if (Date.now() >= until) {
+      localStorage.removeItem(SPOTIFY_COOLDOWN_STORAGE_KEY)
+      return 0
+    }
+    return until
+  } catch {
+    return 0
+  }
+}
+
+function persistCooldownUntil(until: number) {
+  try {
+    if (until > Date.now()) {
+      localStorage.setItem(SPOTIFY_COOLDOWN_STORAGE_KEY, String(until))
+    } else {
+      localStorage.removeItem(SPOTIFY_COOLDOWN_STORAGE_KEY)
+    }
+  } catch {
+    // quota / private mode
+  }
+}
+
+function clearPersistedCooldown() {
+  try {
+    localStorage.removeItem(SPOTIFY_COOLDOWN_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Circuit breaker: pausa todas as chamadas à api.spotify.com após 429.
+ * Hidrata do localStorage no boot para sobreviver a F5.
+ */
+let spotifyCooldownUntil = readPersistedCooldownUntil()
 
 export function isSpotifyCoolingDown(): boolean {
-  return Date.now() < spotifyCooldownUntil
+  // Re-lê storage (outra aba / boot) e limpa se expirou
+  if (spotifyCooldownUntil <= 0) {
+    spotifyCooldownUntil = readPersistedCooldownUntil()
+  }
+  if (spotifyCooldownUntil <= 0) return false
+  if (Date.now() >= spotifyCooldownUntil) {
+    spotifyCooldownUntil = 0
+    clearPersistedCooldown()
+    return false
+  }
+  return true
 }
 
 /** Alias explícito usado pela Home / Artist / recomendações. */
@@ -199,8 +265,12 @@ function tripSpotifyCooldown(retryAfterHeader?: string | null) {
       retryAfterMs = Math.round(seconds * 1000)
     }
   }
-  const pauseMs = Math.min(retryAfterMs, SPOTIFY_COOLDOWN_MAX_MS)
+  const pauseMs = Math.max(
+    SPOTIFY_COOLDOWN_MIN_MS,
+    Math.min(retryAfterMs, SPOTIFY_COOLDOWN_MAX_MS),
+  )
   spotifyCooldownUntil = Date.now() + pauseMs
+  persistCooldownUntil(spotifyCooldownUntil)
   console.warn(
     `Spotify 429 — cooldown até ${new Date(spotifyCooldownUntil).toISOString()}`,
   )
@@ -269,26 +339,151 @@ function writeTimedCache<T>(key: string, data: T) {
   }
 }
 
+function readLocalTimedCache<T>(key: string, ttlMs: number): T | null {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as TimedCachePayload<T>
+    if (!parsed || typeof parsed.savedAt !== 'number') return null
+    if (Date.now() - parsed.savedAt > ttlMs) {
+      localStorage.removeItem(key)
+      return null
+    }
+    return parsed.data
+  } catch {
+    return null
+  }
+}
+
+function writeLocalTimedCache<T>(key: string, data: T) {
+  try {
+    const payload: TimedCachePayload<T> = { savedAt: Date.now(), data }
+    localStorage.setItem(key, JSON.stringify(payload))
+  } catch {
+    // ignore quota / private mode
+  }
+}
+
+/** Match GET /v1/artists/{id} ou /v1/tracks/{id} (sem query extra). */
+function matchSpotifyEntityCache(
+  url: string,
+  init?: RequestInit,
+): { kind: 'artist' | 'track'; id: string; key: string } | null {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  if (method !== 'GET') return null
+  try {
+    const parsed = new URL(url)
+    if (parsed.hostname !== 'api.spotify.com') return null
+    const artistMatch = parsed.pathname.match(
+      /^\/v1\/artists\/([a-zA-Z0-9]{22})$/,
+    )
+    if (artistMatch?.[1]) {
+      return {
+        kind: 'artist',
+        id: artistMatch[1],
+        key: `${SPOTIFY_ARTIST_ENTITY_PREFIX}${artistMatch[1]}`,
+      }
+    }
+    const trackMatch = parsed.pathname.match(
+      /^\/v1\/tracks\/([a-zA-Z0-9]{22})$/,
+    )
+    if (trackMatch?.[1]) {
+      return {
+        kind: 'track',
+        id: trackMatch[1],
+        key: `${SPOTIFY_TRACK_ENTITY_PREFIX}${trackMatch[1]}`,
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function jsonAsOkResponse(data: unknown): Response {
+  return new Response(JSON.stringify(data), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function spotifyInFlightKey(url: string, init?: RequestInit): string {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  // Body só entra na chave quando string (POST raros); GET dedupa só por URL.
+  const body =
+    typeof init?.body === 'string' ? init.body : init?.body ? '[body]' : ''
+  return `${method} ${url}${body ? ` ${body}` : ''}`
+}
+
 /**
- * Fetch para api.spotify.com com circuit breaker 429.
- * Retorna null quando em cooldown ou após trip 429 (sem prolongar o bloqueio).
+ * Entrega um Response clonado para cada consumidor (body compartilhado seguro).
+ */
+async function takeSpotifyResponse(
+  shared: Promise<Response | null>,
+): Promise<Response | null> {
+  const response = await shared
+  if (!response) return null
+  try {
+    return response.clone()
+  } catch {
+    // Original ainda legível se clone falhar (ex.: stream já iniciado)
+    return response
+  }
+}
+
+/**
+ * Fetch para api.spotify.com com circuit breaker 429 + dedup in-flight por URL.
+ * Cache localStorage 30min para GET /v1/artists/{id} e /v1/tracks/{id}.
+ * Em cooldown: retorna null sem HTTP (requisições não-críticas / enricher).
  */
 async function spotifyApiFetch(
   url: string,
   init?: RequestInit,
 ): Promise<Response | null> {
+  const entity = matchSpotifyEntityCache(url, init)
+  if (entity) {
+    const cached = readLocalTimedCache<unknown>(
+      entity.key,
+      SPOTIFY_ENTITY_CACHE_TTL_MS,
+    )
+    if (cached != null) return jsonAsOkResponse(cached)
+  }
+
+  // Cooldown: sem nova HTTP — enricher / navegação usam cache ou null
   if (isSpotifyCoolingDown()) {
     return null
   }
 
-  const response = await fetch(url, init)
+  const flightKey = spotifyInFlightKey(url, init)
+  const existing = inFlightSpotifyRequests.get(flightKey)
+  if (existing) return takeSpotifyResponse(existing)
 
-  if (response.status === 429) {
-    tripSpotifyCooldown(response.headers.get('Retry-After'))
-    return null
-  }
+  const flight = (async (): Promise<Response | null> => {
+    if (isSpotifyCoolingDown()) return null
 
-  return response
+    const response = await fetch(url, init)
+
+    if (response.status === 429) {
+      tripSpotifyCooldown(response.headers.get('Retry-After'))
+      return null
+    }
+
+    if (response.ok && entity) {
+      try {
+        const data = await response.clone().json()
+        writeLocalTimedCache(entity.key, data)
+      } catch {
+        // ignore parse/cache
+      }
+    }
+
+    return response
+  })().finally(() => {
+    inFlightSpotifyRequests.delete(flightKey)
+  })
+
+  inFlightSpotifyRequests.set(flightKey, flight)
+  return takeSpotifyResponse(flight)
 }
 
 async function getAccessToken(): Promise<string> {
@@ -747,11 +942,27 @@ export async function getSpotifyAccessToken(): Promise<string> {
   return getAccessToken()
 }
 
-/** Fetch Spotify com circuit breaker 429 — usado pelo metadataEnricher. */
+/**
+ * Fetch Spotify com circuit breaker 429 — usado pelo metadataEnricher.
+ * Em cooldown retorna null silenciosamente (sem HTTP). Cache 30min para
+ * GET /v1/artists/{id} e GET /v1/tracks/{id}.
+ */
 export async function fetchSpotifyApi(
   url: string,
   init?: RequestInit,
 ): Promise<Response | null> {
+  if (isSpotifyCoolingDown()) {
+    // Ainda serve cache de entidade se houver; senão null sem rede
+    const entity = matchSpotifyEntityCache(url, init)
+    if (entity) {
+      const cached = readLocalTimedCache<unknown>(
+        entity.key,
+        SPOTIFY_ENTITY_CACHE_TTL_MS,
+      )
+      if (cached != null) return jsonAsOkResponse(cached)
+    }
+    return null
+  }
   return spotifyApiFetch(url, init)
 }
 

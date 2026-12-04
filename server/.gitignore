@@ -1,32 +1,44 @@
-# Environment / secrets (Gemini, Spotify, etc.) — nunca commitar chaves
+# Alinhado ao .gitignore da raiz. Padrões relativos a server/
+# (o repositório Git é único na raiz; este arquivo reforça regras locais.)
+
+# Segredos
 .env
-*.env
-server/.env
-.env.local
-.env.development
-.env.production
-.env.*.local
 .env.*
 !.env.example
-!server/.env.example
+*.pem
+*.key
 *.local
 
-# Dependencies
+# Dependências e builds
 node_modules/
-
-# Build / distribution / caches
 dist/
 dist-ssr/
-server/dist/
 build/
-.output/
 .vite/
-.turbo
-.next
+.cache/
 *.tsbuildinfo
-cache/
-cache/*
+.output/
+.turbo
+
+# Cache / tmp / downloads (mantém .gitkeep do cache)
+cache/**
 !cache/.gitkeep
+tmp/
+temp/
+downloads/
+
+# Stream / yt-dlp / áudio temporário
+*.part
+*.ytdl
+*.tmp
+*.temp
+cookies.txt
+*cookies*.txt
+*.m4a
+*.opus
+*.webm
+*.mp3
+*-watch.html
 
 # Logs
 logs/
@@ -36,14 +48,10 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# IDE / OS / editor
+# OS / editores
 .DS_Store
 Thumbs.db
-.vscode/
+Desktop.ini
+.idea/
 .cursor/
-.idea
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
+.vscode/

@@ -11,9 +11,11 @@ import {
 } from 'react'
 import {
   applySettingsToGraph,
-  audioContextRef,
+  ensureAudioGestureListeners,
   ensureMasterGain,
   getExistingGraph,
+  hasAudioUserGesture,
+  tryResumeExistingAudioContext,
   unlockAudioContext,
   type AudioGraph,
 } from '../services/audioEngine'
@@ -39,10 +41,14 @@ import {
   syncListeningHistoryFromRemote,
 } from '../services/listeningHistory'
 import {
+  flushPlayerPreferencesAppwriteSync,
   flushUserLastPlayedSave,
   loadPlayerPreferences,
   persistPlaybackForCurrentUser,
+  savePlayerPreferences,
   saveUserLastPlayed,
+  syncPlayerPreferencesToAppwrite,
+  syncPlayerPreferencesToAppwriteDebounced,
   type PlayerPreferences,
 } from '../services/playbackStateService'
 import {
@@ -191,6 +197,56 @@ export function PlayerProvider({
     )
   }, [audioRef, playerPrefs.volume, playerPrefs.isMuted, isVideoMode, streamUrl])
 
+  /**
+   * Persistência autenticada → localStorage + user_last_played.
+   * Shuffle / repeat / mute: upsert imediato.
+   * Volume (slider): debounce 600ms.
+   */
+  const skipRemoteControlsSyncRef = useRef({ toggles: true, volume: true })
+  useEffect(() => {
+    const prefs: PlayerPreferences = {
+      volume,
+      isMuted,
+      shuffle,
+      repeat: repeatMode,
+    }
+
+    // Sempre espelha local (azuri_player_prefs_${userId} + global)
+    savePlayerPreferences(prefs)
+
+    if (skipRemoteControlsSyncRef.current.toggles) {
+      skipRemoteControlsSyncRef.current.toggles = false
+      return
+    }
+
+    if (!resolveListeningUserId()) return
+    void syncPlayerPreferencesToAppwrite(prefs)
+  }, [shuffle, repeatMode, isMuted])
+
+  useEffect(() => {
+    const prefs: PlayerPreferences = {
+      volume,
+      isMuted,
+      shuffle,
+      repeat: repeatMode,
+    }
+    savePlayerPreferences(prefs)
+
+    if (skipRemoteControlsSyncRef.current.volume) {
+      skipRemoteControlsSyncRef.current.volume = false
+      return
+    }
+
+    if (!resolveListeningUserId()) return
+    syncPlayerPreferencesToAppwriteDebounced(prefs)
+  }, [volume])
+
+  useEffect(() => {
+    return () => {
+      flushPlayerPreferencesAppwriteSync()
+    }
+  }, [])
+
   // Garante sync do listening_history quando o player monta com sessão ativa
   useEffect(() => {
     const userId = resolveListeningUserId()
@@ -253,7 +309,7 @@ export function PlayerProvider({
   const resumeAudioContext = useCallback(async () => {
     const audio = audioRef.current
     try {
-      // Lazy create + resume síncrono no stack do gesto (sem await antes do resume)
+      // Lazy create + resume — só sob gesto (play / pointerdown / keydown)
       const created = unlockAudioContext(audio)
       graphRef.current = created
       syncEqFlag(Boolean(created))
@@ -276,20 +332,9 @@ export function PlayerProvider({
     }
   }, [audioRef, syncEqFlag])
 
-  // Primeira interação da página: resume se o ctx já existir e estiver suspenso
+  // Registra listener once — NÃO cria AudioContext no boot (evita autoplay warning)
   useEffect(() => {
-    const onFirstGesture = () => {
-      if (audioContextRef.current?.state === 'suspended') {
-        void audioContextRef.current.resume()
-      }
-    }
-
-    window.addEventListener('pointerdown', onFirstGesture, { once: true })
-    window.addEventListener('keydown', onFirstGesture, { once: true })
-    return () => {
-      window.removeEventListener('pointerdown', onFirstGesture)
-      window.removeEventListener('keydown', onFirstGesture)
-    }
+    ensureAudioGestureListeners()
   }, [])
 
   // Media Session — controles do SO / teclas multimídia com o browser minimizado
@@ -506,7 +551,10 @@ export function PlayerProvider({
           applyAudioPreferences(audio, latest.volume, latest.isMuted, false)
 
           try {
-            await unlockAudioContext(audio)
+            // Só cria/resume Web Audio se já houve gesto; senão <audio>.play() direto
+            if (hasAudioUserGesture()) {
+              await unlockAudioContext(audio)
+            }
             await audio.play()
           } catch (error) {
             const name =
@@ -522,14 +570,14 @@ export function PlayerProvider({
     }
   }, [audioRef, isVideoMode, isPlaying, progress, volume, isMuted])
 
-  // Nunca pausar ao minimizar — só retoma o AudioContext se o browser suspender
+  // Nunca pausar ao minimizar — só retoma AudioContext já desbloqueado (sem criar no boot)
   useEffect(() => {
     const keepAlive = () => {
-      if (document.visibilityState !== 'visible') {
-        void resumeAudioContext()
-        return
+      if (hasAudioUserGesture()) {
+        tryResumeExistingAudioContext()
       }
-      void resumeAudioContext()
+      if (document.visibilityState !== 'visible') return
+
       const audio = audioRef.current
       const state = usePlayerStore.getState()
       if (
@@ -560,7 +608,7 @@ export function PlayerProvider({
       document.removeEventListener('visibilitychange', keepAlive)
       window.removeEventListener('focus', keepAlive)
     }
-  }, [audioRef, resumeAudioContext])
+  }, [audioRef])
 
   const preparePlayRequest = useCallback(() => {
     const { requestId, signal } = beginPlayRequest()
@@ -613,8 +661,8 @@ export function PlayerProvider({
         }
 
         applySettingsToGraph(graph, getAudioSettings())
-        if (graph.context.state === 'suspended') {
-          // Não cria — só tenta resume se já existir (pode falhar sem gesto)
+        if (graph.context.state === 'suspended' && hasAudioUserGesture()) {
+          // Só resume após gesto — nunca no boot/useEffect sem interação
           void graph.context.resume().catch(() => undefined)
         }
         if (!cancelled) syncEqFlag(true)
