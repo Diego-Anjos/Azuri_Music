@@ -29,11 +29,31 @@ const REMOTE_LIMITS = {
 /** Evita create/delete concorrentes duplicados para o mesmo user+artist. */
 const syncInFlight = new Map<string, Promise<void>>()
 
+/** Deduplica syncFollowedArtistsFromRemote concorrentes por userId. */
+const inFlightSyncByUserId = new Map<string, Promise<FollowingArtist[]>>()
+
+/** Cooldown após falha de rede — evita storm de retries automáticos. */
+const syncFailureCooldownUntilByUserId = new Map<string, number>()
+const SYNC_FAILURE_COOLDOWN_MS = 15_000
+
 /** Evita spam de warn 401 enquanto a sessão/banco sincroniza. */
 let followedAuthFailureSilenced = false
 
 /** Evita 400 do Appwrite quando o Table ID ainda é placeholder. */
 let followedInvalidTableIdWarned = false
+
+function isNetworkFetchError(error: unknown): boolean {
+  if (!error) return false
+  if (error instanceof TypeError) return true
+  const message = String(
+    error instanceof Error
+      ? error.message
+      : ((error as { message?: string }).message ?? error),
+  )
+  return /failed to fetch|networkerror|load failed|network request failed|err_insufficient_resources/i.test(
+    message,
+  )
+}
 
 function canUseRemoteFollowedArtists(): boolean {
   if (isValidAppwriteTableId(FOLLOWED_ARTISTS_TABLE_ID)) return true
@@ -192,14 +212,15 @@ async function findFollowedRow(
 /**
  * Busca TODOS os followed_artists remotos (Appwrite default = 25 sem Query.limit).
  * Usa Query.limit(100) + cursorAfter até esgotar o resultado.
+ * Trava: maxPages=20 + aborta se rows vazias ou cursor não avança.
  */
 async function fetchAllFollowedRows(userId: string): Promise<FollowedArtistRow[]> {
   const all: FollowedArtistRow[] = []
   let cursor: string | undefined
   const pageSize = FOLLOWED_ARTISTS_REMOTE_LIMIT
-  const maxRows = 5000
+  const maxPages = 20
 
-  while (all.length < maxRows) {
+  for (let page = 0; page < maxPages; page++) {
     const queries = [
       Query.equal('user_id', userId),
       Query.orderDesc('followed_at'),
@@ -229,6 +250,7 @@ async function fetchAllFollowedRows(userId: string): Promise<FollowedArtistRow[]
 
 /**
  * Busca followed_artists remotos, mescla com cache local e atualiza a UI.
+ * Deduplica chamadas concorrentes por userId e aplica cooldown de 15s em falha de rede.
  */
 export async function syncFollowedArtistsFromRemote(
   userId?: string | null,
@@ -239,30 +261,55 @@ export async function syncFollowedArtistsFromRemote(
   const local = getFollowingArtists(id)
   if (!canUseRemoteFollowedArtists()) return local
 
-  try {
-    const rows = await fetchAllFollowedRows(id)
-    const remote = rows
-      .map(rowToFollowingArtist)
-      .filter((item): item is FollowingArtist => item != null)
-
-    followedAuthFailureSilenced = false
-    const merged = mergeFollowedArtists(remote, local)
-    replaceFollowingArtists(merged, id)
-    return getFollowingArtists(id)
-  } catch (error) {
-    // 401 / rede: fallback silencioso para cache local
-    if (isUnauthorizedError(error)) {
-      if (!followedAuthFailureSilenced) {
-        followedAuthFailureSilenced = true
-        console.info(
-          '[Azuri] followed_artists remoto indisponível (401) — usando localStorage',
-        )
-      }
-      return local
-    }
-    console.warn('[Azuri] Falha ao sincronizar followed_artists:', error)
+  const cooldownUntil = syncFailureCooldownUntilByUserId.get(id) ?? 0
+  if (Date.now() < cooldownUntil) {
     return local
   }
+
+  const inFlight = inFlightSyncByUserId.get(id)
+  if (inFlight) return inFlight
+
+  const run = (async (): Promise<FollowingArtist[]> => {
+    try {
+      const rows = await fetchAllFollowedRows(id)
+      const remote = rows
+        .map(rowToFollowingArtist)
+        .filter((item): item is FollowingArtist => item != null)
+
+      followedAuthFailureSilenced = false
+      syncFailureCooldownUntilByUserId.delete(id)
+      const merged = mergeFollowedArtists(remote, local)
+      replaceFollowingArtists(merged, id)
+      return getFollowingArtists(id)
+    } catch (error) {
+      if (isNetworkFetchError(error)) {
+        syncFailureCooldownUntilByUserId.set(
+          id,
+          Date.now() + SYNC_FAILURE_COOLDOWN_MS,
+        )
+      }
+
+      // 401 / rede: fallback silencioso para cache local
+      if (isUnauthorizedError(error)) {
+        if (!followedAuthFailureSilenced) {
+          followedAuthFailureSilenced = true
+          console.info(
+            '[Azuri] followed_artists remoto indisponível (401) — usando localStorage',
+          )
+        }
+        return local
+      }
+      console.warn('[Azuri] Falha ao sincronizar followed_artists:', error)
+      return local
+    } finally {
+      if (inFlightSyncByUserId.get(id) === run) {
+        inFlightSyncByUserId.delete(id)
+      }
+    }
+  })()
+
+  inFlightSyncByUserId.set(id, run)
+  return run
 }
 
 async function createFollowedArtistRemote(

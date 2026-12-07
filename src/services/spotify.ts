@@ -193,6 +193,36 @@ let inFlightTokenPromise: Promise<string> | null = null
  */
 const inFlightSpotifyRequests = new Map<string, Promise<Response | null>>()
 
+/** Fila sequencial: 1 request por vez, gap mínimo 350ms. */
+const SPOTIFY_REQUEST_MIN_GAP_MS = 350
+let spotifyRequestQueue: Promise<void> = Promise.resolve()
+let lastSpotifyRequestAt = 0
+
+/** Cache em memória genérico de respostas Spotify (TTL 30 min). */
+const spotifyResponseMemoryCache = new Map<
+  string,
+  { at: number; status: number; body: string }
+>()
+
+function enqueueSpotifyRequest<T>(task: () => Promise<T>): Promise<T> {
+  const run = spotifyRequestQueue.then(async () => {
+    const wait = Math.max(
+      0,
+      SPOTIFY_REQUEST_MIN_GAP_MS - (Date.now() - lastSpotifyRequestAt),
+    )
+    if (wait > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, wait))
+    }
+    lastSpotifyRequestAt = Date.now()
+    return task()
+  })
+  spotifyRequestQueue = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
 function readPersistedCooldownUntil(): number {
   try {
     const raw = localStorage.getItem(SPOTIFY_COOLDOWN_STORAGE_KEY)
@@ -432,8 +462,8 @@ async function takeSpotifyResponse(
 }
 
 /**
- * Fetch para api.spotify.com com circuit breaker 429 + dedup in-flight por URL.
- * Cache localStorage 30min para GET /v1/artists/{id} e /v1/tracks/{id}.
+ * Fetch para api.spotify.com com fila sequencial (gap 350ms), circuit breaker 429,
+ * dedup in-flight e cache em memória/localStorage (TTL 30 min).
  * Em cooldown: retorna null sem HTTP (requisições não-críticas / enricher).
  */
 async function spotifyApiFetch(
@@ -449,36 +479,67 @@ async function spotifyApiFetch(
     if (cached != null) return jsonAsOkResponse(cached)
   }
 
+  const flightKey = spotifyInFlightKey(url, init)
+  const memHit = spotifyResponseMemoryCache.get(flightKey)
+  if (
+    memHit &&
+    Date.now() - memHit.at < SPOTIFY_ENTITY_CACHE_TTL_MS &&
+    memHit.status >= 200 &&
+    memHit.status < 300
+  ) {
+    return new Response(memHit.body, {
+      status: memHit.status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
   // Cooldown: sem nova HTTP — enricher / navegação usam cache ou null
   if (isSpotifyCoolingDown()) {
     return null
   }
 
-  const flightKey = spotifyInFlightKey(url, init)
   const existing = inFlightSpotifyRequests.get(flightKey)
   if (existing) return takeSpotifyResponse(existing)
 
-  const flight = (async (): Promise<Response | null> => {
+  const flight = enqueueSpotifyRequest(async (): Promise<Response | null> => {
     if (isSpotifyCoolingDown()) return null
 
     const response = await fetch(url, init)
 
     if (response.status === 429) {
-      tripSpotifyCooldown(response.headers.get('Retry-After'))
+      const retryAfter = response.headers.get('Retry-After')
+      tripSpotifyCooldown(retryAfter)
+      // Respeita Retry-After também na fila (pausa antes da próxima)
+      const retrySec = Number(retryAfter)
+      if (Number.isFinite(retrySec) && retrySec > 0) {
+        const pauseMs = Math.min(
+          Math.round(retrySec * 1000),
+          SPOTIFY_COOLDOWN_MAX_MS,
+        )
+        lastSpotifyRequestAt = Date.now() + pauseMs - SPOTIFY_REQUEST_MIN_GAP_MS
+      }
       return null
     }
 
-    if (response.ok && entity) {
+    if (response.ok) {
       try {
-        const data = await response.clone().json()
-        writeLocalTimedCache(entity.key, data)
+        const bodyText = await response.clone().text()
+        spotifyResponseMemoryCache.set(flightKey, {
+          at: Date.now(),
+          status: response.status,
+          body: bodyText,
+        })
+        if (entity) {
+          const data = JSON.parse(bodyText) as unknown
+          writeLocalTimedCache(entity.key, data)
+        }
       } catch {
         // ignore parse/cache
       }
     }
 
     return response
-  })().finally(() => {
+  }).finally(() => {
     inFlightSpotifyRequests.delete(flightKey)
   })
 
@@ -2594,4 +2655,327 @@ export async function getFollowedArtistsNewReleases(
   writeTimedCache(cacheKey, sorted)
 
   return sorted.map((item) => ({ ...item }))
+}
+
+/** Cache em memória de avatares — indexado por id e por name (TTL 30 min). */
+const ARTIST_AVATAR_MEMORY_TTL_MS = 30 * 60 * 1000
+const artistAvatarMemoryCache = new Map<
+  string,
+  { url: string | null; at: number }
+>()
+
+function artistAvatarNameKey(name: string): string {
+  return name.toLowerCase().trim()
+}
+
+function pickOfficialArtistImageUrl(
+  images?: Array<{ url: string }> | null,
+): string | null {
+  const mid = images?.[1]?.url?.trim()
+  if (mid) return mid
+  const first = images?.[0]?.url?.trim()
+  return first || null
+}
+
+function rememberArtistAvatar(
+  artist: { id?: string; name: string },
+  url: string | null,
+  resolvedId?: string,
+) {
+  const entry = { url, at: Date.now() }
+  if (resolvedId && isValidSpotifyId(resolvedId)) {
+    artistAvatarMemoryCache.set(resolvedId, entry)
+  }
+  const id = artist.id?.trim()
+  if (id && isValidSpotifyId(id)) {
+    artistAvatarMemoryCache.set(id, entry)
+  }
+  const nameKey = artistAvatarNameKey(artist.name)
+  if (nameKey) {
+    artistAvatarMemoryCache.set(nameKey, entry)
+  }
+}
+
+function lookupCachedArtistAvatar(artist: {
+  id?: string
+  name: string
+}): string | null | undefined {
+  const read = (key: string): string | null | undefined => {
+    const hit = artistAvatarMemoryCache.get(key)
+    if (!hit) return undefined
+    if (Date.now() - hit.at > ARTIST_AVATAR_MEMORY_TTL_MS) {
+      artistAvatarMemoryCache.delete(key)
+      return undefined
+    }
+    return hit.url
+  }
+  const id = artist.id?.trim()
+  if (id && isValidSpotifyId(id)) {
+    const byId = read(id)
+    if (byId !== undefined) return byId
+  }
+  const nameKey = artistAvatarNameKey(artist.name)
+  if (nameKey) return read(nameKey)
+  return undefined
+}
+
+/** Avatar via backend (Spotify + Deezer) — evita 429 no client. */
+async function fetchArtistAvatarFromBackend(artist: {
+  id?: string
+  name: string
+}): Promise<string | null> {
+  const params = new URLSearchParams()
+  const name = artist.name?.trim()
+  const id = artist.id?.trim()
+  if (name) params.set('name', name)
+  if (id) params.set('id', id)
+  if (![...params.keys()].length) return null
+
+  try {
+    const res = await fetch(`/api/artist/avatar?${params.toString()}`)
+    if (!res.ok) return null
+    const data = (await res.json()) as {
+      imageUrl?: string | null
+      url?: string | null
+    }
+    const url = data.imageUrl?.trim() || data.url?.trim() || ''
+    return url || null
+  } catch {
+    return null
+  }
+}
+
+/** Pontuação de proximidade de nome para escolher o melhor hit da search. */
+function artistNameProximityScore(requested: string, candidate: string): number {
+  const a = artistAvatarNameKey(requested)
+  const b = artistAvatarNameKey(candidate)
+  if (!a || !b) return -1
+  if (a === b) return 1000
+  if (b.startsWith(a) || a.startsWith(b)) return 800
+  if (b.includes(a) || a.includes(b)) return 600
+  const aTokens = new Set(a.split(/\s+/).filter(Boolean))
+  const bTokens = b.split(/\s+/).filter(Boolean)
+  let overlap = 0
+  for (const token of bTokens) {
+    if (aTokens.has(token)) overlap += 1
+  }
+  if (overlap > 0) return 400 + overlap * 50
+  return 0
+}
+
+function pickClosestSearchArtist(
+  requestedName: string,
+  items: Array<SpotifyArtistApiPayload | null | undefined>,
+): SpotifyArtistApiPayload | null {
+  let best: SpotifyArtistApiPayload | null = null
+  let bestScore = -1
+  for (const item of items) {
+    if (!item?.id || !item.name) continue
+    const score = artistNameProximityScore(requestedName, item.name)
+    if (score > bestScore) {
+      best = item
+      bestScore = score
+    }
+  }
+  return bestScore >= 0 ? best : null
+}
+
+async function fetchArtistAlbumCoverFallback(
+  token: string,
+  artistId: string,
+  usedImageUrls: Set<string>,
+): Promise<string | null> {
+  if (isSpotifyCoolingDown() || !isValidSpotifyId(artistId)) return null
+
+  try {
+    const res = await spotifyApiFetch(
+      `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=single,album&limit=1`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+    if (!res?.ok) return null
+    const data = (await res.json()) as SpotifyAlbumsApiPayload
+    const cover =
+      data.items?.[0]?.images?.[1]?.url?.trim() ||
+      data.items?.[0]?.images?.[0]?.url?.trim() ||
+      ''
+    if (!cover || usedImageUrls.has(cover)) return null
+    return cover
+  } catch (error) {
+    console.warn('[spotify] fallback capa álbum falhou:', error)
+    return null
+  }
+}
+
+/**
+ * Resolve foto oficial do artista (i.scdn.co) com cache em memória.
+ * Usa GET /artists/{id} ou GET /search (nunca o lote GET /artists?ids=…,
+ * descontinuado em Development Mode). Respeita cooldown anti-429.
+ *
+ * Fallback: artistas com images:[] usam capa do lançamento mais recente
+ * somente se a URL ainda não estiver em usedImageUrls.
+ */
+export async function resolveArtistAvatar(
+  artist: { id?: string; name: string },
+  usedImageUrls: Set<string> = new Set(),
+): Promise<string | null> {
+  const name = artist.name?.trim() || ''
+  if (!name && !artist.id) return null
+
+  const cached = lookupCachedArtistAvatar(artist)
+  if (typeof cached === 'string' && cached) {
+    return usedImageUrls.has(cached) ? null : cached
+  }
+
+  // Preferir backend (Spotify + Deezer, cache 24h) — reduz 429 no browser
+  const fromBackend = await fetchArtistAvatarFromBackend(artist)
+  if (fromBackend) {
+    rememberArtistAvatar(artist, fromBackend)
+    return usedImageUrls.has(fromBackend) ? null : fromBackend
+  }
+
+  let resolvedId =
+    artist.id?.trim() && isValidSpotifyId(artist.id) ? artist.id.trim() : ''
+  /** true quando o Spotify confirmou artista sem images de perfil. */
+  let sawEmptyProfileImages = cached === null
+
+  if (isSpotifyCoolingDown()) {
+    rememberArtistAvatar(artist, null, resolvedId || undefined)
+    return null
+  }
+
+  let token: string
+  try {
+    token = await getAccessToken()
+  } catch {
+    return null
+  }
+
+  const headers = { Authorization: `Bearer ${token}` }
+  let foundOfficialUrl: string | null = null
+  const hadValidId = Boolean(resolvedId)
+  let artistFetchFailed = false
+
+  // 1) ID Spotify válido → GET /artists/{id}
+  if (resolvedId && cached !== null) {
+    try {
+      const res = await spotifyApiFetch(
+        `https://api.spotify.com/v1/artists/${resolvedId}`,
+        { headers },
+      )
+      if (res?.ok) {
+        const data = (await res.json()) as SpotifyArtistApiPayload
+        writeLocalTimedCache(
+          `${SPOTIFY_ARTIST_ENTITY_PREFIX}${resolvedId}`,
+          data,
+        )
+        const url = pickOfficialArtistImageUrl(data.images)
+        if (url) {
+          rememberArtistAvatar(artist, url, resolvedId)
+          foundOfficialUrl = url
+        } else {
+          sawEmptyProfileImages = true
+          rememberArtistAvatar(artist, null, resolvedId)
+        }
+      } else {
+        artistFetchFailed = true
+      }
+    } catch (error) {
+      artistFetchFailed = true
+      console.warn('[spotify] resolveArtistAvatar GET artist falhou:', error)
+    }
+  }
+
+  // 2) Sem id válido ou consulta falhou → search por nome (imagem da resposta)
+  const shouldSearch =
+    !foundOfficialUrl &&
+    !sawEmptyProfileImages &&
+    (!hadValidId || artistFetchFailed) &&
+    Boolean(name) &&
+    !isSpotifyCoolingDown()
+
+  if (shouldSearch) {
+    try {
+      const res = await spotifyApiFetch(
+        `https://api.spotify.com/v1/search?q=${encodeURIComponent(name)}&type=artist&limit=3`,
+        { headers },
+      )
+      if (res?.ok) {
+        const data = (await res.json()) as SpotifyArtistSearchApiPayload
+        const match = pickClosestSearchArtist(name, data.artists?.items ?? [])
+        if (match?.id && isValidSpotifyId(match.id)) {
+          resolvedId = match.id
+          writeLocalTimedCache(
+            `${SPOTIFY_ARTIST_ENTITY_PREFIX}${match.id}`,
+            match,
+          )
+          const url = pickOfficialArtistImageUrl(match.images)
+          if (url) {
+            rememberArtistAvatar(
+              { id: match.id, name: match.name || name },
+              url,
+              match.id,
+            )
+            rememberArtistAvatar(artist, url, match.id)
+            foundOfficialUrl = url
+          } else {
+            sawEmptyProfileImages = true
+            rememberArtistAvatar(artist, null, match.id)
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[spotify] resolveArtistAvatar search falhou:', error)
+    }
+  }
+
+  if (foundOfficialUrl) {
+    return usedImageUrls.has(foundOfficialUrl) ? null : foundOfficialUrl
+  }
+
+  // 3) Perfil sem foto → capa de lançamento única (não repetir na lista)
+  if (sawEmptyProfileImages && resolvedId && !isSpotifyCoolingDown()) {
+    const cover = await fetchArtistAlbumCoverFallback(
+      token,
+      resolvedId,
+      usedImageUrls,
+    )
+    if (cover) return cover
+  }
+
+  rememberArtistAvatar(artist, null, resolvedId || undefined)
+  return null
+}
+
+/**
+ * Substitui imageUrl por foto oficial do perfil (resolveArtistAvatar).
+ * Processa em sequência para deduplicar URLs e respeitar cooldown.
+ * Sem foto → imageUrl vazio (UI usa avatar tipográfico).
+ */
+export async function applyOfficialArtistImages<T extends SpotifyArtist>(
+  artists: T[],
+): Promise<T[]> {
+  if (artists.length === 0) return artists
+
+  const usedImageUrls = new Set<string>()
+  const result: T[] = []
+
+  for (const artist of artists) {
+    // Sem cache em cooldown: não inventa HTTP nem reaproveita capa de álbum
+    if (isSpotifyCoolingDown() && lookupCachedArtistAvatar(artist) === undefined) {
+      result.push({ ...artist, imageUrl: '' })
+      continue
+    }
+
+    const url = await resolveArtistAvatar(
+      { id: artist.id, name: artist.name },
+      usedImageUrls,
+    )
+    if (url) usedImageUrls.add(url)
+    result.push({
+      ...artist,
+      imageUrl: url ?? '',
+    })
+  }
+
+  return result
 }

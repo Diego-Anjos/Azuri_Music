@@ -42,7 +42,7 @@ export type SimilarRecommendations = {
   artists: AffinitySuggestedArtist[]
 }
 
-function normalizeArtistKey(name: string): string {
+export function normalizeArtistKey(name: string): string {
   return name
     .normalize('NFD')
     .replace(/\p{M}/gu, '')
@@ -50,6 +50,37 @@ function normalizeArtistKey(name: string): string {
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+/**
+ * Remove sufixos automáticos de plataformas (- Topic, Official, #tags)
+ * e espaços duplicados, preservando o restante do nome.
+ */
+export function sanitizeArtistDisplayName(name: string): string {
+  return (name ?? '')
+    .replace(/\s*-\s*Topic\s*$/i, '')
+    .replace(/\bvevo\b/gi, '')
+    .replace(/\bofficial\b/gi, '')
+    .replace(/#\S+/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function formatGenreLabel(genre: string): string {
+  const trimmed = genre.trim()
+  if (!trimmed) return ''
+  return trimmed
+    .split(/[\s/_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ')
+}
+
+function relationTagPriority(tag: string): number {
+  if (tag.startsWith('Colaborou')) return 3
+  if (tag.startsWith('Semelhante')) return 2
+  if (tag.startsWith('No estilo')) return 1
+  return 0
 }
 
 function artistIdFromName(name: string): string {
@@ -453,6 +484,11 @@ export function getSimilarRecommendations({
     { artist: SpotifyArtist; score: number; tag: string }
   >()
 
+  const genreLabel = formatGenreLabel(seedGenre)
+  const similarTag = `Semelhante a ${sanitizeArtistDisplayName(seedName) || seedName}`
+  const collabTag = `Colaborou com ${sanitizeArtistDisplayName(seedName) || seedName}`
+  const genreTag = genreLabel ? `No estilo de ${genreLabel}` : similarTag
+
   const bumpArtist = (
     artist: SpotifyArtist,
     score: number,
@@ -460,27 +496,51 @@ export function getSimilarRecommendations({
   ) => {
     const key = artist.id || normalizeArtistKey(artist.name)
     if (!key || normalizeArtistKey(artist.name) === seedKey) return
+    const cleaned: SpotifyArtist = {
+      id: artist.id,
+      name: sanitizeArtistDisplayName(artist.name) || artist.name,
+      // Nunca reutilizar capa de álbum/faixa como avatar
+      imageUrl: '',
+    }
     const existing = artistScores.get(key)
     if (existing) {
       existing.score += score
-      if (!existing.artist.imageUrl && artist.imageUrl) {
-        existing.artist = artist
+      if (relationTagPriority(tag) > relationTagPriority(existing.tag)) {
+        existing.tag = tag
+      }
+      if (!existing.artist.name && cleaned.name) {
+        existing.artist = cleaned
       }
     } else {
-      artistScores.set(key, { artist, score, tag })
+      artistScores.set(key, { artist: cleaned, score, tag })
     }
   }
 
   for (const artist of catalogArtists) {
     const haystack = artist.name
     let score = 0
-    if (seedGenre && textMatchesUserGenres(haystack, [seedGenre])) score += 2
+    let tag = similarTag
+    if (seedGenre && textMatchesUserGenres(haystack, [seedGenre])) {
+      score += 2
+      tag = genreTag
+    }
     for (const genre of favoriteGenres) {
-      if (matchesUserGenres(genre, [seedGenre]) || textMatchesUserGenres(haystack, [genre])) {
+      if (
+        matchesUserGenres(genre, [seedGenre]) ||
+        textMatchesUserGenres(haystack, [genre])
+      ) {
         score += 1
+        // Prefere "No estilo de" ao default "Semelhante"; não sobrescreve collab
+        if (
+          tag === similarTag ||
+          relationTagPriority(genreTag) > relationTagPriority(tag)
+        ) {
+          const label = formatGenreLabel(genre) || genreLabel
+          tag = label ? `No estilo de ${label}` : genreTag
+        }
       }
     }
-    // Co-ocorrência via tracks
+    // Co-ocorrência / feat com o artista-base
     for (const track of catalogTracks) {
       if (
         trackMentionsArtist(track, seedName) &&
@@ -489,24 +549,31 @@ export function getSimilarRecommendations({
         )
       ) {
         score += 4
+        tag = collabTag
       }
     }
     if (score > 0) {
-      bumpArtist(artist, score, `Semelhante a ${seedName}`)
+      bumpArtist(artist, score, tag)
     }
   }
 
   for (const track of orderedTracks) {
+    const isCollabTrack = trackMentionsArtist(track, seedName)
     for (const artist of track.artists) {
       if (normalizeArtistKey(artist.name) === seedKey) continue
+      const genreScore = genreProximityScore(track, seedGenre, favoriteGenres)
       bumpArtist(
         {
           id: artist.id || artistIdFromName(artist.name),
           name: artist.name,
-          imageUrl: track.albumCoverUrl,
+          imageUrl: '',
         },
-        2 + genreProximityScore(track, seedGenre, favoriteGenres) * 0.2,
-        seedGenre || `Semelhante a ${seedName}`,
+        2 + genreScore * 0.2,
+        isCollabTrack
+          ? collabTag
+          : genreScore > 0
+            ? genreTag
+            : similarTag,
       )
     }
   }
@@ -516,11 +583,7 @@ export function getSimilarRecommendations({
     .slice(0, artistLimit)
     .map(({ artist, tag }) => ({
       ...artist,
-      genreTag: tag.startsWith('Semelhante')
-        ? tag
-        : seedName
-          ? `Semelhante a ${seedName}`
-          : tag,
+      genreTag: tag,
     }))
 
   const affinitySeed: AffinityArtist =

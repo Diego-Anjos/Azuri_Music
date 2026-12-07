@@ -1,8 +1,18 @@
 import { Play, Search } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react'
 import { Link } from 'react-router-dom'
 import { showToast } from '../AzuriToast'
 import { useAuth } from '../../contexts/AuthContext'
+import {
+  normalizeArtistKey,
+  sanitizeArtistDisplayName,
+} from '../../services/artistAffinity'
 import { syncFollowedArtistsFromRemote } from '../../services/followedArtistsService'
 import {
   getFollowingArtistIds,
@@ -10,6 +20,7 @@ import {
   getRecentLikedTracks,
   subscribeLibraryUpdates,
   toggleFollowArtist,
+  type FollowingArtist,
   type LikedTrackEntry,
 } from '../../services/libraryStorage'
 import type { SuggestedArtist } from '../../services/recommendationService'
@@ -37,6 +48,173 @@ type RightSidebarProps = {
 function getArtistGenreTag(artist: SpotifyArtist | SuggestedArtist): string {
   if ('genreTag' in artist && artist.genreTag) return artist.genreTag
   return 'Artista'
+}
+
+function artistInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return '?'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return (
+    (parts[0][0] ?? '') + (parts[parts.length - 1][0] ?? '')
+  ).toUpperCase()
+}
+
+/** Gradiente escuro→ciano sutilmente variado pelo nome. */
+function avatarGradientStyle(name: string): CSSProperties {
+  let hash = 0
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0
+  }
+  const angle = hash % 360
+  const cyanAlpha = 0.18 + (hash % 12) / 100
+  return {
+    background: `linear-gradient(${angle}deg, #0c1926 0%, rgba(0, 212, 255, ${cyanAlpha}) 100%)`,
+  }
+}
+
+type DisplaySuggestedArtist = (SpotifyArtist | SuggestedArtist) & {
+  displayName: string
+  fullName: string
+  image?: string
+  avatarUrl?: string
+}
+
+function resolveAvatarSrc(artist: {
+  imageUrl?: string
+  image?: string
+  avatarUrl?: string
+}): string {
+  return (
+    artist.imageUrl?.trim() ||
+    artist.image?.trim() ||
+    artist.avatarUrl?.trim() ||
+    ''
+  )
+}
+
+function SuggestedArtistAvatar({
+  artist,
+}: {
+  artist: DisplaySuggestedArtist
+}) {
+  const avatarSrc = resolveAvatarSrc(artist)
+  const [imgFailed, setImgFailed] = useState(false)
+
+  useEffect(() => {
+    setImgFailed(false)
+  }, [avatarSrc])
+
+  const showTypographic = !avatarSrc || imgFailed
+
+  if (showTypographic) {
+    return (
+      <span
+        aria-hidden
+        className="flex size-11 items-center justify-center rounded-full text-xs font-semibold tracking-wide text-cyan-200/90 ring-1 ring-cyan-400/25"
+        style={avatarGradientStyle(artist.displayName)}
+      >
+        {artistInitials(artist.displayName)}
+      </span>
+    )
+  }
+
+  return (
+    <span className="block size-11 overflow-hidden rounded-full ring-1 ring-white/10">
+      <img
+        src={avatarSrc}
+        alt={artist.name}
+        referrerPolicy="no-referrer"
+        className="h-full w-full object-cover"
+        onError={() => setImgFailed(true)}
+      />
+    </span>
+  )
+}
+
+/** Filtra seguidos e monta até 5 candidatos finais (antes de resolver fotos). */
+function pickSuggestedArtistsForDisplay(
+  source: Array<SpotifyArtist | SuggestedArtist>,
+  followingIds: string[],
+  sessionFollowedIds: Set<string>,
+): DisplaySuggestedArtist[] {
+  const followed = getFollowingArtists()
+  const followedIdSet = new Set(followingIds)
+  const followedNameKeys = new Set<string>()
+  for (const artist of followed) {
+    const key = normalizeArtistKey(artist.name)
+    if (key) followedNameKeys.add(key)
+  }
+
+  const isPersistentlyFollowed = (artist: { id: string; name: string }) => {
+    if (sessionFollowedIds.has(artist.id)) return false
+    if (followedIdSet.has(artist.id)) return true
+    const nameKey = normalizeArtistKey(artist.name)
+    return Boolean(nameKey && followedNameKeys.has(nameKey))
+  }
+
+  const result: DisplaySuggestedArtist[] = []
+  for (const artist of source) {
+    if (!artist?.id) continue
+    if (isPersistentlyFollowed(artist)) continue
+
+    const fullName = artist.name
+    const displayName =
+      sanitizeArtistDisplayName(fullName) || fullName || 'Artista'
+    result.push({
+      ...artist,
+      name: displayName,
+      displayName,
+      fullName,
+      imageUrl: '',
+    })
+    if (result.length >= 5) break
+  }
+  return result
+}
+
+/** Avatar via backend Spotify→Deezer (/api/artist/avatar). */
+async function fetchSuggestedArtistAvatar(artist: {
+  id?: string
+  name: string
+}): Promise<string | null> {
+  const params = new URLSearchParams()
+  const name = artist.name?.trim()
+  const id = artist.id?.trim()
+  if (name) params.set('name', name)
+  if (id) params.set('id', id)
+  if (![...params.keys()].length) return null
+
+  try {
+    const res = await fetch(`/api/artist/avatar?${params.toString()}`)
+    if (!res.ok) return null
+    const data = (await res.json()) as { imageUrl?: string | null }
+    const url = data.imageUrl?.trim() || ''
+    return url || null
+  } catch {
+    return null
+  }
+}
+
+async function enrichSuggestedArtistsWithAvatars(
+  artists: DisplaySuggestedArtist[],
+): Promise<DisplaySuggestedArtist[]> {
+  const usedImageUrls = new Set<string>()
+  const result: DisplaySuggestedArtist[] = []
+
+  for (const artist of artists) {
+    const url = await fetchSuggestedArtistAvatar({
+      id: artist.id,
+      name: artist.fullName || artist.name,
+    })
+    const canUse = Boolean(url) && url !== null && !usedImageUrls.has(url)
+    if (canUse && url) usedImageUrls.add(url)
+    result.push({
+      ...artist,
+      imageUrl: canUse && url ? url : '',
+    })
+  }
+
+  return result
 }
 
 const FALLBACK_TRACKS: SpotifyTrack[] = [
@@ -185,12 +363,22 @@ function releaseTooltip(release: FollowedArtistRelease): string {
   return `${release.name} · ${release.artistName} · Lançamento recente`
 }
 
+/** Assinatura estável dos IDs — evita refetch de Novas Faixas sem mudança real. */
+function followedArtistIdsSignature(artists: Array<{ id: string }>): string {
+  return artists
+    .map((artist) => artist.id.trim())
+    .filter(Boolean)
+    .sort()
+    .join(',')
+}
+
 export function RightSidebar({
   artists = [],
   newTracks = [],
   variant = 'rail',
 }: RightSidebarProps) {
-  const { isAuthenticated } = useAuth()
+  const { user, isAuthenticated } = useAuth()
+  const userId = user?.$id?.trim() || null
   const playTrack = usePlayerStore((state) => state.playTrack)
   const [followingIds, setFollowingIds] = useState<string[]>(() =>
     getFollowingArtistIds(),
@@ -207,6 +395,17 @@ export function RightSidebar({
   const [releasesLoading, setReleasesLoading] = useState(false)
   const [playingReleaseId, setPlayingReleaseId] = useState<string | null>(null)
   const loadGenRef = useRef(0)
+  const lastReleaseIdsSigRef = useRef<string | null>(null)
+  /** Seguidos a partir desta lista nesta sessão — permanecem visíveis até reload. */
+  const sessionFollowedFromSuggestionsRef = useRef(new Set<string>())
+  const [displayArtists, setDisplayArtists] = useState<DisplaySuggestedArtist[]>(
+    () =>
+      pickSuggestedArtistsForDisplay(
+        artists.length > 0 ? artists : FALLBACK_ARTISTS,
+        getFollowingArtistIds(),
+        new Set(),
+      ),
+  )
 
   const refreshFollowState = useCallback(() => {
     setFollowingIds(getFollowingArtistIds())
@@ -214,95 +413,154 @@ export function RightSidebar({
     setLikedTracks(getRecentLikedTracks(4))
   }, [])
 
-  const loadFollowedReleases = useCallback(async () => {
-    if (!isAuthenticated) {
+  /**
+   * Busca Novas Faixas no Spotify só quando a assinatura de IDs muda.
+   * Não chama sync remoto — isso evita ciclo com azuri-library-updated.
+   */
+  const loadNovasFaixas = useCallback(
+    async (followed: FollowingArtist[]) => {
+      if (!isAuthenticated) {
+        lastReleaseIdsSigRef.current = null
+        setFollowedReleases([])
+        setReleasesLoading(false)
+        return
+      }
+
+      const signature = followedArtistIdsSignature(followed)
+      if (signature === lastReleaseIdsSigRef.current) {
+        return
+      }
+
+      if (followed.length === 0) {
+        lastReleaseIdsSigRef.current = signature
+        setFollowedReleases([])
+        setReleasesLoading(false)
+        return
+      }
+
+      const gen = ++loadGenRef.current
+      lastReleaseIdsSigRef.current = signature
+      setReleasesLoading(true)
+      try {
+        const releases = await getFollowedArtistsNewReleases(followed)
+        if (gen !== loadGenRef.current) return
+        setFollowedReleases(releases)
+      } catch {
+        if (gen !== loadGenRef.current) return
+        setFollowedReleases([])
+      } finally {
+        if (gen === loadGenRef.current) setReleasesLoading(false)
+      }
+    },
+    [isAuthenticated],
+  )
+
+  // Sync remoto apenas quando userId (primitivo) muda — nunca depende de arrays/objetos.
+  useEffect(() => {
+    if (!userId || !isAuthenticated) {
+      lastReleaseIdsSigRef.current = null
       setFollowedReleases([])
       setReleasesLoading(false)
+      refreshFollowState()
       return
     }
 
-    const gen = ++loadGenRef.current
+    let cancelled = false
     const local = getFollowingArtists()
     setFollowingCount(local.length)
-    setFollowingIds(local.map((a) => a.id))
+    setFollowingIds(local.map((artist) => artist.id))
+    void loadNovasFaixas(local)
 
-    if (local.length === 0) {
-      setFollowedReleases([])
-      setReleasesLoading(false)
-      // Ainda tenta sync remoto (pode haver dados só no Appwrite)
-      void syncFollowedArtistsFromRemote()
-        .then((remote) => {
-          if (gen !== loadGenRef.current) return
-          setFollowingCount(remote.length)
-          setFollowingIds(remote.map((a) => a.id))
-          if (remote.length === 0) return
-          setReleasesLoading(true)
-          return getFollowedArtistsNewReleases(remote).then((releases) => {
-            if (gen !== loadGenRef.current) return
-            setFollowedReleases(releases)
-          })
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          if (gen === loadGenRef.current) setReleasesLoading(false)
-        })
-      return
+    void syncFollowedArtistsFromRemote(userId)
+      .then((remote) => {
+        if (cancelled) return
+        setFollowingCount(remote.length)
+        setFollowingIds(remote.map((artist) => artist.id))
+        return loadNovasFaixas(remote)
+      })
+      .catch(() => undefined)
+
+    return () => {
+      cancelled = true
     }
+  }, [userId, isAuthenticated, loadNovasFaixas, refreshFollowState])
 
-    setReleasesLoading(true)
-    try {
-      // Sync Appwrite em paralelo; usa lista local imediata (já ordenada por followedAt)
-      void syncFollowedArtistsFromRemote().catch(() => undefined)
-      const releases = await getFollowedArtistsNewReleases(local)
-      if (gen !== loadGenRef.current) return
-      setFollowedReleases(releases)
-    } catch {
-      if (gen !== loadGenRef.current) return
-      setFollowedReleases([])
-    } finally {
-      if (gen === loadGenRef.current) setReleasesLoading(false)
-    }
-  }, [isAuthenticated])
-
+  // Listener de library: só atualiza UI a partir do cache local.
+  // NUNCA chama syncFollowedArtistsFromRemote aqui — o sync dispara este evento.
   useEffect(() => {
     return subscribeLibraryUpdates(() => {
       refreshFollowState()
-      void loadFollowedReleases()
+      if (!isAuthenticated) return
+      void loadNovasFaixas(getFollowingArtists())
     })
-  }, [refreshFollowState, loadFollowedReleases])
+  }, [refreshFollowState, loadNovasFaixas, isAuthenticated])
 
+  // Avatares dos 5 finais via /api/artist/avatar (Spotify→Deezer, anti-duplicidade)
   useEffect(() => {
-    void loadFollowedReleases()
-  }, [loadFollowedReleases])
+    const source = artists.length > 0 ? artists : FALLBACK_ARTISTS
+    const finalFive = pickSuggestedArtistsForDisplay(
+      source,
+      followingIds,
+      sessionFollowedFromSuggestionsRef.current,
+    )
+    let cancelled = false
+    setDisplayArtists(finalFive)
+
+    if (finalFive.length === 0) {
+      return () => {
+        cancelled = true
+      }
+    }
+
+    void enrichSuggestedArtistsWithAvatars(finalFive)
+      .then((enriched) => {
+        if (!cancelled) setDisplayArtists(enriched)
+      })
+      .catch(() => undefined)
+
+    return () => {
+      cancelled = true
+    }
+  }, [artists, followingIds])
 
   const guestTracks =
     newTracks.length > 0 ? newTracks.slice(0, 6) : FALLBACK_TRACKS
-  const displayArtists =
-    artists.length > 0 ? artists.slice(0, 5) : FALLBACK_ARTISTS
   const isStack = variant === 'stack'
   const showFollowedEmpty =
     isAuthenticated && followingCount === 0 && !releasesLoading
   const showFollowedCarousel =
     isAuthenticated && followingCount > 0
 
-  function handleToggleFollow(artist: SpotifyArtist | SuggestedArtist) {
+  function handleToggleFollow(
+    artist: SpotifyArtist | SuggestedArtist | DisplaySuggestedArtist,
+  ) {
     const genreTag =
       'genreTag' in artist && typeof artist.genreTag === 'string'
         ? artist.genreTag.trim()
         : ''
+    const fullName =
+      'fullName' in artist && typeof artist.fullName === 'string' && artist.fullName
+        ? artist.fullName
+        : artist.name
     const next = toggleFollowArtist({
       id: artist.id,
-      name: artist.name,
+      name: fullName,
       imageUrl: artist.imageUrl,
       genres: genreTag ? [genreTag] : undefined,
     })
-    setFollowingIds((prev) =>
-      next ? [...prev, artist.id] : prev.filter((id) => id !== artist.id),
-    )
+    if (next) {
+      sessionFollowedFromSuggestionsRef.current.add(artist.id)
+      setFollowingIds((prev) =>
+        prev.includes(artist.id) ? prev : [...prev, artist.id],
+      )
+    } else {
+      sessionFollowedFromSuggestionsRef.current.delete(artist.id)
+      setFollowingIds((prev) => prev.filter((id) => id !== artist.id))
+    }
     setFollowingCount(getFollowingArtists().length)
     showToast({
       title: next ? 'Seguindo' : 'Deixou de seguir',
-      subtitle: artist.name,
+      subtitle: sanitizeArtistDisplayName(fullName) || fullName,
       variant: 'success',
       durationMs: 2200,
     })
@@ -486,33 +744,29 @@ export function RightSidebar({
         <ul className="space-y-4">
           {displayArtists.map((artist) => {
             const isFollowing = followingIds.includes(artist.id)
+            const subtitle = getArtistGenreTag(artist)
 
             return (
               <li key={artist.id} className="flex items-center gap-3">
                 <Link
                   to={`/artist/${artist.id}`}
-                  state={{ artistName: artist.name }}
+                  state={{ artistName: artist.fullName || artist.displayName }}
                   className="shrink-0"
+                  title={artist.fullName}
                 >
-                  <img
-                    src={
-                      artist.imageUrl ||
-                      'https://picsum.photos/seed/azuri-artist/96/96'
-                    }
-                    alt={artist.name}
-                    className="size-11 rounded-full object-cover"
-                  />
+                  <SuggestedArtistAvatar artist={artist} />
                 </Link>
                 <div className="min-w-0 flex-1">
                   <Link
                     to={`/artist/${artist.id}`}
-                    state={{ artistName: artist.name }}
+                    state={{ artistName: artist.fullName || artist.displayName }}
+                    title={artist.fullName}
                     className="block truncate text-sm font-medium text-[#F8FAFC] transition-colors hover:text-cyan-400"
                   >
-                    {artist.name}
+                    {artist.displayName}
                   </Link>
-                  <p className="truncate text-xs text-[#94A3B8]">
-                    {getArtistGenreTag(artist)}
+                  <p className="truncate text-xs text-[#94A3B8]" title={subtitle}>
+                    {subtitle}
                   </p>
                 </div>
                 <button

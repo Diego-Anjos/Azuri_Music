@@ -32,8 +32,13 @@ import {
 } from './utils/lyricsNormalizer.js'
 
 // Garante server/.env mesmo se o cwd não for a pasta server/
+const __serverDir = dirname(fileURLToPath(import.meta.url))
 loadDotenv({
-  path: resolve(dirname(fileURLToPath(import.meta.url)), '../.env'),
+  path: resolve(__serverDir, '../.env'),
+})
+// Credenciais Spotify compartilhadas com o Vite (raiz do monorepo)
+loadDotenv({
+  path: resolve(__serverDir, '../../.env'),
 })
 
 const app = express()
@@ -519,13 +524,12 @@ function parseStreamQuality(value: unknown): StreamQuality {
 }
 
 /**
- * Fallback amplo — evita ERROR: Requested format is not available
- * com player_client=android/web (formatos sem abr / só m4a|webm).
+ * Formato flexível — evita "Requested format is not available"
+ * (sem filtros rígidos de extensão m4a/webm).
  */
-const YT_DLP_BROAD_AUDIO_FORMAT =
-  'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best'
+const YT_DLP_BROAD_AUDIO_FORMAT = 'bestaudio/best'
 
-/** Preferência de bitrate + fallback amplo (nunca só filtro abr). */
+/** Preferência de bitrate + fallback amplo (nunca só filtro de extensão). */
 function qualityToYtDlpFormat(quality: StreamQuality): string {
   switch (quality) {
     case 'ai':
@@ -537,10 +541,9 @@ function qualityToYtDlpFormat(quality: StreamQuality): string {
       return `bestaudio[abr<=160]/${YT_DLP_BROAD_AUDIO_FORMAT}`
     case 'hifi':
     case 'ultra':
-      return YT_DLP_BROAD_AUDIO_FORMAT
     case 'high':
     default:
-      return `bestaudio[abr<=256]/${YT_DLP_BROAD_AUDIO_FORMAT}`
+      return YT_DLP_BROAD_AUDIO_FORMAT
   }
 }
 
@@ -1327,13 +1330,47 @@ function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
   }
 }
 
-/** Reordena os N melhores candidatos priorizando preferSource (ex.: soundcloud). */
+/** Normaliza ID/URL para deduplicar candidatos (evita testar o mesmo SC 4x). */
+function normalizeStreamCandidateKey(candidate: {
+  videoId?: string
+  url?: string
+  source: string
+}): string {
+  const id = candidate.videoId?.trim().toLowerCase()
+  if (id) return `${candidate.source}:${id}`
+  const raw = candidate.url?.trim() || ''
+  try {
+    const parsed = new URL(raw)
+    parsed.hash = ''
+    parsed.search = ''
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase()
+    const path = parsed.pathname.replace(/\/+$/, '').toLowerCase()
+    return `${candidate.source}:${host}${path}`
+  } catch {
+    return `${candidate.source}:${raw.toLowerCase()}`
+  }
+}
+
+function dedupeResolvedStreams(ranked: ResolvedStream[]): ResolvedStream[] {
+  const seen = new Set<string>()
+  const out: ResolvedStream[] = []
+  for (const item of ranked) {
+    const key = normalizeStreamCandidateKey(item)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+  }
+  return out
+}
+
+/** Dedupa + reordena os N melhores priorizando preferSource (ex.: soundcloud). */
 function orderStreamAttempts(
   ranked: ResolvedStream[],
   preferSource?: 'youtube' | 'soundcloud',
   limit = 4,
 ): ResolvedStream[] {
-  const top = ranked.slice(0, Math.max(1, limit))
+  const deduped = dedupeResolvedStreams(ranked)
+  const top = deduped.slice(0, Math.max(1, limit))
   if (!preferSource) return top
   return [
     ...top.filter((item) => item.source === preferSource),
@@ -2114,28 +2151,37 @@ async function resolveStreamResult(
     return null
   }
 
-  // Não parar no top[0]: testa extração nos 4 melhores (YT → SC, etc.)
+  // Não parar no top[0]: testa extração nos 4 melhores deduplicados
   const attempts = orderStreamAttempts(ranked, input.preferSource, 4)
   for (const candidate of attempts) {
+    const attemptSource = candidate.source
+    const attemptUrl = candidate.url
+    const attemptTitle = candidate.title
+    const attemptScore = candidate.score
     try {
       console.log(
-        `[stream] Resolve tentando score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
+        `[stream] Resolve tentando score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
       )
-      const directUrl = await resolveDirectAudioUrl(candidate.url, quality)
-      if (!directUrl?.trim()) {
+      const resolved = await resolveDirectAudioSource(
+        attemptUrl,
+        quality,
+        attemptSource,
+      )
+      // HLS pipe ainda é tocável via /api/stream — aceita o candidato
+      if (resolved.kind === 'url' && !resolved.url?.trim()) {
         console.warn(
-          `[stream] Resolve URL vazia (${candidate.source}) — próximo candidato`,
+          `[stream] Resolve URL vazia (${attemptSource}) — próximo candidato`,
         )
         continue
       }
       streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
       console.log(
-        `[stream] Match score=${candidate.score.toFixed(1)} source=${candidate.source} dur=${candidate.duration}s → "${candidate.title}"`,
+        `[stream] Match score=${attemptScore.toFixed(1)} source=${attemptSource} dur=${candidate.duration}s → "${attemptTitle}"`,
       )
       return candidate
     } catch (error) {
       console.warn(
-        `[stream] Resolve candidato falhou (${candidate.source}):`,
+        `[stream] Resolve candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
       )
     }
@@ -2182,22 +2228,37 @@ async function resolvePlayableStream(
 
   const attempts = orderStreamAttempts(ranked, input.preferSource, 4)
   for (const candidate of attempts) {
+    const attemptSource = candidate.source
+    const attemptUrl = candidate.url
+    const attemptTitle = candidate.title
+    const attemptScore = candidate.score
     try {
       console.log(
-        `[stream] Tentando score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
+        `[stream] Tentando score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
       )
-      const directUrl = await resolveDirectAudioUrl(candidate.url, quality)
-      if (!directUrl?.trim()) {
+      const resolved = await resolveDirectAudioSource(
+        attemptUrl,
+        quality,
+        attemptSource,
+      )
+      if (resolved.kind === 'pipe') {
+        // resolvePlayableStream precisa de URL HTTP; pipe fica para /api/stream
         console.warn(
-          `[stream] URL vazia (${candidate.source}) — próximo candidato`,
+          `[stream] SoundCloud HLS (${attemptTitle}) — requer proxy pipe; pulando no resolvePlayable`,
+        )
+        continue
+      }
+      if (!resolved.url?.trim()) {
+        console.warn(
+          `[stream] URL vazia (${attemptSource}) — próximo candidato`,
         )
         continue
       }
       streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
-      return { resolved: candidate, directUrl }
+      return { resolved: candidate, directUrl: resolved.url }
     } catch (error) {
       console.warn(
-        `[stream] Candidato falhou (${candidate.source}):`,
+        `[stream] Candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
       )
     }
@@ -2225,19 +2286,40 @@ async function resolveAndProxyPlayableStream(
   const tryProxyCandidate = async (
     candidate: ResolvedStream,
   ): Promise<'ok' | 'forbidden' | 'failed'> => {
+    // Cópia local — evita vazamento de estado entre iterações / requests paralelos
+    const attemptSource = candidate.source
+    const attemptUrl = candidate.url
+    const attemptTitle = candidate.title
+    const attemptScore = candidate.score
+
     try {
       console.log(
-        `[stream] Tentando score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
+        `[stream] Tentando score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
       )
-      const directUrl = await resolveDirectAudioUrl(candidate.url, quality)
+
+      const resolved = await resolveDirectAudioSource(
+        attemptUrl,
+        quality,
+        attemptSource,
+      )
+
       try {
-        await proxyAudioFromUrl(req, res, directUrl)
+        if (resolved.kind === 'pipe') {
+          await proxyAudioViaYtDlpPipe(
+            req,
+            res,
+            resolved.mediaUrl,
+            attemptSource === 'soundcloud' ? 'soundcloud' : 'youtube',
+          )
+        } else {
+          await proxyAudioFromUrl(req, res, resolved.url)
+        }
         streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
         return 'ok'
       } catch (proxyError) {
         if (isUpstreamForbiddenError(proxyError) && !res.headersSent) {
           console.warn(
-            `[stream] Upstream 403 (${candidate.source}) — fallback imediato para próximo candidato`,
+            `[stream] Upstream 403 (${attemptSource}) — fallback imediato para próximo candidato`,
           )
           return 'forbidden'
         }
@@ -2245,7 +2327,7 @@ async function resolveAndProxyPlayableStream(
       }
     } catch (error) {
       console.warn(
-        `[stream] Candidato falhou (${candidate.source}):`,
+        `[stream] Candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
       )
       return 'failed'
@@ -2274,21 +2356,22 @@ async function resolveAndProxyPlayableStream(
   }
 
   const attempts = orderStreamAttempts(ranked, input.preferSource, 4)
-  for (const candidate of attempts) {
+  for (let i = 0; i < attempts.length; i += 1) {
     if (res.headersSent) return false
-    // SoundCloud preview/DRM: nunca tentar baixar
+    // Snapshot imutável por iteração (sem compartilhar refs mutáveis)
+    const attempt = { ...attempts[i]! }
     if (
-      candidate.source === 'soundcloud' &&
-      (candidate.duration > 0 && candidate.duration <= 35)
+      attempt.source === 'soundcloud' &&
+      attempt.duration > 0 &&
+      attempt.duration <= 35
     ) {
       console.warn(
-        `[stream] Ignorando SoundCloud preview/DRM (${candidate.duration}s) → "${candidate.title}"`,
+        `[stream] Ignorando SoundCloud preview/DRM (${attempt.duration}s) → "${attempt.title}"`,
       )
       continue
     }
-    const result = await tryProxyCandidate(candidate)
+    const result = await tryProxyCandidate(attempt)
     if (result === 'ok') return true
-    // 403 / falha de yt-dlp → tenta YouTube seguinte ou SoundCloud na fila
   }
 
   console.warn(
@@ -2302,10 +2385,10 @@ async function resolveYoutubeResult(query: string) {
   return resolveStreamResult({ query, mode: 'audio' })
 }
 
-/** Clientes YT que geram URLs mais amigáveis ao proxy (evita 403 do web signed). */
+/** Clientes YT amigáveis ao proxy (android + web_safari + web). */
 const YT_DLP_PLAYER_CLIENT_ARGS = [
   '--extractor-args',
-  'youtube:player_client=android,web',
+  'youtube:player_client=android,web_safari,web',
 ] as const
 
 function isUpstreamForbiddenError(error: unknown): boolean {
@@ -2321,21 +2404,30 @@ function isSoundCloudMediaUrl(url: string): boolean {
   return /soundcloud\.com/i.test(url)
 }
 
-/** Progressivo HTTP direto — evita HLS (.m3u8) que o <audio> não toca bem. */
+/** Progressivo HTTP direto — se só houver HLS, o proxy faz pipe yt-dlp. */
 const SOUNDCLOUD_PROGRESSIVE_FORMAT =
-  'http_mp3_1_0/http_aac_1_0/bestaudio[protocol^=http][ext!=m3u8]/bestaudio'
+  'http_mp3_1_0/http_aac_1_0/bestaudio[protocol^=http][ext!=m3u8]/bestaudio/best'
 
-/** SoundCloud: se yt-dlp não devolver URL HTTP em 5s, passa ao próximo candidato. */
+/** SoundCloud: timeout curto para progressive; HLS cai no pipe. */
 const SOUNDCLOUD_EXTRACT_TIMEOUT_MS = 5000
+
+function isHlsAudioUrl(url: string): boolean {
+  return (
+    /\.m3u8?(\?|$)/i.test(url) ||
+    /\/playlist\.m3u/i.test(url) ||
+    /\/playlist|\bhls\b|manifest/i.test(url)
+  )
+}
 
 function isPlayableHttpAudioUrl(url: string): boolean {
   if (!/^https?:\/\//i.test(url)) return false
-  // Rejeita HLS / playlists — prioriza progressive HTTP
-  if (/\.m3u8(\?|$)/i.test(url) || /\/playlist|\bhls\b|manifest/i.test(url)) {
-    return false
-  }
+  if (isHlsAudioUrl(url)) return false
   return true
 }
+
+type DirectAudioResolve =
+  | { kind: 'url'; url: string; source: 'youtube' | 'soundcloud' }
+  | { kind: 'pipe'; mediaUrl: string; source: 'soundcloud' | 'youtube' }
 
 function runYtDlpGetAudioUrl(
   mediaUrl: string,
@@ -2422,49 +2514,180 @@ function runYtDlpGetAudioUrl(
   })
 }
 
-/** Resolve URL direta de áudio com yt-dlp (play-dl cipher está quebrado no YT atual). */
-async function resolveDirectAudioUrl(
-  videoUrl: string,
+/**
+ * Resolve fonte de áudio com yt-dlp.
+ * YouTube: bestaudio/best + player_client android/web_safari/web.
+ * SoundCloud: progressive HTTP; se só HLS → kind:'pipe' (yt-dlp -o -).
+ */
+async function resolveDirectAudioSource(
+  mediaUrl: string,
   quality: StreamQuality,
-): Promise<string> {
-  // SoundCloud: progressive HTTP com timeout curto → próximo candidato (ex.: YT OMV)
-  if (isSoundCloudMediaUrl(videoUrl)) {
+  source: 'youtube' | 'soundcloud',
+): Promise<DirectAudioResolve> {
+  // Isolamento explícito por fonte — YouTube nunca entra no ramo SoundCloud
+  if (source === 'soundcloud') {
+    if (!isSoundCloudMediaUrl(mediaUrl)) {
+      throw new Error(`Candidato soundcloud com URL inválida: ${mediaUrl.slice(0, 80)}`)
+    }
     try {
       const url = await runYtDlpGetAudioUrl(
-        videoUrl,
+        mediaUrl,
         SOUNDCLOUD_PROGRESSIVE_FORMAT,
         { timeoutMs: SOUNDCLOUD_EXTRACT_TIMEOUT_MS },
       )
-      if (!isPlayableHttpAudioUrl(url)) {
-        throw new Error(
-          `SoundCloud retornou HLS/não-HTTP (${url.slice(0, 120)})`,
-        )
+      if (isPlayableHttpAudioUrl(url)) {
+        return { kind: 'url', url, source: 'soundcloud' }
       }
-      return url
+      console.warn(
+        `[stream] SoundCloud HLS detectado — pipe yt-dlp (${url.slice(0, 100)})`,
+      )
+      return { kind: 'pipe', mediaUrl, source: 'soundcloud' }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      console.warn(
-        `[stream] SoundCloud sem URL HTTP em ${SOUNDCLOUD_EXTRACT_TIMEOUT_MS}ms — próximo candidato:`,
-        message,
-      )
+      // Timeout / HLS / falha progressive → tenta transmitir via pipe
+      if (
+        /HLS|m3u8?|timeout|não-HTTP|Requested format is not available/i.test(
+          message,
+        )
+      ) {
+        console.warn(
+          `[stream] SoundCloud progressive falhou — pipe yt-dlp: ${message.slice(0, 160)}`,
+        )
+        return { kind: 'pipe', mediaUrl, source: 'soundcloud' }
+      }
       throw error
     }
   }
 
+  // ——— YouTube only ———
+  if (!isYoutubeMediaUrl(mediaUrl)) {
+    throw new Error(`Candidato youtube com URL inválida: ${mediaUrl.slice(0, 80)}`)
+  }
+
   const primaryFormat = qualityToYtDlpFormat(quality)
   try {
-    return await runYtDlpGetAudioUrl(videoUrl, primaryFormat)
+    const url = await runYtDlpGetAudioUrl(mediaUrl, primaryFormat)
+    return { kind: 'url', url, source: 'youtube' }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    // Retry imediato com seletor amplo quando abr/ext do cliente YT falha
     if (/Requested format is not available/i.test(message)) {
       console.warn(
-        `[stream] Format indisponível — retry -f "${YT_DLP_BROAD_AUDIO_FORMAT}"`,
+        `[stream] YouTube format indisponível — retry -f "${YT_DLP_BROAD_AUDIO_FORMAT}"`,
       )
-      return runYtDlpGetAudioUrl(videoUrl, YT_DLP_BROAD_AUDIO_FORMAT)
+      const url = await runYtDlpGetAudioUrl(mediaUrl, YT_DLP_BROAD_AUDIO_FORMAT)
+      return { kind: 'url', url, source: 'youtube' }
     }
     throw error
   }
+}
+
+/** Compat: devolve só URL HTTP (pipe SoundCloud HLS lança para o caller tratar). */
+async function resolveDirectAudioUrl(
+  videoUrl: string,
+  quality: StreamQuality,
+): Promise<string> {
+  const source: 'youtube' | 'soundcloud' = isSoundCloudMediaUrl(videoUrl)
+    ? 'soundcloud'
+    : 'youtube'
+  const resolved = await resolveDirectAudioSource(videoUrl, quality, source)
+  if (resolved.kind === 'url') return resolved.url
+  throw new Error(
+    `SoundCloud retornou HLS/não-HTTP (pipe necessário para ${resolved.mediaUrl.slice(0, 80)})`,
+  )
+}
+
+/** Transmite áudio via yt-dlp -o - (HLS SoundCloud / fallback). */
+async function proxyAudioViaYtDlpPipe(
+  req: express.Request,
+  res: express.Response,
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const args = [
+      '-m',
+      'yt_dlp',
+      '-f',
+      YT_DLP_BROAD_AUDIO_FORMAT,
+      '-o',
+      '-',
+      '--no-playlist',
+      '--no-warnings',
+      ...(source === 'youtube' || isYoutubeMediaUrl(mediaUrl)
+        ? [...YT_DLP_PLAYER_CLIENT_ARGS]
+        : []),
+      mediaUrl,
+    ]
+
+    console.log(
+      `[stream] Pipe yt-dlp -o - source=${source} → ${mediaUrl.slice(0, 100)}`,
+    )
+
+    const child = spawn('python', args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stderr = ''
+    let settled = false
+    let started = false
+
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!started) {
+        started = true
+        if (!res.headersSent) {
+          setStreamCorsHeaders(res)
+          res.status(200)
+          res.setHeader('Content-Type', 'audio/mpeg')
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Transfer-Encoding', 'chunked')
+        }
+      }
+      if (!res.write(chunk)) {
+        child.stdout.pause()
+        res.once('drain', () => child.stdout.resume())
+      }
+    })
+
+    const onClose = () => {
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+    }
+    req.on('close', onClose)
+
+    child.on('error', (error) => {
+      finish(() => reject(error))
+    })
+
+    child.on('close', (code) => {
+      finish(() => {
+        req.off('close', onClose)
+        if (!started) {
+          reject(
+            new Error(
+              `yt-dlp pipe falhou (code=${code}): ${stderr.trim().slice(0, 240) || 'sem áudio'}`,
+            ),
+          )
+          return
+        }
+        res.end()
+        resolve()
+      })
+    })
+  })
 }
 
 async function proxyAudioFromUrl(
@@ -3496,6 +3719,284 @@ app.get('/api/artist-meta', handleArtistMetaRequest)
 
 /** Compatibilidade: mesma resposta rica (clientes antigos usam só bannerUrl). */
 app.get('/api/artist-banner', handleArtistMetaRequest)
+
+/* -------------------------------------------------------------------------- */
+/*  Avatar de artista: Spotify → Deezer (cache 24h, anti-429)                  */
+/* -------------------------------------------------------------------------- */
+
+const ARTIST_AVATAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const artistAvatarRouteCache = new Map<
+  string,
+  { at: number; imageUrl: string | null; source: string }
+>()
+
+let serverSpotifyAccessToken: string | null = null
+let serverSpotifyTokenExpiresAt = 0
+let serverSpotifyCooldownUntil = 0
+
+function isServerSpotifyCoolingDown(): boolean {
+  if (serverSpotifyCooldownUntil <= 0) return false
+  if (Date.now() >= serverSpotifyCooldownUntil) {
+    serverSpotifyCooldownUntil = 0
+    return false
+  }
+  return true
+}
+
+function tripServerSpotifyCooldown(retryAfterHeader?: string | null) {
+  let retryMs = 45_000
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader)
+    if (Number.isFinite(seconds) && seconds > 0) {
+      retryMs = Math.round(seconds * 1000)
+    }
+  }
+  serverSpotifyCooldownUntil = Date.now() + Math.min(Math.max(retryMs, 30_000), 120_000)
+  console.warn(
+    `[avatar] Spotify 429 — cooldown até ${new Date(serverSpotifyCooldownUntil).toISOString()}`,
+  )
+}
+
+function readSpotifyClientCredentials(): { id: string; secret: string } | null {
+  const id = (
+    process.env.SPOTIFY_CLIENT_ID ||
+    process.env.VITE_SPOTIFY_CLIENT_ID ||
+    ''
+  ).trim()
+  const secret = (
+    process.env.SPOTIFY_CLIENT_SECRET ||
+    process.env.VITE_SPOTIFY_CLIENT_SECRET ||
+    ''
+  ).trim()
+  if (!id || !secret) return null
+  return { id, secret }
+}
+
+async function getServerSpotifyAccessToken(): Promise<string | null> {
+  if (isServerSpotifyCoolingDown()) return null
+  const now = Date.now()
+  if (serverSpotifyAccessToken && now < serverSpotifyTokenExpiresAt) {
+    return serverSpotifyAccessToken
+  }
+
+  const creds = readSpotifyClientCredentials()
+  if (!creds) return null
+
+  try {
+    const basic = Buffer.from(`${creds.id}:${creds.secret}`).toString('base64')
+    const res = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${basic}`,
+      },
+      body: 'grant_type=client_credentials',
+    })
+    if (res.status === 429) {
+      tripServerSpotifyCooldown(res.headers.get('Retry-After'))
+      return null
+    }
+    if (!res.ok) return null
+    const data = (await res.json()) as {
+      access_token?: string
+      expires_in?: number
+    }
+    if (!data.access_token) return null
+    serverSpotifyAccessToken = data.access_token
+    serverSpotifyTokenExpiresAt =
+      now + Math.max(30_000, (data.expires_in ?? 3600) * 1000 - 60_000)
+    return serverSpotifyAccessToken
+  } catch (error) {
+    console.warn('[avatar] token Spotify falhou:', error)
+    return null
+  }
+}
+
+function isSpotifyArtistId(id: string | null | undefined): boolean {
+  return Boolean(id && /^[a-zA-Z0-9]{22}$/.test(id.trim()))
+}
+
+function pickSpotifyArtistImage(
+  images?: Array<{ url?: string }> | null,
+): string | null {
+  const mid = images?.[1]?.url?.trim()
+  if (mid) return mid
+  const first = images?.[0]?.url?.trim()
+  return first || null
+}
+
+function artistNameProximity(requested: string, candidate: string): number {
+  const a = requested.toLowerCase().trim()
+  const b = candidate.toLowerCase().trim()
+  if (!a || !b) return -1
+  if (a === b) return 1000
+  if (b.startsWith(a) || a.startsWith(b)) return 800
+  if (b.includes(a) || a.includes(b)) return 600
+  return 0
+}
+
+async function fetchSpotifyArtistAvatar(
+  name: string,
+  id?: string,
+): Promise<string | null> {
+  if (isServerSpotifyCoolingDown()) return null
+  const token = await getServerSpotifyAccessToken()
+  if (!token) return null
+
+  const headers = { Authorization: `Bearer ${token}` }
+
+  const tryArtistPayload = async (
+    artistId: string,
+  ): Promise<string | null> => {
+    const res = await fetch(`https://api.spotify.com/v1/artists/${artistId}`, {
+      headers,
+    })
+    if (res.status === 429) {
+      tripServerSpotifyCooldown(res.headers.get('Retry-After'))
+      return null
+    }
+    if (!res.ok) return null
+    const data = (await res.json()) as {
+      images?: Array<{ url?: string }> | null
+    }
+    return pickSpotifyArtistImage(data.images)
+  }
+
+  try {
+    if (id && isSpotifyArtistId(id)) {
+      const byId = await tryArtistPayload(id.trim())
+      if (byId) return byId
+      // images:[] → null (Deezer fallback)
+      if (!isServerSpotifyCoolingDown()) return null
+    }
+
+    if (!name.trim() || isServerSpotifyCoolingDown()) return null
+
+    const searchRes = await fetch(
+      `https://api.spotify.com/v1/search?q=${encodeURIComponent(name.trim())}&type=artist&limit=3`,
+      { headers },
+    )
+    if (searchRes.status === 429) {
+      tripServerSpotifyCooldown(searchRes.headers.get('Retry-After'))
+      return null
+    }
+    if (!searchRes.ok) return null
+    const searchData = (await searchRes.json()) as {
+      artists?: {
+        items?: Array<{
+          id?: string
+          name?: string
+          images?: Array<{ url?: string }> | null
+        } | null>
+      }
+    }
+    let best: {
+      id?: string
+      name?: string
+      images?: Array<{ url?: string }> | null
+    } | null = null
+    let bestScore = -1
+    for (const item of searchData.artists?.items ?? []) {
+      if (!item?.name) continue
+      const score = artistNameProximity(name, item.name)
+      if (score > bestScore) {
+        best = item
+        bestScore = score
+      }
+    }
+    if (!best) return null
+    return pickSpotifyArtistImage(best.images)
+  } catch (error) {
+    console.warn('[avatar] Spotify artist fetch falhou:', error)
+    return null
+  }
+}
+
+async function fetchDeezerArtistAvatar(name: string): Promise<string | null> {
+  const trimmed = name.trim()
+  if (!trimmed) return null
+  try {
+    const res = await fetch(
+      `https://api.deezer.com/search/artist?q=${encodeURIComponent(trimmed)}&limit=3`,
+    )
+    if (!res.ok) return null
+    const data = (await res.json()) as {
+      data?: Array<{
+        name?: string
+        picture_medium?: string | null
+        picture_big?: string | null
+      }>
+    }
+    let best: {
+      name?: string
+      picture_medium?: string | null
+      picture_big?: string | null
+    } | null = null
+    let bestScore = -1
+    for (const item of data.data ?? []) {
+      if (!item?.name) continue
+      const score = artistNameProximity(trimmed, item.name)
+      if (score > bestScore) {
+        best = item
+        bestScore = score
+      }
+    }
+    if (!best) return null
+    const url =
+      best.picture_medium?.trim() || best.picture_big?.trim() || ''
+    return url || null
+  } catch (error) {
+    console.warn('[avatar] Deezer fallback falhou:', error)
+    return null
+  }
+}
+
+app.get('/api/artist/avatar', async (req, res) => {
+  try {
+    const name =
+      typeof req.query.name === 'string' ? req.query.name.trim() : ''
+    const id = typeof req.query.id === 'string' ? req.query.id.trim() : ''
+    if (!name && !id) {
+      res.status(400).json({ error: 'Informe name ou id', imageUrl: null })
+      return
+    }
+
+    const cacheKey = `${id || ''}|${name.toLowerCase()}`
+    const cached = artistAvatarRouteCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < ARTIST_AVATAR_CACHE_TTL_MS) {
+      res.status(200).json({
+        imageUrl: cached.imageUrl,
+        source: cached.source,
+        cached: true,
+      })
+      return
+    }
+
+    let imageUrl: string | null = null
+    let source = 'none'
+
+    if (!isServerSpotifyCoolingDown()) {
+      imageUrl = await fetchSpotifyArtistAvatar(name, id || undefined)
+      if (imageUrl) source = 'spotify'
+    }
+
+    if (!imageUrl && name) {
+      imageUrl = await fetchDeezerArtistAvatar(name)
+      if (imageUrl) source = 'deezer'
+    }
+
+    artistAvatarRouteCache.set(cacheKey, {
+      at: Date.now(),
+      imageUrl,
+      source,
+    })
+
+    res.status(200).json({ imageUrl, source, cached: false })
+  } catch (error) {
+    console.error('Erro em /api/artist/avatar:', error)
+    res.status(200).json({ imageUrl: null, source: 'error' })
+  }
+})
 
 function upgradeSoundCloudArtwork(url: string | null | undefined): string | null {
   if (!url || typeof url !== 'string') return null

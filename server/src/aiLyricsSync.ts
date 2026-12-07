@@ -366,7 +366,7 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
       '--no-playlist',
       '--no-warnings',
       '--extractor-args',
-      'youtube:player_client=android,web',
+      'youtube:player_client=android,web_safari,web',
       videoUrl,
     ]
 

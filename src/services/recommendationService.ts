@@ -2,11 +2,14 @@ import {
   getTopListenedArtists,
   getSimilarRecommendations,
   buildBasedOnBadge,
+  normalizeArtistKey,
+  sanitizeArtistDisplayName,
 } from './artistAffinity'
 import {
   getFollowingArtistIds,
   getFollowingArtists,
   getLikedTracks,
+  type FollowingArtist,
   type LikedTrackEntry,
 } from './libraryStorage'
 import {
@@ -14,6 +17,7 @@ import {
   type ListeningHistoryItem,
 } from './listeningHistory'
 import {
+  applyOfficialArtistImages,
   isSpotifyInCooldown,
   searchCatalog,
   searchTracksByQuery,
@@ -379,6 +383,48 @@ function normalizeArtistNameKey(name: string): string {
   return normalizeGenreToken(name)
 }
 
+/**
+ * Até `limit` artistas-base distintos: top do listening_history + seguidos,
+ * intercalando as duas fontes.
+ */
+function pickSuggestionBaseArtists(
+  listened: Array<{ artistId: string; artistName: string; genre?: string }>,
+  followed: FollowingArtist[],
+  limit = 3,
+): Array<{ artistId: string; artistName: string; genre?: string }> {
+  const result: Array<{ artistId: string; artistName: string; genre?: string }> =
+    []
+  const seen = new Set<string>()
+
+  const push = (artistId: string, artistName: string, genre?: string) => {
+    const name = sanitizeArtistDisplayName(artistName) || artistName.trim()
+    if (!name) return
+    const key = normalizeArtistKey(name) || artistId
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    if (artistId) seen.add(artistId)
+    result.push({
+      artistId: artistId || `name:${key}`,
+      artistName: name,
+      genre,
+    })
+  }
+
+  const listenedList = listened.slice(0, 6)
+  const followedList = followed.slice(0, 6)
+  const maxLen = Math.max(listenedList.length, followedList.length)
+
+  for (let i = 0; i < maxLen && result.length < limit; i++) {
+    const heard = listenedList[i]
+    if (heard) push(heard.artistId, heard.artistName, heard.genre)
+    if (result.length >= limit) break
+    const follow = followedList[i]
+    if (follow) push(follow.id, follow.name, follow.genres?.[0])
+  }
+
+  return result
+}
+
 type PersonalizeOptions = {
   history: ListeningHistoryItem[]
   liked: LikedTrackEntry[]
@@ -583,7 +629,8 @@ function artistsFromTracks(tracks: SpotifyTrack[]): SpotifyArtist[] {
       artists.push({
         id: artist.id,
         name: artist.name,
-        imageUrl: track.albumCoverUrl,
+        // Avatar oficial vem de resolveArtistAvatar — nunca capa de álbum aqui
+        imageUrl: '',
       })
     }
   }
@@ -775,6 +822,8 @@ export async function getPersonalizedHomeData(options?: {
     if (artist.id) followedArtistKeys.add(artist.id)
     const nameKey = normalizeArtistNameKey(artist.name)
     if (nameKey) followedArtistKeys.add(nameKey)
+    const affinityKey = normalizeArtistKey(artist.name)
+    if (affinityKey) followedArtistKeys.add(affinityKey)
   }
   const affinityArtists = getTopListenedArtists(userId, 8)
   const personalizeOpts: PersonalizeOptions = {
@@ -1137,26 +1186,64 @@ export async function getPersonalizedHomeData(options?: {
     }
   }
 
-  // Suggested artists — ordenados por semelhança aos top ouvidos
-  const suggestedArtists: SuggestedArtist[] = []
-  const seenArtistIds = new Set<string>()
+  // Suggested artists — até 3 bases (histórico + seguidos), máx. 2 por base, intercalados
+  const isAlreadyFollowed = (artist: {
+    id?: string
+    name?: string
+  }): boolean => {
+    if (artist.id && followingIds.has(artist.id)) return true
+    if (artist.id && followedArtistKeys.has(artist.id)) return true
+    const nameKey = normalizeArtistKey(artist.name ?? '')
+    if (nameKey && followedArtistKeys.has(nameKey)) return true
+    const tokenKey = normalizeArtistNameKey(artist.name ?? '')
+    return Boolean(tokenKey && followedArtistKeys.has(tokenKey))
+  }
 
-  for (const seed of affinityArtists.slice(0, 2)) {
+  const suggestionSeeds = pickSuggestionBaseArtists(
+    affinityArtists,
+    following,
+    3,
+  )
+
+  const perSeedBuckets: SuggestedArtist[][] = suggestionSeeds.map((seed) => {
     const similar = getSimilarRecommendations({
       seedArtist: seed,
       catalogTracks: catalogPool,
       catalogArtists: catalogArtistsPool,
       history: userHistory,
       favoriteGenres,
-      artistLimit: 5,
+      artistLimit: 6,
     })
+    const bucket: SuggestedArtist[] = []
     for (const artist of similar.artists) {
-      if (followingIds.has(artist.id) || seenArtistIds.has(artist.id)) continue
-      seenArtistIds.add(artist.id)
-      suggestedArtists.push({
+      if (isAlreadyFollowed(artist)) continue
+      bucket.push({
         ...artist,
-        genreTag: artist.genreTag || `Semelhante a ${seed.artistName}`,
+        name: sanitizeArtistDisplayName(artist.name) || artist.name,
+        imageUrl: '',
+        genreTag:
+          artist.genreTag ||
+          `Semelhante a ${sanitizeArtistDisplayName(seed.artistName) || seed.artistName}`,
       })
+      if (bucket.length >= 2) break
+    }
+    return bucket
+  })
+
+  const suggestedArtists: SuggestedArtist[] = []
+  const seenArtistIds = new Set<string>()
+  const pushSuggested = (artist: SuggestedArtist) => {
+    if (!artist?.id || seenArtistIds.has(artist.id)) return false
+    if (isAlreadyFollowed(artist)) return false
+    seenArtistIds.add(artist.id)
+    suggestedArtists.push(artist)
+    return true
+  }
+
+  for (let slot = 0; slot < 2; slot++) {
+    for (const bucket of perSeedBuckets) {
+      const candidate = bucket[slot]
+      if (candidate) pushSuggested(candidate)
       if (suggestedArtists.length >= 5) break
     }
     if (suggestedArtists.length >= 5) break
@@ -1186,15 +1273,13 @@ export async function getPersonalizedHomeData(options?: {
 
   if (suggestedArtists.length < 5) {
     for (const batch of artistPools) {
+      const styleTag = `No estilo de ${batch.genre}`
       for (const artist of batch.artists) {
-        if (followingIds.has(artist.id) || seenArtistIds.has(artist.id)) continue
-        seenArtistIds.add(artist.id)
-        suggestedArtists.push({
+        pushSuggested({
           ...artist,
-          genreTag:
-            affinityArtists[0]?.artistName
-              ? `Semelhante a ${affinityArtists[0].artistName}`
-              : batch.genre,
+          name: sanitizeArtistDisplayName(artist.name) || artist.name,
+          imageUrl: '',
+          genreTag: styleTag,
         })
         if (suggestedArtists.length >= 5) break
       }
@@ -1204,18 +1289,23 @@ export async function getPersonalizedHomeData(options?: {
 
   if (suggestedArtists.length < 5) {
     for (const batch of artistPools) {
+      const styleTag = `No estilo de ${batch.genre}`
       for (const artist of artistsFromTracks(batch.tracks)) {
-        if (followingIds.has(artist.id) || seenArtistIds.has(artist.id)) continue
-        seenArtistIds.add(artist.id)
-        suggestedArtists.push({
+        pushSuggested({
           ...artist,
-          genreTag: batch.genre,
+          name: sanitizeArtistDisplayName(artist.name) || artist.name,
+          imageUrl: '',
+          genreTag: styleTag,
         })
         if (suggestedArtists.length >= 5) break
       }
       if (suggestedArtists.length >= 5) break
     }
   }
+
+  const enrichedSuggestedArtists = await applyOfficialArtistImages(
+    suggestedArtists.slice(0, 5),
+  )
 
   // New tracks — prioriza gêneros do perfil (sem reutilizar faixas já exibidas)
   const newTracksPool = personalizeTracksForUser(
@@ -1231,7 +1321,7 @@ export async function getPersonalizedHomeData(options?: {
     featuredRelease,
     personalizedMixes,
     becauseYouListened,
-    suggestedArtists: suggestedArtists.slice(0, 5),
+    suggestedArtists: enrichedSuggestedArtists.slice(0, 5),
     newTracks:
       newTracks.length > 0
         ? newTracks

@@ -7,9 +7,12 @@ import {
   buildBasedOnBadge,
   getSimilarRecommendations,
   getTopListenedArtists,
+  normalizeArtistKey,
   pickAffinitySeed,
+  sanitizeArtistDisplayName,
 } from '../services/artistAffinity'
 import {
+  getFollowingArtists,
   getLikedTracks,
   getPlaylists,
   getRecentPlays,
@@ -368,50 +371,121 @@ export function Home() {
   ])
 
   const affinitySuggested = useMemo((): SuggestedArtist[] => {
-    if (topArtists.length === 0) {
-      return suggestedArtists.map((artist) => ({
-        ...artist,
-        genreTag:
-          artist.genreTag ||
-          favoriteGenres[0] ||
-          'Artista',
-      }))
+    const followed = getFollowingArtists()
+    const followedKeys = new Set<string>()
+    for (const artist of followed) {
+      if (artist.id) followedKeys.add(artist.id)
+      const key = normalizeArtistKey(artist.name)
+      if (key) followedKeys.add(key)
     }
 
-    const ranked: SuggestedArtist[] = []
-    const seen = new Set<string>()
+    const officialImageById = new Map(
+      suggestedArtists
+        .filter((artist) => artist.imageUrl?.trim())
+        .map((artist) => [artist.id, artist.imageUrl] as const),
+    )
 
-    for (const seed of topArtists.slice(0, 2)) {
+    const isFollowed = (artist: { id?: string; name?: string }) => {
+      if (artist.id && followedKeys.has(artist.id)) return true
+      const key = normalizeArtistKey(artist.name ?? '')
+      return Boolean(key && followedKeys.has(key))
+    }
+
+    const withOfficialImage = (artist: SuggestedArtist): SuggestedArtist => ({
+      ...artist,
+      name: sanitizeArtistDisplayName(artist.name) || artist.name,
+      imageUrl: officialImageById.get(artist.id) || artist.imageUrl || '',
+    })
+
+    const seeds = (() => {
+      const picked: typeof topArtists = []
+      const seen = new Set<string>()
+      const push = (artistId: string, artistName: string) => {
+        const name = sanitizeArtistDisplayName(artistName) || artistName
+        const key = normalizeArtistKey(name) || artistId
+        if (!key || seen.has(key)) return
+        seen.add(key)
+        picked.push({ artistId, artistName: name, score: 0 })
+      }
+      for (const seed of topArtists.slice(0, 4)) {
+        push(seed.artistId, seed.artistName)
+        if (picked.length >= 3) break
+      }
+      for (const artist of followed.slice(0, 4)) {
+        if (picked.length >= 3) break
+        push(artist.id, artist.name)
+      }
+      return picked.slice(0, 3)
+    })()
+
+    if (seeds.length === 0) {
+      return suggestedArtists
+        .filter((artist) => !isFollowed(artist))
+        .map((artist) =>
+          withOfficialImage({
+            ...artist,
+            genreTag:
+              artist.genreTag ||
+              (favoriteGenres[0]
+                ? `No estilo de ${favoriteGenres[0]}`
+                : 'Artista'),
+          }),
+        )
+        .slice(0, 5)
+    }
+
+    const buckets: SuggestedArtist[][] = seeds.map((seed) => {
       const similar = getSimilarRecommendations({
         seedArtist: seed,
         catalogTracks,
         catalogArtists,
         history: userHistory,
         favoriteGenres,
-        artistLimit: 5,
+        artistLimit: 6,
       })
+      const bucket: SuggestedArtist[] = []
       for (const artist of similar.artists) {
-        if (seen.has(artist.id)) continue
-        seen.add(artist.id)
-        ranked.push({
-          ...artist,
-          genreTag: `Semelhante a ${seed.artistName}`,
-        })
+        if (isFollowed(artist)) continue
+        bucket.push(
+          withOfficialImage({
+            ...artist,
+            genreTag:
+              artist.genreTag ||
+              `Semelhante a ${sanitizeArtistDisplayName(seed.artistName) || seed.artistName}`,
+          }),
+        )
+        if (bucket.length >= 2) break
       }
+      return bucket
+    })
+
+    const ranked: SuggestedArtist[] = []
+    const seen = new Set<string>()
+    for (let slot = 0; slot < 2; slot++) {
+      for (const bucket of buckets) {
+        const candidate = bucket[slot]
+        if (!candidate || seen.has(candidate.id)) continue
+        seen.add(candidate.id)
+        ranked.push(candidate)
+        if (ranked.length >= 5) break
+      }
+      if (ranked.length >= 5) break
     }
 
     for (const artist of suggestedArtists) {
-      if (seen.has(artist.id)) continue
+      if (ranked.length >= 5) break
+      if (seen.has(artist.id) || isFollowed(artist)) continue
       seen.add(artist.id)
-      ranked.push({
-        ...artist,
-        genreTag:
-          artist.genreTag?.startsWith('Semelhante')
-            ? artist.genreTag
-            : topArtists[0]
-              ? `Semelhante a ${topArtists[0].artistName}`
-              : artist.genreTag || favoriteGenres[0] || 'Artista',
-      })
+      ranked.push(
+        withOfficialImage({
+          ...artist,
+          genreTag:
+            artist.genreTag ||
+            (favoriteGenres[0]
+              ? `No estilo de ${favoriteGenres[0]}`
+              : 'Artista'),
+        }),
+      )
     }
 
     return ranked.slice(0, 5)
@@ -422,6 +496,7 @@ export function Home() {
     userHistory,
     favoriteGenres,
     suggestedArtists,
+    affinityTick,
   ])
 
   function handleRefresh() {
