@@ -27,6 +27,7 @@ import {
   type AppwriteAccountType,
   type ProfileRow,
 } from '../lib/appwrite'
+import { resolveBannerUrlForNewProfile } from '../services/profileService'
 import { syncFollowedArtistsFromRemote } from '../services/followedArtistsService'
 import { syncLikedTracksFromRemote } from '../services/likedTracksService'
 import { syncListeningHistoryFromRemote } from '../services/listeningHistory'
@@ -588,6 +589,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           'banner',
         )
       }
+      // Sem upload: sorteia capa musical e grava em banner_url no Appwrite.
+      bannerUrl = resolveBannerUrlForNewProfile(bannerUrl)
 
       const permissions = [
         Permission.read(Role.any()),

@@ -17,7 +17,6 @@ import {
   type ListeningHistoryItem,
 } from './listeningHistory'
 import {
-  applyOfficialArtistImages,
   isSpotifyInCooldown,
   searchCatalog,
   searchTracksByQuery,
@@ -1186,7 +1185,7 @@ export async function getPersonalizedHomeData(options?: {
     }
   }
 
-  // Suggested artists — até 3 bases (histórico + seguidos), máx. 2 por base, intercalados
+  // Suggested artists — até 18 únicos (5 na sidebar + Ver mais no modal)
   const isAlreadyFollowed = (artist: {
     id?: string
     name?: string
@@ -1202,7 +1201,7 @@ export async function getPersonalizedHomeData(options?: {
   const suggestionSeeds = pickSuggestionBaseArtists(
     affinityArtists,
     following,
-    3,
+    5,
   )
 
   const perSeedBuckets: SuggestedArtist[][] = suggestionSeeds.map((seed) => {
@@ -1212,7 +1211,7 @@ export async function getPersonalizedHomeData(options?: {
       catalogArtists: catalogArtistsPool,
       history: userHistory,
       favoriteGenres,
-      artistLimit: 6,
+      artistLimit: 8,
     })
     const bucket: SuggestedArtist[] = []
     for (const artist of similar.artists) {
@@ -1225,7 +1224,7 @@ export async function getPersonalizedHomeData(options?: {
           artist.genreTag ||
           `Semelhante a ${sanitizeArtistDisplayName(seed.artistName) || seed.artistName}`,
       })
-      if (bucket.length >= 2) break
+      if (bucket.length >= 6) break
     }
     return bucket
   })
@@ -1240,13 +1239,15 @@ export async function getPersonalizedHomeData(options?: {
     return true
   }
 
-  for (let slot = 0; slot < 2; slot++) {
+  const SUGGESTED_ARTISTS_LIMIT = 18
+
+  for (let slot = 0; slot < 6; slot++) {
     for (const bucket of perSeedBuckets) {
       const candidate = bucket[slot]
       if (candidate) pushSuggested(candidate)
-      if (suggestedArtists.length >= 5) break
+      if (suggestedArtists.length >= SUGGESTED_ARTISTS_LIMIT) break
     }
-    if (suggestedArtists.length >= 5) break
+    if (suggestedArtists.length >= SUGGESTED_ARTISTS_LIMIT) break
   }
 
   const artistPools: Array<{
@@ -1271,7 +1272,7 @@ export async function getPersonalizedHomeData(options?: {
     })),
   ]
 
-  if (suggestedArtists.length < 5) {
+  if (suggestedArtists.length < SUGGESTED_ARTISTS_LIMIT) {
     for (const batch of artistPools) {
       const styleTag = `No estilo de ${batch.genre}`
       for (const artist of batch.artists) {
@@ -1281,13 +1282,13 @@ export async function getPersonalizedHomeData(options?: {
           imageUrl: '',
           genreTag: styleTag,
         })
-        if (suggestedArtists.length >= 5) break
+        if (suggestedArtists.length >= SUGGESTED_ARTISTS_LIMIT) break
       }
-      if (suggestedArtists.length >= 5) break
+      if (suggestedArtists.length >= SUGGESTED_ARTISTS_LIMIT) break
     }
   }
 
-  if (suggestedArtists.length < 5) {
+  if (suggestedArtists.length < SUGGESTED_ARTISTS_LIMIT) {
     for (const batch of artistPools) {
       const styleTag = `No estilo de ${batch.genre}`
       for (const artist of artistsFromTracks(batch.tracks)) {
@@ -1297,15 +1298,16 @@ export async function getPersonalizedHomeData(options?: {
           imageUrl: '',
           genreTag: styleTag,
         })
-        if (suggestedArtists.length >= 5) break
+        if (suggestedArtists.length >= SUGGESTED_ARTISTS_LIMIT) break
       }
-      if (suggestedArtists.length >= 5) break
+      if (suggestedArtists.length >= SUGGESTED_ARTISTS_LIMIT) break
     }
   }
 
-  const enrichedSuggestedArtists = await applyOfficialArtistImages(
-    suggestedArtists.slice(0, 5),
-  )
+  // Avatares resolvidos sob demanda na sidebar/modal (evita rajada + 429)
+  const suggestedWithoutAvatars = suggestedArtists
+    .slice(0, SUGGESTED_ARTISTS_LIMIT)
+    .map((artist) => ({ ...artist, imageUrl: '' }))
 
   // New tracks — prioriza gêneros do perfil (sem reutilizar faixas já exibidas)
   const newTracksPool = personalizeTracksForUser(
@@ -1321,7 +1323,7 @@ export async function getPersonalizedHomeData(options?: {
     featuredRelease,
     personalizedMixes,
     becauseYouListened,
-    suggestedArtists: enrichedSuggestedArtists.slice(0, 5),
+    suggestedArtists: suggestedWithoutAvatars,
     newTracks:
       newTracks.length > 0
         ? newTracks

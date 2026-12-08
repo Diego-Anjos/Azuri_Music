@@ -241,9 +241,9 @@ export function normalizeArtistForMatch(name: string): string {
     .toLowerCase()
     .replace(/#\w+/g, ' ')
     .replace(/\b(feat\.?|ft\.?|featuring|prod\.?|produced by|prod by)\b/gi, ' ')
-    // Apenas sufixos técnicos de canal (NÃO remove "band" de nomes como bandxz)
+    // Sufixos de canal/arquivo (NÃO remove "band" de nomes como bandxz)
     .replace(
-      /\b(-?\s*)?(topic|official|vevo|records|music|channel)\b/gi,
+      /\b(-?\s*)?(topic|tema|official|vevo|records|archive|music|channel)\b/gi,
       ' ',
     )
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')

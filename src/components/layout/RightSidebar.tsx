@@ -1,10 +1,17 @@
-import { Play, Search } from 'lucide-react'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Play,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react'
 import {
   useCallback,
   useEffect,
   useRef,
   useState,
-  type CSSProperties,
+  type ReactNode,
 } from 'react'
 import { Link } from 'react-router-dom'
 import { showToast } from '../AzuriToast'
@@ -43,7 +50,14 @@ type RightSidebarProps = {
   newTracks?: SpotifyTrack[]
   /** rail = coluna direita (xl+); stack = abaixo do feed (< xl) */
   variant?: 'rail' | 'stack'
+  /** Regenera sugestões a partir de outros seeds do histórico. */
+  onRefreshArtists?: () => void
 }
+
+const SUGGESTED_SIDEBAR_LIMIT = 5
+const SUGGESTED_POOL_LIMIT = 18
+const AVATAR_BATCH_SIZE = 5
+const AVATAR_BATCH_GAP_MS = 250
 
 function getArtistGenreTag(artist: SpotifyArtist | SuggestedArtist): string {
   if ('genreTag' in artist && artist.genreTag) return artist.genreTag
@@ -59,17 +73,16 @@ function artistInitials(name: string): string {
   ).toUpperCase()
 }
 
-/** Gradiente escuro→ciano sutilmente variado pelo nome. */
-function avatarGradientStyle(name: string): CSSProperties {
-  let hash = 0
-  for (let i = 0; i < name.length; i++) {
-    hash = (hash * 31 + name.charCodeAt(i)) >>> 0
-  }
-  const angle = hash % 360
-  const cyanAlpha = 0.18 + (hash % 12) / 100
-  return {
-    background: `linear-gradient(${angle}deg, #0c1926 0%, rgba(0, 212, 255, ${cyanAlpha}) 100%)`,
-  }
+/** Silhueta cinza genérica do Deezer — nunca usar como avatar Azuri. */
+function isGenericDeezerArtistImage(url: string | null | undefined): boolean {
+  if (!url?.trim()) return true
+  const cleaned = url.trim()
+  return (
+    /images\/artist\/\//i.test(cleaned) ||
+    /\/artist\/\/+/i.test(cleaned) ||
+    /default_artist/i.test(cleaned) ||
+    /\/artist\/0\//i.test(cleaned)
+  )
 }
 
 type DisplaySuggestedArtist = (SpotifyArtist | SuggestedArtist) & {
@@ -84,18 +97,42 @@ function resolveAvatarSrc(artist: {
   image?: string
   avatarUrl?: string
 }): string {
-  return (
+  const raw =
     artist.imageUrl?.trim() ||
     artist.image?.trim() ||
     artist.avatarUrl?.trim() ||
     ''
+  if (!raw || isGenericDeezerArtistImage(raw)) return ''
+  return raw
+}
+
+function TypographicArtistAvatar({
+  name,
+  sizeClass = 'size-11',
+  textClass = 'text-xs',
+}: {
+  name: string
+  sizeClass?: string
+  textClass?: string
+}) {
+  return (
+    <span
+      aria-hidden
+      className={`flex ${sizeClass} items-center justify-center rounded-full border border-cyan-500/25 bg-gradient-to-br from-slate-800 to-cyan-950 ${textClass} font-semibold tracking-wide text-cyan-300`}
+    >
+      {artistInitials(name)}
+    </span>
   )
 }
 
 function SuggestedArtistAvatar({
   artist,
+  sizeClass = 'size-11',
+  textClass = 'text-xs',
 }: {
   artist: DisplaySuggestedArtist
+  sizeClass?: string
+  textClass?: string
 }) {
   const avatarSrc = resolveAvatarSrc(artist)
   const [imgFailed, setImgFailed] = useState(false)
@@ -108,18 +145,18 @@ function SuggestedArtistAvatar({
 
   if (showTypographic) {
     return (
-      <span
-        aria-hidden
-        className="flex size-11 items-center justify-center rounded-full text-xs font-semibold tracking-wide text-cyan-200/90 ring-1 ring-cyan-400/25"
-        style={avatarGradientStyle(artist.displayName)}
-      >
-        {artistInitials(artist.displayName)}
-      </span>
+      <TypographicArtistAvatar
+        name={artist.displayName}
+        sizeClass={sizeClass}
+        textClass={textClass}
+      />
     )
   }
 
   return (
-    <span className="block size-11 overflow-hidden rounded-full ring-1 ring-white/10">
+    <span
+      className={`block ${sizeClass} overflow-hidden rounded-full border border-cyan-500/20`}
+    >
       <img
         src={avatarSrc}
         alt={artist.name}
@@ -131,11 +168,12 @@ function SuggestedArtistAvatar({
   )
 }
 
-/** Filtra seguidos e monta até 5 candidatos finais (antes de resolver fotos). */
-function pickSuggestedArtistsForDisplay(
+/** Filtra seguidos e monta pool ampliado (até 18) para sidebar + modal. */
+function pickSuggestedArtistsPool(
   source: Array<SpotifyArtist | SuggestedArtist>,
   followingIds: string[],
   sessionFollowedIds: Set<string>,
+  limit = SUGGESTED_POOL_LIMIT,
 ): DisplaySuggestedArtist[] {
   const followed = getFollowingArtists()
   const followedIdSet = new Set(followingIds)
@@ -167,7 +205,7 @@ function pickSuggestedArtistsForDisplay(
       fullName,
       imageUrl: '',
     })
-    if (result.length >= 5) break
+    if (result.length >= limit) break
   }
   return result
 }
@@ -189,7 +227,8 @@ async function fetchSuggestedArtistAvatar(artist: {
     if (!res.ok) return null
     const data = (await res.json()) as { imageUrl?: string | null }
     const url = data.imageUrl?.trim() || ''
-    return url || null
+    if (!url || isGenericDeezerArtistImage(url)) return null
+    return url
   } catch {
     return null
   }
@@ -197,24 +236,313 @@ async function fetchSuggestedArtistAvatar(artist: {
 
 async function enrichSuggestedArtistsWithAvatars(
   artists: DisplaySuggestedArtist[],
+  usedImageUrls: Set<string> = new Set(),
+  options?: { batchSize?: number; gapMs?: number; signal?: { cancelled: boolean } },
 ): Promise<DisplaySuggestedArtist[]> {
-  const usedImageUrls = new Set<string>()
-  const result: DisplaySuggestedArtist[] = []
+  const batchSize = options?.batchSize ?? artists.length
+  const gapMs = options?.gapMs ?? 0
+  const result = [...artists]
 
-  for (const artist of artists) {
-    const url = await fetchSuggestedArtistAvatar({
-      id: artist.id,
-      name: artist.fullName || artist.name,
-    })
-    const canUse = Boolean(url) && url !== null && !usedImageUrls.has(url)
-    if (canUse && url) usedImageUrls.add(url)
-    result.push({
-      ...artist,
-      imageUrl: canUse && url ? url : '',
-    })
+  for (let i = 0; i < artists.length; i += batchSize) {
+    if (options?.signal?.cancelled) break
+    const slice = artists.slice(i, i + batchSize)
+    await Promise.all(
+      slice.map(async (artist, offset) => {
+        const index = i + offset
+        if (resolveAvatarSrc(artist)) {
+          const existing = resolveAvatarSrc(artist)
+          if (existing) usedImageUrls.add(existing)
+          result[index] = artist
+          return
+        }
+        const url = await fetchSuggestedArtistAvatar({
+          id: artist.id,
+          name: artist.fullName || artist.name,
+        })
+        const canUse = Boolean(url) && url !== null && !usedImageUrls.has(url)
+        if (canUse && url) usedImageUrls.add(url)
+        result[index] = {
+          ...artist,
+          imageUrl: canUse && url ? url : '',
+        }
+      }),
+    )
+    if (gapMs > 0 && i + batchSize < artists.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, gapMs))
+    }
   }
 
   return result
+}
+
+/** Largura de 4 colunas: 3× gap-3 (12px) = 36px entre os itens. */
+const NOVAS_FAIXAS_ITEM_WIDTH = 'w-[calc((100%-36px)/4)]'
+
+/**
+ * Carrossel paginado de Novas Faixas: exatamente 4 itens visíveis,
+ * setas no cabeçalho e roda do mouse → scroll horizontal.
+ */
+function NovasFaixasCarousel({
+  itemCount,
+  children,
+}: {
+  itemCount: number
+  children: ReactNode
+}) {
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const [canScrollLeft, setCanScrollLeft] = useState(false)
+  const [canScrollRight, setCanScrollRight] = useState(false)
+  const showArrows = itemCount > 4
+
+  const updateScrollState = useCallback(() => {
+    const el = scrollerRef.current
+    if (!el) {
+      setCanScrollLeft(false)
+      setCanScrollRight(false)
+      return
+    }
+    const maxScroll = el.scrollWidth - el.clientWidth
+    setCanScrollLeft(el.scrollLeft > 2)
+    setCanScrollRight(maxScroll > 2 && el.scrollLeft < maxScroll - 2)
+  }, [])
+
+  useEffect(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    updateScrollState()
+    const ro = new ResizeObserver(() => updateScrollState())
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [updateScrollState, itemCount])
+
+  useEffect(() => {
+    const el = scrollerRef.current
+    if (!el || itemCount <= 4) return
+
+    const onWheel = (event: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 2) return
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+      event.preventDefault()
+      el.scrollLeft += event.deltaY
+      updateScrollState()
+    }
+
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [itemCount, updateScrollState])
+
+  const scrollByPage = (direction: -1 | 1) => {
+    const el = scrollerRef.current
+    if (!el) return
+    el.scrollBy({ left: direction * el.clientWidth, behavior: 'smooth' })
+  }
+
+  return (
+    <div>
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-[#F8FAFC]">Novas Faixas</h2>
+        {showArrows ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-label="Faixas anteriores"
+              disabled={!canScrollLeft}
+              onClick={() => scrollByPage(-1)}
+              className="flex h-6 w-6 items-center justify-center rounded-full bg-white/5 text-slate-300 transition-colors hover:bg-white/10 disabled:cursor-default disabled:opacity-25"
+            >
+              <ChevronLeft className="size-3.5" strokeWidth={ICON_STROKE} />
+            </button>
+            <button
+              type="button"
+              aria-label="Próximas faixas"
+              disabled={!canScrollRight}
+              onClick={() => scrollByPage(1)}
+              className="flex h-6 w-6 items-center justify-center rounded-full bg-white/5 text-slate-300 transition-colors hover:bg-white/10 disabled:cursor-default disabled:opacity-25"
+            >
+              <ChevronRight className="size-3.5" strokeWidth={ICON_STROKE} />
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      <div
+        ref={scrollerRef}
+        onScroll={updateScrollState}
+        className="no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto px-0.5 py-1"
+      >
+        {children}
+      </div>
+    </div>
+  )
+}
+
+function NovasFaixasSkeleton({ count = 4 }: { count?: number }) {
+  return (
+    <NovasFaixasCarousel itemCount={count}>
+      {Array.from({ length: count }).map((_, i) => (
+        <div
+          key={`skel-${i}`}
+          className={`${NOVAS_FAIXAS_ITEM_WIDTH} flex shrink-0 snap-start flex-col items-center`}
+        >
+          <div className="aspect-square w-[85%] animate-pulse rounded-full bg-white/10" />
+          <div className="mt-2 h-2.5 w-full animate-pulse rounded bg-white/5" />
+          <div className="mt-1 h-2 w-3/4 animate-pulse rounded bg-white/5" />
+        </div>
+      ))}
+    </NovasFaixasCarousel>
+  )
+}
+
+function DiscoverArtistsModal({
+  artists,
+  followingIds,
+  refreshing,
+  onClose,
+  onToggleFollow,
+  onRefresh,
+}: {
+  artists: DisplaySuggestedArtist[]
+  followingIds: string[]
+  refreshing: boolean
+  onClose: () => void
+  onToggleFollow: (artist: DisplaySuggestedArtist) => void
+  onRefresh?: () => void
+}) {
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.body.style.overflow = previousOverflow
+    }
+  }, [onClose])
+
+  return (
+    <div
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="discover-artists-title"
+        className="flex max-h-[min(85vh,720px)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-cyan-500/20 bg-[#0a131f]/95 shadow-[0_0_40px_rgba(0,212,255,0.08)] backdrop-blur-xl"
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
+          <div className="min-w-0">
+            <h2
+              id="discover-artists-title"
+              className="text-base font-semibold text-[#F8FAFC]"
+            >
+              Descobrir Artistas
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Recomendações baseadas no seu histórico
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {onRefresh ? (
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={refreshing}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-cyan-400/30 hover:text-cyan-300 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`size-3 ${refreshing ? 'animate-spin' : ''}`}
+                  strokeWidth={ICON_STROKE}
+                />
+                Atualizar sugestões
+              </button>
+            ) : null}
+            <button
+              type="button"
+              aria-label="Fechar"
+              onClick={onClose}
+              className="flex size-8 items-center justify-center rounded-full bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <X className="size-4" strokeWidth={ICON_STROKE} />
+            </button>
+          </div>
+        </div>
+
+        <ul className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-3">
+          {artists.length === 0 ? (
+            <li className="px-2 py-8 text-center text-xs text-slate-400">
+              Nenhuma sugestão disponível no momento.
+            </li>
+          ) : (
+            artists.map((artist) => {
+              const isFollowing = followingIds.includes(artist.id)
+              const subtitle = getArtistGenreTag(artist)
+              return (
+                <li
+                  key={artist.id}
+                  className="flex items-center gap-3 rounded-xl px-2 py-2.5 transition-colors hover:bg-white/[0.04]"
+                >
+                  <Link
+                    to={`/artist/${artist.id}`}
+                    state={{
+                      artistName: artist.fullName || artist.displayName,
+                    }}
+                    className="shrink-0"
+                    title={artist.fullName}
+                    onClick={onClose}
+                  >
+                    <SuggestedArtistAvatar
+                      artist={artist}
+                      sizeClass="size-12"
+                      textClass="text-sm"
+                    />
+                  </Link>
+                  <div className="min-w-0 flex-1">
+                    <Link
+                      to={`/artist/${artist.id}`}
+                      state={{
+                        artistName: artist.fullName || artist.displayName,
+                      }}
+                      title={artist.fullName}
+                      onClick={onClose}
+                      className="block truncate text-sm font-medium text-[#F8FAFC] transition-colors hover:text-cyan-400"
+                    >
+                      {artist.displayName}
+                    </Link>
+                    <p
+                      className="truncate text-xs text-slate-400"
+                      title={subtitle}
+                    >
+                      {subtitle}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onToggleFollow(artist)}
+                    className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      isFollowing
+                        ? 'border border-cyan-400 bg-transparent text-cyan-400'
+                        : 'bg-cyan-400 text-[#0B0F19] hover:bg-cyan-300'
+                    }`}
+                  >
+                    {isFollowing ? 'Seguindo' : 'Seguir'}
+                  </button>
+                </li>
+              )
+            })
+          )}
+        </ul>
+      </div>
+    </div>
+  )
 }
 
 const FALLBACK_TRACKS: SpotifyTrack[] = [
@@ -376,6 +704,7 @@ export function RightSidebar({
   artists = [],
   newTracks = [],
   variant = 'rail',
+  onRefreshArtists,
 }: RightSidebarProps) {
   const { user, isAuthenticated } = useAuth()
   const userId = user?.$id?.trim() || null
@@ -398,14 +727,19 @@ export function RightSidebar({
   const lastReleaseIdsSigRef = useRef<string | null>(null)
   /** Seguidos a partir desta lista nesta sessão — permanecem visíveis até reload. */
   const sessionFollowedFromSuggestionsRef = useRef(new Set<string>())
-  const [displayArtists, setDisplayArtists] = useState<DisplaySuggestedArtist[]>(
-    () =>
-      pickSuggestedArtistsForDisplay(
-        artists.length > 0 ? artists : FALLBACK_ARTISTS,
-        getFollowingArtistIds(),
-        new Set(),
-      ),
+  const usedAvatarUrlsRef = useRef(new Set<string>())
+  const [artistPool, setArtistPool] = useState<DisplaySuggestedArtist[]>(() =>
+    pickSuggestedArtistsPool(
+      artists.length > 0 ? artists : FALLBACK_ARTISTS,
+      getFollowingArtistIds(),
+      new Set(),
+      SUGGESTED_POOL_LIMIT,
+    ),
   )
+  const [discoverOpen, setDiscoverOpen] = useState(false)
+  const [discoverRefreshing, setDiscoverRefreshing] = useState(false)
+  const displayArtists = artistPool.slice(0, SUGGESTED_SIDEBAR_LIMIT)
+  const showVerMais = artistPool.length > SUGGESTED_SIDEBAR_LIMIT
 
   const refreshFollowState = useCallback(() => {
     setFollowingIds(getFollowingArtistIds())
@@ -495,26 +829,39 @@ export function RightSidebar({
     })
   }, [refreshFollowState, loadNovasFaixas, isAuthenticated])
 
-  // Avatares dos 5 finais via /api/artist/avatar (Spotify→Deezer, anti-duplicidade)
+  // Pool até 18; avatares só dos 5 da sidebar no load (lazy para o modal)
   useEffect(() => {
     const source = artists.length > 0 ? artists : FALLBACK_ARTISTS
-    const finalFive = pickSuggestedArtistsForDisplay(
+    const pool = pickSuggestedArtistsPool(
       source,
       followingIds,
       sessionFollowedFromSuggestionsRef.current,
+      SUGGESTED_POOL_LIMIT,
     )
     let cancelled = false
-    setDisplayArtists(finalFive)
+    usedAvatarUrlsRef.current = new Set()
+    setArtistPool(pool)
 
-    if (finalFive.length === 0) {
+    const sidebarSlice = pool.slice(0, SUGGESTED_SIDEBAR_LIMIT)
+    if (sidebarSlice.length === 0) {
       return () => {
         cancelled = true
       }
     }
 
-    void enrichSuggestedArtistsWithAvatars(finalFive)
+    void enrichSuggestedArtistsWithAvatars(
+      sidebarSlice,
+      usedAvatarUrlsRef.current,
+    )
       .then((enriched) => {
-        if (!cancelled) setDisplayArtists(enriched)
+        if (cancelled) return
+        setArtistPool((prev) => {
+          const next = [...prev]
+          for (let i = 0; i < enriched.length; i += 1) {
+            next[i] = enriched[i]!
+          }
+          return next
+        })
       })
       .catch(() => undefined)
 
@@ -522,6 +869,41 @@ export function RightSidebar({
       cancelled = true
     }
   }, [artists, followingIds])
+
+  // Modal Ver mais: resolve avatares restantes em lotes de 5 (250ms)
+  useEffect(() => {
+    if (!discoverOpen) return
+    const pending = artistPool.filter((artist) => !resolveAvatarSrc(artist))
+    if (pending.length === 0) return
+
+    const signal = { cancelled: false }
+    void enrichSuggestedArtistsWithAvatars(pending, usedAvatarUrlsRef.current, {
+      batchSize: AVATAR_BATCH_SIZE,
+      gapMs: AVATAR_BATCH_GAP_MS,
+      signal,
+    })
+      .then((enrichedPending) => {
+        if (signal.cancelled) return
+        const byId = new Map(
+          enrichedPending.map((artist) => [artist.id, artist] as const),
+        )
+        setArtistPool((prev) =>
+          prev.map((artist) => byId.get(artist.id) ?? artist),
+        )
+      })
+      .catch(() => undefined)
+
+    return () => {
+      signal.cancelled = true
+    }
+  }, [discoverOpen, artists])
+
+  const handleRefreshDiscover = useCallback(() => {
+    if (!onRefreshArtists) return
+    setDiscoverRefreshing(true)
+    onRefreshArtists()
+    window.setTimeout(() => setDiscoverRefreshing(false), 1200)
+  }, [onRefreshArtists])
 
   const guestTracks =
     newTracks.length > 0 ? newTracks.slice(0, 6) : FALLBACK_TRACKS
@@ -621,46 +1003,38 @@ export function RightSidebar({
 
   const novasFaixasSection = (
     <section>
-      <h2 className="mb-4 text-sm font-semibold text-[#F8FAFC]">Novas Faixas</h2>
-
       {showFollowedEmpty ? (
-        <div className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-4">
-          <p className="text-xs leading-relaxed text-[#94A3B8]">
-            Siga artistas para acompanhar novos lançamentos aqui
-          </p>
-          <Link
-            to="/search"
-            className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-[11px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/15 hover:text-cyan-200"
-          >
-            <Search className="size-3" strokeWidth={ICON_STROKE} />
-            Buscar artistas
-          </Link>
-        </div>
+        <>
+          <h2 className="mb-3 text-sm font-semibold text-[#F8FAFC]">
+            Novas Faixas
+          </h2>
+          <div className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-4">
+            <p className="text-xs leading-relaxed text-[#94A3B8]">
+              Siga artistas para acompanhar novos lançamentos aqui
+            </p>
+            <Link
+              to="/search"
+              className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-[11px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/15 hover:text-cyan-200"
+            >
+              <Search className="size-3" strokeWidth={ICON_STROKE} />
+              Buscar artistas
+            </Link>
+          </div>
+        </>
       ) : showFollowedCarousel ? (
         releasesLoading && followedReleases.length === 0 ? (
-          <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
-            {Array.from({ length: 5 }).map((_, i) => (
-              <div
-                key={`skel-${i}`}
-                className={`flex shrink-0 flex-col items-center gap-2 ${
-                  isStack ? 'w-20' : 'w-14'
-                }`}
-              >
-                <div
-                  className={`animate-pulse rounded-full bg-white/10 ${
-                    isStack ? 'size-16' : 'size-12'
-                  }`}
-                />
-                <div className="h-2 w-full animate-pulse rounded bg-white/5" />
-              </div>
-            ))}
-          </div>
+          <NovasFaixasSkeleton count={4} />
         ) : followedReleases.length === 0 ? (
-          <p className="text-xs text-[#94A3B8]">
-            Nenhum lançamento recente dos artistas que você segue.
-          </p>
+          <>
+            <h2 className="mb-3 text-sm font-semibold text-[#F8FAFC]">
+              Novas Faixas
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Nenhum lançamento recente dos artistas que você segue.
+            </p>
+          </>
         ) : (
-          <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
+          <NovasFaixasCarousel itemCount={followedReleases.length}>
             {followedReleases.map((release) => (
               <button
                 key={release.id}
@@ -668,38 +1042,40 @@ export function RightSidebar({
                 title={releaseTooltip(release)}
                 disabled={playingReleaseId === release.id}
                 onClick={() => void handlePlayRelease(release)}
-                className={`group flex shrink-0 flex-col items-center gap-2 transition-transform hover:scale-105 disabled:opacity-70 ${
-                  isStack ? 'w-20' : 'w-14'
-                }`}
+                className={`group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center transition-transform hover:scale-105 disabled:opacity-70`}
                 aria-label={`Reproduzir ${release.name} de ${release.artistName}`}
               >
-                <div className="relative">
+                <div className="relative aspect-square w-[85%]">
                   <img
                     src={
                       release.albumCoverUrl ||
                       'https://picsum.photos/seed/azuri-fallback/80/80'
                     }
                     alt=""
-                    className={`rounded-full object-cover ring-2 ring-cyan-400/70 ring-offset-2 ring-offset-[#0B0F19] ${
-                      isStack ? 'size-16' : 'size-12'
-                    }`}
+                    className="h-full w-full rounded-full object-cover ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
                   />
                   <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
                     Novo
                   </span>
                 </div>
-                <span className="w-full truncate text-center text-[10px] text-[#94A3B8] group-hover:text-[#F8FAFC]">
+                <span
+                  className="mt-2 w-full truncate text-center text-xs font-medium text-white"
+                  title={release.name}
+                >
                   {release.name}
                 </span>
-                <span className="w-full truncate text-center text-[9px] text-[#64748B]">
+                <span
+                  className="w-full truncate text-center text-[11px] text-slate-400"
+                  title={release.artistName}
+                >
                   {release.artistName}
                 </span>
               </button>
             ))}
-          </div>
+          </NovasFaixasCarousel>
         )
       ) : (
-        <div className="no-scrollbar flex gap-3 overflow-x-auto pb-1">
+        <NovasFaixasCarousel itemCount={guestTracks.length}>
           {guestTracks.map((track) => (
             <button
               key={track.id}
@@ -708,27 +1084,34 @@ export function RightSidebar({
               onClick={() =>
                 void playTrack(toPlayerTrack(track), [toPlayerTrack(track)])
               }
-              className={`group flex shrink-0 flex-col items-center gap-2 transition-transform hover:scale-105 ${
-                isStack ? 'w-20' : 'w-14'
-              }`}
+              className={`group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center transition-transform hover:scale-105`}
               aria-label={`Reproduzir ${track.name}`}
             >
-              <img
-                src={
-                  track.albumCoverUrl ||
-                  'https://picsum.photos/seed/azuri-fallback/80/80'
-                }
-                alt=""
-                className={`rounded-full object-cover ring-2 ring-cyan-400/70 ring-offset-2 ring-offset-[#0B0F19] ${
-                  isStack ? 'size-16' : 'size-12'
-                }`}
-              />
-              <span className="w-full truncate text-center text-[10px] text-[#94A3B8] group-hover:text-[#F8FAFC]">
+              <div className="aspect-square w-[85%]">
+                <img
+                  src={
+                    track.albumCoverUrl ||
+                    'https://picsum.photos/seed/azuri-fallback/80/80'
+                  }
+                  alt=""
+                  className="h-full w-full rounded-full object-cover ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
+                />
+              </div>
+              <span
+                className="mt-2 w-full truncate text-center text-xs font-medium text-white"
+                title={track.name}
+              >
                 {track.name}
+              </span>
+              <span
+                className="w-full truncate text-center text-[11px] text-slate-400"
+                title={track.artistName}
+              >
+                {track.artistName}
               </span>
             </button>
           ))}
-        </div>
+        </NovasFaixasCarousel>
       )}
     </section>
   )
@@ -738,9 +1121,20 @@ export function RightSidebar({
       {novasFaixasSection}
 
       <section className="border-t border-white/10 pt-5">
-        <h2 className="mb-4 text-sm font-semibold text-[#F8FAFC]">
-          Artistas que você deveria seguir
-        </h2>
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-[#F8FAFC]">
+            Artistas que você deveria seguir
+          </h2>
+          {showVerMais ? (
+            <button
+              type="button"
+              onClick={() => setDiscoverOpen(true)}
+              className="text-xs font-medium text-slate-400 transition-colors hover:text-cyan-400"
+            >
+              Ver mais
+            </button>
+          ) : null}
+        </div>
         <ul className="space-y-4">
           {displayArtists.map((artist) => {
             const isFollowing = followingIds.includes(artist.id)
@@ -857,17 +1251,34 @@ export function RightSidebar({
     </>
   )
 
+  const discoverModal = discoverOpen ? (
+    <DiscoverArtistsModal
+      artists={artistPool}
+      followingIds={followingIds}
+      refreshing={discoverRefreshing}
+      onClose={() => setDiscoverOpen(false)}
+      onToggleFollow={handleToggleFollow}
+      onRefresh={onRefreshArtists ? handleRefreshDiscover : undefined}
+    />
+  ) : null
+
   if (isStack) {
     return (
-      <div className="-mx-4 space-y-6 border-t border-white/10 px-4 pt-8 md:-mx-8 md:px-8 xl:hidden">
-        {content}
-      </div>
+      <>
+        <div className="-mx-4 space-y-6 border-t border-white/10 px-4 pt-8 md:-mx-8 md:px-8 xl:hidden">
+          {content}
+        </div>
+        {discoverModal}
+      </>
     )
   }
 
   return (
-    <aside className="hidden h-full w-72 shrink-0 flex-col gap-6 overflow-y-auto border-l border-white/10 bg-[#111827] px-5 py-6 xl:flex xl:w-80">
-      {content}
-    </aside>
+    <>
+      <aside className="hidden h-full w-72 shrink-0 flex-col gap-6 overflow-y-auto border-l border-white/10 bg-[#111827] px-5 py-6 xl:flex xl:w-80">
+        {content}
+      </aside>
+      {discoverModal}
+    </>
   )
 }

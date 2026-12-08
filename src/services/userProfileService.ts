@@ -1,4 +1,9 @@
 import {
+  getFallbackMusicCover,
+  isMissingOrLegacyBanner,
+  resolveProfileBannerUrl,
+} from '../constants/defaultCovers'
+import {
   getFollowingArtists,
   getLikedTracks,
   getPlaylists,
@@ -100,7 +105,7 @@ const DEFAULT_PROFILE: UserProfile = {
   bio: '',
   location: '',
   avatarUrl: 'https://picsum.photos/seed/azuri-guest/256/256',
-  bannerUrl: 'https://picsum.photos/seed/azuri-banner-cyan/1600/500',
+  bannerUrl: getFallbackMusicCover('azuri-guest'),
   followersCount: 0,
   plan: 'Azuri Plus',
   email: '',
@@ -115,7 +120,6 @@ const DEFAULT_PROFILE: UserProfile = {
 }
 
 const GUEST_AVATAR = DEFAULT_PROFILE.avatarUrl
-const GUEST_BANNER = DEFAULT_PROFILE.bannerUrl
 
 export function accountIntentToType(intent: AccountIntent): AccountType {
   return intent === 'creator' || intent === 'both' ? 'artist' : 'listener'
@@ -231,10 +235,10 @@ function normalizeProfile(parsed: Partial<UserProfile>): UserProfile {
       typeof parsed.avatarUrl === 'string' && parsed.avatarUrl.trim()
         ? parsed.avatarUrl.trim()
         : DEFAULT_PROFILE.avatarUrl,
-    bannerUrl:
-      typeof parsed.bannerUrl === 'string' && parsed.bannerUrl.trim()
-        ? parsed.bannerUrl.trim()
-        : DEFAULT_PROFILE.bannerUrl,
+    bannerUrl: resolveProfileBannerUrl(
+      typeof parsed.bannerUrl === 'string' ? parsed.bannerUrl : '',
+      typeof parsed.userId === 'string' ? parsed.userId : undefined,
+    ),
     favoriteGenres: Array.isArray(parsed.favoriteGenres)
       ? parsed.favoriteGenres.filter((g): g is string => typeof g === 'string')
       : DEFAULT_PROFILE.favoriteGenres,
@@ -296,7 +300,7 @@ export function applyRemoteProfile(input: {
     bio: input.bio?.trim() ?? '',
     location: input.location?.trim() ?? '',
     avatarUrl: input.avatarUrl?.trim() || GUEST_AVATAR,
-    bannerUrl: input.bannerUrl?.trim() || GUEST_BANNER,
+    bannerUrl: resolveProfileBannerUrl(input.bannerUrl, input.userId),
     acceptedTerms: input.acceptedTerms ?? true,
     createdAt: input.createdAt || new Date().toISOString(),
     isAuthenticated: true,
@@ -387,8 +391,12 @@ export function updateUserProfile(patch: UserProfileUpdate): UserProfile {
         : current.avatarUrl,
     bannerUrl:
       patch.bannerUrl !== undefined
-        ? patch.bannerUrl.trim() || DEFAULT_PROFILE.bannerUrl
-        : current.bannerUrl,
+        ? isMissingOrLegacyBanner(patch.bannerUrl)
+          ? getFallbackMusicCover(current.userId || 'azuri-guest')
+          : patch.bannerUrl.trim()
+        : isMissingOrLegacyBanner(current.bannerUrl)
+          ? getFallbackMusicCover(current.userId || 'azuri-guest')
+          : current.bannerUrl,
     favoriteGenres:
       patch.favoriteGenres !== undefined
         ? patch.favoriteGenres

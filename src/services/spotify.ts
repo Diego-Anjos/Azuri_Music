@@ -2739,7 +2739,16 @@ async function fetchArtistAvatarFromBackend(artist: {
       url?: string | null
     }
     const url = data.imageUrl?.trim() || data.url?.trim() || ''
-    return url || null
+    if (!url) return null
+    // Silhueta cinza genérica do Deezer (sem hash de foto)
+    if (
+      /images\/artist\/\//i.test(url) ||
+      /default_artist/i.test(url) ||
+      /\/artist\/\/+/i.test(url)
+    ) {
+      return null
+    }
+    return url
   } catch {
     return null
   }

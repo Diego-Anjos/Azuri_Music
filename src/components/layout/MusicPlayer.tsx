@@ -51,11 +51,10 @@ import {
 } from '../../services/audioSettingsService'
 import { formatReleaseDateForDisplay } from '../../services/metadataEnricher'
 import {
-  audioContextRef,
   getExistingGraph,
   getOrCreateAnalyser,
   hasAudioUserGesture,
-  unlockAudioContext,
+  unlockAudioEngine,
 } from '../../services/audioEngine'
 import {
   isTrackLiked,
@@ -568,7 +567,7 @@ function MusicPlayerInner({
 }) {
   const navigate = useNavigate()
   const { user, profile, isAuthenticated } = useAuth()
-  const { resumeAudioContext, markExternalFallback } = usePlayerAudio()
+  const { markExternalFallback } = usePlayerAudio()
   const {
     isPlaying,
     volume,
@@ -580,6 +579,7 @@ function MusicPlayerInner({
     progress,
     duration,
     seekRequest,
+    playRequestId,
     togglePlay,
     setVolume,
     toggleMute: toggleStoreMute,
@@ -606,8 +606,11 @@ function MusicPlayerInner({
     toggle: toggleExternalPip,
   } = useExternalPiP()
   const playerRef = useRef<ReactPlayer | null>(null)
-  /** Serializa play/pause entre troca de faixa e o efeito de isPlaying. */
-  const playRequestIdRef = useRef(0)
+  /**
+   * Espelha playRequestId do store (AbortController + resolve).
+   * Respostas/efeitos com id antigo são descartados ao trocar de faixa.
+   */
+  const playRequestIdRef = useRef(playRequestId)
   const isLoadingTrackRef = useRef(false)
   const abortRetryTimeoutRef = useRef<number | null>(null)
   const safeVolume = clampVolume(volume)
@@ -661,34 +664,30 @@ function MusicPlayerInner({
   const prepareAudioOutput = useCallback((audio: HTMLAudioElement) => {
     const state = usePlayerStore.getState()
     const vol = clampVolume(state.volume)
-    const muted = state.isMuted || vol <= 0
+    const intentionalMute = state.isMuted || vol <= 0
     try {
-      audio.volume = muted ? 0 : vol
+      audio.volume = intentionalMute ? 0 : vol > 0 ? vol : clampVolume(0.5)
     } catch {
-      audio.volume = muted ? 0 : clampVolume(0.5)
+      audio.volume = intentionalMute ? 0 : clampVolume(0.5)
     }
-    audio.muted = muted
+    // Nunca deixar muted preso — só muta se o usuário pediu / volume 0
+    audio.muted = intentionalMute
   }, [])
 
-  const ensureAudioContextRunning = useCallback(async () => {
-    // Só cria/resume sob gesto (play) — evita autoplay warning no boot
+  /**
+   * Unlock síncrono sem await: resume em paralelo; MediaElementSource
+   * só liga quando ctx === 'running' (senão saída nativa do <audio>).
+   */
+  const unlockEngineForPlayback = useCallback(() => {
     const audio = audioRef.current
-    if (audio) {
-      // MediaElementSource → destination (estéreo) + analyser em paralelo (tap)
-      unlockAudioContext(audio)
-      getOrCreateAnalyser(audio)
-    }
-    await resumeAudioContext()
-    const ctx = audioContextRef.current
-    if (ctx?.state === 'suspended' && hasAudioUserGesture()) {
-      await ctx.resume()
-    }
-  }, [audioRef, resumeAudioContext])
+    const graph = unlockAudioEngine(audio)
+    if (graph && audio) getOrCreateAnalyser(audio)
+  }, [audioRef])
 
   const markUnavailableAndPause = useCallback(
     (_reason: string) => {
       isLoadingTrackRef.current = false
-      // Delega ao fluxo unificado (recovery SC em seleção manual / auto-skip na fila)
+      // Delega ao fluxo unificado: SC → forceTranscode antes de excludeSource
       void usePlayerStore.getState().handleStreamLoadFailure()
     },
     [],
@@ -696,7 +695,12 @@ function MusicPlayerInner({
 
   const tryPlayAudio = useCallback(
     async (audio: HTMLAudioElement, requestId: number) => {
-      if (requestId !== playRequestIdRef.current) return
+      if (
+        requestId !== playRequestIdRef.current ||
+        requestId !== usePlayerStore.getState().playRequestId
+      ) {
+        return
+      }
       // Com clipe ativo o som vem do YouTube; sem clipe o áudio segue no modal aberto.
       const videoState = usePlayerStore.getState()
       if (videoState.isVideoMode && videoState.currentVideoId) return
@@ -722,8 +726,8 @@ function MusicPlayerInner({
         return
       }
 
-      // Resume AudioContext ANTES do play — ctx suspenso = tempo avança sem som
-      await ensureAudioContextRunning()
+      // Unlock síncrono em paralelo — não await resume() antes do play()
+      unlockEngineForPlayback()
       prepareAudioOutput(audio)
 
       if (requestId !== playRequestIdRef.current) return
@@ -738,9 +742,7 @@ function MusicPlayerInner({
 
       try {
         prepareAudioOutput(audio)
-        if (audioContextRef.current?.state === 'suspended') {
-          await audioContextRef.current.resume()
-        }
+        unlockEngineForPlayback()
         await audio.play()
         if (requestId === playRequestIdRef.current) {
           isLoadingTrackRef.current = false
@@ -786,11 +788,8 @@ function MusicPlayerInner({
                   markUnavailableAndPause('Fonte de áudio indisponível')
                   return
                 }
-                await ensureAudioContextRunning()
+                unlockEngineForPlayback()
                 prepareAudioOutput(audio)
-                if (audioContextRef.current?.state === 'suspended') {
-                  await audioContextRef.current.resume()
-                }
                 await audio.play()
                 if (requestId === playRequestIdRef.current) {
                   isLoadingTrackRef.current = false
@@ -861,10 +860,10 @@ function MusicPlayerInner({
     },
     [
       clearAbortRetry,
-      ensureAudioContextRunning,
       localAudioUrl,
       markUnavailableAndPause,
       prepareAudioOutput,
+      unlockEngineForPlayback,
       waitForAudioCanPlay,
     ],
   )
@@ -1059,15 +1058,9 @@ function MusicPlayerInner({
 
     if (canTapLocalAudio && hasAudioUserGesture()) {
       const audio = audioRef.current
-      // Só toca o grafo se já houve gesto — nunca cria AudioContext no mount
+      // Só toca o grafo se já existe — nunca cria/resume AudioContext no mount
       if (audio && getExistingGraph(audio)) {
         analyser = getOrCreateAnalyser(audio)
-        if (
-          audioContextRef.current?.state === 'suspended' &&
-          hasAudioUserGesture()
-        ) {
-          void audioContextRef.current.resume().catch(() => undefined)
-        }
       }
       if (analyser) bins = new Uint8Array(analyser.frequencyBinCount)
     }
@@ -1296,8 +1289,9 @@ function MusicPlayerInner({
   // Troca de faixa: pause/reset → espera canplay → play (sem corrida com isPlaying)
   useEffect(() => {
     const audio = audioRef.current
-    playRequestIdRef.current += 1
-    const requestId = playRequestIdRef.current
+    // Fonte de verdade: store.playRequestId (abort de /api/stream/resolve)
+    playRequestIdRef.current = playRequestId
+    const requestId = playRequestId
     clearAbortRetry()
 
     if (
@@ -1330,7 +1324,13 @@ function MusicPlayerInner({
     void (async () => {
       try {
         await waitForAudioCanPlay(audio)
-        if (cancelled || requestId !== playRequestIdRef.current) return
+        if (
+          cancelled ||
+          requestId !== playRequestIdRef.current ||
+          requestId !== usePlayerStore.getState().playRequestId
+        ) {
+          return
+        }
 
         const store = usePlayerStore.getState()
         // Restauração F5 / última faixa: aplica progresso sem autoplay
@@ -1363,9 +1363,15 @@ function MusicPlayerInner({
 
         await tryPlayAudio(audio, requestId)
       } catch {
-        if (cancelled || requestId !== playRequestIdRef.current) return
+        if (
+          cancelled ||
+          requestId !== playRequestIdRef.current ||
+          requestId !== usePlayerStore.getState().playRequestId
+        ) {
+          return
+        }
         isLoadingTrackRef.current = false
-        // onError / timeout 7s em readyState < 2 → recovery (sem auto-skip manual)
+        // timeout 7s em readyState < 2 → recovery (SC: forceTranscode antes de exclude)
         void usePlayerStore.getState().handleStreamLoadFailure()
       }
     })()
@@ -1376,6 +1382,7 @@ function MusicPlayerInner({
   }, [
     currentTrack?.id,
     localAudioUrl,
+    playRequestId,
     isVideoMode,
     currentVideoId,
     clearAbortRetry,
@@ -1409,11 +1416,9 @@ function MusicPlayerInner({
     if (isLoadingTrackRef.current) return
 
     if (isPlaying) {
-      void (async () => {
-        await ensureAudioContextRunning()
-        prepareAudioOutput(audio)
-        await tryPlayAudio(audio, playRequestIdRef.current)
-      })()
+      unlockEngineForPlayback()
+      prepareAudioOutput(audio)
+      void tryPlayAudio(audio, playRequestIdRef.current)
     } else {
       audio.pause()
     }
@@ -1425,7 +1430,7 @@ function MusicPlayerInner({
     safeVolume,
     isMuted,
     usingLocalAudio,
-    ensureAudioContextRunning,
+    unlockEngineForPlayback,
     prepareAudioOutput,
     tryPlayAudio,
   ])
@@ -1756,8 +1761,8 @@ function MusicPlayerInner({
   }
 
   function handleTogglePlay() {
-    // Gesture: resume síncrono (sem await) para não perder o token do browser
-    void resumeAudioContext()
+    // Gesture: unlock síncrono (sem await) para não perder o token do browser
+    unlockAudioEngine(audioRef.current)
     togglePlay()
   }
 
@@ -1794,7 +1799,7 @@ function MusicPlayerInner({
         onPlaying={() => {
           if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           isLoadingTrackRef.current = false
-          void ensureAudioContextRunning()
+          unlockEngineForPlayback()
           if (audioRef.current) prepareAudioOutput(audioRef.current)
           if (!usePlayerStore.getState().isPlaying) {
             queueMicrotask(() => {
@@ -1838,7 +1843,9 @@ function MusicPlayerInner({
         onError={() => {
           if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           isLoadingTrackRef.current = false
-          // Erro de <audio> → recovery SC / toast; NUNCA nextTrack em manualSelection
+          // Erro de <audio> → handleStreamLoadFailure:
+          // SC 1º forceTranscode (sem excludeSource); só exclui SC na 2ª falha.
+          // NUNCA nextTrack em manualSelection.
           queueMicrotask(() => {
             void handleAudioError()
           })
@@ -2567,7 +2574,7 @@ function MusicPlayerInner({
             title="Configurações de áudio"
             aria-label={`Qualidade: ${qualityBadge}. Abrir configurações`}
             onClick={() => {
-              void resumeAudioContext()
+              unlockAudioEngine(audioRef.current)
               navigate('/settings')
             }}
             className="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-cyan-300 transition-colors hover:border-cyan-400/60 hover:bg-cyan-500/20 hover:text-cyan-200"

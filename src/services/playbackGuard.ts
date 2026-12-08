@@ -1,6 +1,11 @@
 /**
  * Guard global anti-race entre trocas rápidas de faixa.
  * Compartilhado entre Zustand (playTrack) e PlayerContext (reset do <audio>).
+ *
+ * Cada beginPlayRequest():
+ * 1) aborta o AbortController anterior (/api/stream/resolve em voo)
+ * 2) incrementa activeRequestId (playRequestId)
+ * 3) respostas com id antigo devem ser descartadas
  */
 
 let playRequestId = 0

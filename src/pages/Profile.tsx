@@ -59,6 +59,10 @@ import {
   type UserProfile,
   type UserProfileStats,
 } from '../services/userProfileService'
+import {
+  getRandomMusicCover,
+  resolveProfileBannerUrl,
+} from '../constants/defaultCovers'
 import { usePlayerStore, type PlayerTrack } from '../store/usePlayerStore'
 import { showToast } from '../components/AzuriToast'
 
@@ -105,6 +109,16 @@ export function Profile() {
   const [activeTab, setActiveTab] = useState<ProfileTab>('overview')
   const [currentPage, setCurrentPage] = useState(1)
   const [editOpen, setEditOpen] = useState(false)
+  const [bannerBroken, setBannerBroken] = useState(false)
+
+  const bannerSrc = useMemo(
+    () => resolveProfileBannerUrl(profile.bannerUrl, profile.userId),
+    [profile.bannerUrl, profile.userId],
+  )
+
+  useEffect(() => {
+    setBannerBroken(false)
+  }, [bannerSrc])
 
   useEffect(() => {
     setProfile(authProfile)
@@ -214,17 +228,19 @@ export function Profile() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[#070d14] pb-28">
-      <div className="relative h-72 w-full overflow-hidden bg-[#070d14] pt-2 md:h-80 md:pt-4">
-        {profile.bannerUrl ? (
+    <div className="min-h-0 flex-1 overflow-y-auto bg-[#060d15] pb-28">
+      <div className="relative h-72 w-full overflow-hidden bg-[#060d15] pt-2 md:h-80 md:pt-4">
+        {!bannerBroken ? (
           <img
-            src={profile.bannerUrl}
+            src={bannerSrc}
             alt=""
+            onError={() => setBannerBroken(true)}
             className="absolute inset-0 h-full w-full scale-105 object-cover object-center"
           />
-        ) : null}
-        <div className="absolute inset-0 bg-gradient-to-br from-cyan-500/15 via-[#070d14]/55 to-[#070d14]/90" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#070d14] via-[#070d14]/45 to-black/20" />
+        ) : (
+          <div className="absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
 
         <div className="absolute bottom-0 z-10 flex w-full flex-col items-center gap-4 px-4 pb-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-6">
           <img
@@ -820,11 +836,6 @@ function generateRandomAvatarUrl(): string {
   return `https://picsum.photos/seed/${seed}/256/256`
 }
 
-function generateRandomBannerUrl(): string {
-  const seed = `azuri-banner-${Math.random().toString(36).slice(2, 10)}`
-  return `https://picsum.photos/seed/${seed}/1200/400`
-}
-
 function isDataImage(url: string): boolean {
   return url.trim().startsWith('data:image/')
 }
@@ -969,7 +980,7 @@ function EditProfileModal({
     setBio(profile.bio)
     setLocation(profile.location)
     setAvatarUrl(profile.avatarUrl)
-    setBannerUrl(profile.bannerUrl)
+    setBannerUrl(resolveProfileBannerUrl(profile.bannerUrl, profile.userId))
     setAvatarBroken(false)
     setBannerBroken(false)
     setCompressingAvatar(false)
@@ -1018,6 +1029,10 @@ function EditProfileModal({
   }, [open, onClose, saving, deleting, confirmDelete])
 
   const nextHandle = formatHandleInput(handle)
+  const resolvedProfileBanner = useMemo(
+    () => resolveProfileBannerUrl(profile.bannerUrl, profile.userId),
+    [profile.bannerUrl, profile.userId],
+  )
   const hasChanges = useMemo(() => {
     const nameChanged = name.trim() !== profile.name.trim()
     const handleChanged = nextHandle !== profile.handle
@@ -1026,7 +1041,7 @@ function EditProfileModal({
     const avatarChanged =
       avatarDirty || avatarUrl.trim() !== (profile.avatarUrl ?? '').trim()
     const bannerChanged =
-      bannerDirty || bannerUrl.trim() !== (profile.bannerUrl ?? '').trim()
+      bannerDirty || bannerUrl.trim() !== resolvedProfileBanner.trim()
     return (
       nameChanged ||
       handleChanged ||
@@ -1044,6 +1059,7 @@ function EditProfileModal({
     bannerUrl,
     avatarDirty,
     bannerDirty,
+    resolvedProfileBanner,
     profile,
   ])
 
@@ -1332,19 +1348,37 @@ function EditProfileModal({
                 className="absolute inset-0 h-full w-full object-cover"
               />
             ) : (
-              <div className="absolute inset-0 bg-gradient-to-r from-cyan-500/20 via-[#0a111a] to-[#111827]" />
+              <div className="absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
             )}
-            <div className="absolute inset-0 bg-gradient-to-r from-[#0a111a]/95 via-[#0a111a]/70 to-[#0a111a]/40" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#0a111a]/90 via-[#0a111a]/55 to-transparent" />
 
-            <button
-              type="button"
-              onClick={openBannerPicker}
-              disabled={busy}
-              className="absolute top-2.5 right-2.5 z-10 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
-            >
-              <Camera className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
-              Alterar capa
-            </button>
+            <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setBannerUrl(getRandomMusicCover(bannerUrl.trim() || undefined))
+                  setBannerDirty(false)
+                  setBannerBroken(false)
+                }}
+                disabled={busy}
+                title="Sortear capa musical"
+                aria-label="Sortear capa musical"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
+              >
+                <Shuffle className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
+                Sortear
+              </button>
+              <button
+                type="button"
+                onClick={openBannerPicker}
+                disabled={busy}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
+              >
+                <Camera className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
+                Alterar capa
+              </button>
+            </div>
 
             <div className="relative z-10 flex items-center gap-4 p-3.5">
               <button
@@ -1600,16 +1634,19 @@ function EditProfileModal({
                   <button
                     type="button"
                     onClick={() => {
-                      setBannerUrl(generateRandomBannerUrl())
+                      setBannerUrl(
+                        getRandomMusicCover(bannerUrl.trim() || undefined),
+                      )
                       setBannerDirty(false)
+                      setBannerBroken(false)
                     }}
                     disabled={busy}
-                    title="Gerar capa"
-                    aria-label="Gerar capa aleatória"
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-400/25 bg-cyan-400/10 px-3 py-2.5 text-xs font-medium text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/20 hover:text-cyan-200 disabled:opacity-60"
+                    title="Sortear capa musical"
+                    aria-label="Sortear capa musical"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs font-medium text-slate-300 transition-colors hover:border-cyan-400/35 hover:bg-cyan-400/10 hover:text-cyan-200 disabled:opacity-60"
                   >
                     <Shuffle className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
-                    Gerar
+                    Sortear capa musical
                   </button>
                 </div>
               </div>

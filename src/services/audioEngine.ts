@@ -1,6 +1,12 @@
 /**
- * Web Audio graph (EQ) — criação lazy sob gesto do usuário.
+ * Web Audio graph (EQ) — singleton lazy sob gesto do usuário.
  * Compartilhado entre PlayerContext e usePlayerStore (sem ciclo de imports).
+ *
+ * Regras:
+ * - Uma única instância de AudioContext (nunca new AudioContext fora daqui)
+ * - Nunca criar/resume no mount/useEffect sem gesto
+ * - unlockAudioEngine() é síncrono: cria + dispara resume() sem await
+ * - createMediaElementSource protegido por WeakSet (1× por <audio>)
  */
 
 import {
@@ -30,20 +36,29 @@ export type AudioGraph = {
   analyser?: AnalyserNode
 }
 
-/** Um MediaElementSource por elemento — sobrevive a remounts do StrictMode. */
-const graphByElement = new WeakMap<HTMLAudioElement, AudioGraph>()
+/** Singleton — única instância de AudioContext no app. */
+let sharedAudioContext: AudioContext | null = null
 
-/** Ref compartilhada — playTrack/togglePlay fazem resume() síncrono no gesto. */
+/** Ref espelho do singleton (compat / leituras externas). */
 export const audioContextRef: { current: AudioContext | null } = {
   current: null,
 }
+
+/** Um MediaElementSource por elemento — sobrevive a remounts do StrictMode. */
+const graphByElement = new WeakMap<HTMLAudioElement, AudioGraph>()
+
+/**
+ * Elementos já passados por createMediaElementSource.
+ * Reconectar o mesmo <audio> lança InvalidStateError / silencia o áudio.
+ */
+const mediaElementSourceAttached = new WeakSet<HTMLAudioElement>()
 
 /** Elementos onde createMediaElementSource falhou (CORS) — fallback <audio> direto. */
 const corsBlockedElements = new WeakSet<HTMLAudioElement>()
 
 /**
  * Chrome bloqueia AudioContext sem gesto do usuário (autoplay warning).
- * Só cria/resume após play() ou pointerdown/keydown (once).
+ * Só cria/resume após play() ou pointerdown/keydown (once + capture).
  */
 let audioUnlockedByGesture = false
 let audioGestureListenersBound = false
@@ -56,28 +71,137 @@ export function markAudioUserGesture(): void {
   audioUnlockedByGesture = true
 }
 
+function getAudioContextConstructor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext ||
+    null
+  )
+}
+
+/** Obtém o singleton existente (nunca cria). */
+export function getSharedAudioContext(): AudioContext | null {
+  if (sharedAudioContext && sharedAudioContext.state !== 'closed') {
+    return sharedAudioContext
+  }
+  return null
+}
+
 /**
- * Listener único em pointerdown/keydown — inicializa/resume o AudioContext
- * sem disparar o aviso de autoplay no boot da página.
+ * Cria o AudioContext singleton sob demanda (após gesto).
+ * Nunca chama resume() — use unlockAudioEngine().
+ */
+function ensureSharedAudioContext(): AudioContext | null {
+  if (sharedAudioContext && sharedAudioContext.state !== 'closed') {
+    audioContextRef.current = sharedAudioContext
+    return sharedAudioContext
+  }
+
+  const AudioCtx = getAudioContextConstructor()
+  if (!AudioCtx) return null
+
+  try {
+    sharedAudioContext = new AudioCtx()
+    audioContextRef.current = sharedAudioContext
+    return sharedAudioContext
+  } catch (error) {
+    console.warn('[Azuri EQ] AudioContext indisponível:', error)
+    sharedAudioContext = null
+    audioContextRef.current = null
+    return null
+  }
+}
+
+/**
+ * Agenda createMediaElementSource só quando o ctx estiver 'running'.
+ * Enquanto suspenso, o <audio> usa a saída nativa do browser (sem silêncio).
+ */
+function scheduleGraphWhenRunning(
+  context: AudioContext,
+  audio: HTMLAudioElement | null | undefined,
+) {
+  if (!audio) return
+  if (context.state === 'running') return
+  if (graphByElement.has(audio) || mediaElementSourceAttached.has(audio)) return
+
+  const onState = () => {
+    if (context.state !== 'running') return
+    context.removeEventListener('statechange', onState)
+    if (!audioUnlockedByGesture) return
+    getOrCreateGraph(audio)
+  }
+  context.addEventListener('statechange', onState)
+}
+
+/**
+ * Desbloqueio síncrono no gesto do usuário.
+ * Cria o AudioContext e dispara resume() SEM await.
+ * NÃO conecta MediaElementSource enquanto state !== 'running'
+ * (evita áudio preso num grafo Web Audio mudo).
+ */
+export function unlockAudioEngine(
+  audio?: HTMLAudioElement | null,
+): AudioGraph | null {
+  markAudioUserGesture()
+  ensureAudioGestureListeners()
+
+  const el = audio ?? getPlaybackAudioElement()
+  const existing = getExistingGraph(el)
+  if (existing) {
+    if (existing.context.state === 'suspended') {
+      void existing.context.resume().catch(() => undefined)
+    }
+    return existing
+  }
+
+  const context = ensureSharedAudioContext()
+  if (!context) return null
+
+  // Resume em paralelo — play() do <audio> não espera
+  if (context.state === 'suspended') {
+    void context.resume().catch(() => undefined)
+  }
+
+  // Só cria MediaElementSource com ctx running; senão saída nativa
+  if (context.state === 'running') {
+    return el ? getOrCreateGraph(el) : null
+  }
+
+  scheduleGraphWhenRunning(context, el)
+  return null
+}
+
+/**
+ * Alias histórico — mesmo comportamento de unlockAudioEngine.
+ */
+export function unlockAudioContext(
+  audio?: HTMLAudioElement | null,
+): AudioGraph | null {
+  return unlockAudioEngine(audio)
+}
+
+/**
+ * Listener único em captura (pointerdown/keydown once) —
+ * desbloqueia o engine antes de qualquer handler de play.
  */
 export function ensureAudioGestureListeners(): void {
   if (typeof window === 'undefined' || audioGestureListenersBound) return
   audioGestureListenersBound = true
 
   const onFirstGesture = () => {
-    audioUnlockedByGesture = true
-    const el = getPlaybackAudioElement()
-    if (el) {
-      unlockAudioContext(el)
-      return
-    }
-    if (audioContextRef.current?.state === 'suspended') {
-      void audioContextRef.current.resume().catch(() => undefined)
-    }
+    unlockAudioEngine(getPlaybackAudioElement())
   }
 
-  window.addEventListener('pointerdown', onFirstGesture, { once: true })
-  window.addEventListener('keydown', onFirstGesture, { once: true })
+  window.addEventListener('pointerdown', onFirstGesture, {
+    capture: true,
+    once: true,
+  })
+  window.addEventListener('keydown', onFirstGesture, {
+    capture: true,
+    once: true,
+  })
 }
 
 function applyEqGains(filters: FilterBank, gains: EqBands) {
@@ -136,7 +260,13 @@ function buildGraph(
   context: AudioContext,
   audio: HTMLAudioElement,
 ): AudioGraph {
+  // WeakSet: nunca chamar createMediaElementSource duas vezes no mesmo elemento
+  if (mediaElementSourceAttached.has(audio)) {
+    throw new Error('MediaElementSource já conectado a este <audio>')
+  }
+
   const source = context.createMediaElementSource(audio)
+  mediaElementSourceAttached.add(audio)
   preserveStereoChannels(source)
 
   const filters: FilterBank = {
@@ -171,7 +301,6 @@ function buildGraph(
  * Roteamento estéreo paralelo:
  *   gain ──► destination   (áudio ouvido, canais intactos)
  *     └──► analyser        (tap de análise — não altera fase/canais)
- * Sem ChannelMerger / downmix mono.
  */
 function connectGainToOutput(graph: AudioGraph, gain: GainNode) {
   try {
@@ -195,7 +324,6 @@ function connectGainToOutput(graph: AudioGraph, gain: GainNode) {
 export function ensureMasterGain(graph: AudioGraph): void {
   if (graph.gain && Number.isFinite(graph.gain.gain.value)) {
     if (graph.gain.gain.value < 0) graph.gain.gain.value = 0
-    // Um único caminho até os alto-falantes (gain → analyser? → destination)
     try {
       connectGainToOutput(graph, graph.gain)
     } catch {
@@ -232,6 +360,7 @@ export function getOrCreateGraph(audio: HTMLAudioElement): AudioGraph | null {
   if (existing && existing.context.state !== 'closed') {
     ensureMasterGain(existing)
     audioContextRef.current = existing.context
+    sharedAudioContext = existing.context
     return existing
   }
 
@@ -240,32 +369,36 @@ export function getOrCreateGraph(audio: HTMLAudioElement): AudioGraph | null {
     return null
   }
 
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext
-    if (!AudioCtx) return null
+  const context = ensureSharedAudioContext()
+  if (!context) return null
 
-    const context = new AudioCtx()
-    try {
-      const graph = buildGraph(context, audio)
-      graphByElement.set(audio, graph)
-      audioContextRef.current = context
-      return graph
-    } catch (error) {
-      // CORS / elemento já conectado — fecha o ctx órfão e deixa <audio> direto
-      corsBlockedElements.add(audio)
-      audioContextRef.current = null
-      void context.close().catch(() => undefined)
-      console.warn(
-        '[Azuri EQ] Web Audio indisponível (CORS / elemento já conectado) — fallback <audio>:',
-        error,
-      )
-      return null
-    }
+  // Nunca hijackear o <audio> enquanto o ctx estiver suspenso (silêncio)
+  if (context.state !== 'running') {
+    scheduleGraphWhenRunning(context, audio)
+    return null
+  }
+
+  // Já conectado noutro remount — reutiliza se o WeakMap ainda tiver o grafo
+  if (mediaElementSourceAttached.has(audio) && !existing) {
+    // Elemento ligado a um grafo perdido (StrictMode) — fallback <audio> direto
+    corsBlockedElements.add(audio)
+    console.warn(
+      '[Azuri EQ] <audio> já tinha MediaElementSource — fallback direto',
+    )
+    return null
+  }
+
+  try {
+    const graph = buildGraph(context, audio)
+    graphByElement.set(audio, graph)
+    audioContextRef.current = context
+    return graph
   } catch (error) {
-    console.warn('[Azuri EQ] AudioContext indisponível:', error)
+    corsBlockedElements.add(audio)
+    console.warn(
+      '[Azuri EQ] Web Audio indisponível (CORS / elemento já conectado) — fallback <audio>:',
+      error,
+    )
     return null
   }
 }
@@ -280,9 +413,7 @@ export function getExistingGraph(
 }
 
 /**
- * AnalyserNode compartilhado (fftSize 128) em paralelo com a saída:
- * … → gain ──► destination
- *          └──► analyser (tap; não entra na cadeia de áudio)
+ * AnalyserNode compartilhado (fftSize 128) em paralelo com a saída.
  * Preserva estéreo / voz centralizada. Retorna null se Web Audio indisponível.
  */
 export function getOrCreateAnalyser(
@@ -297,7 +428,6 @@ export function getOrCreateAnalyser(
     graph.analyser.fftSize = 128
     graph.analyser.smoothingTimeConstant = 0.65
     preserveStereoChannels(graph.analyser)
-    // Reafirma tap paralelo (StrictMode / remounts)
     connectGainToOutput(graph, graph.gain)
     return graph.analyser
   }
@@ -323,45 +453,11 @@ export function getOrCreateAnalyser(
 }
 
 /**
- * Resume síncrono no gesto do usuário — NÃO await antes de stream/DB.
- * Marca o gesto e cria o grafo sob demanda.
- * Chamar só a partir de play() / pointerdown / keydown.
- */
-export function unlockAudioContext(
-  audio?: HTMLAudioElement | null,
-): AudioGraph | null {
-  markAudioUserGesture()
-  ensureAudioGestureListeners()
-
-  const el = audio ?? getPlaybackAudioElement()
-  if (!el) {
-    // Sem elemento: ainda tenta retomar ctx pré-existente
-    if (audioContextRef.current?.state === 'suspended') {
-      void audioContextRef.current.resume().catch(() => undefined)
-    }
-    return null
-  }
-
-  const graph = getOrCreateGraph(el)
-  if (!graph) return null
-
-  ensureMasterGain(graph)
-  if (!graph.gain || !Number.isFinite(graph.gain.gain.value)) {
-    if (graph.gain) graph.gain.gain.value = 1
-  }
-
-  if (graph.context.state === 'suspended') {
-    void graph.context.resume().catch(() => undefined)
-  }
-
-  return graph
-}
-
-/**
  * Só retoma um AudioContext já existente — nunca cria no boot/useEffect.
+ * Seguro para visibilitychange após gesto prévio.
  */
 export function tryResumeExistingAudioContext(): void {
-  const ctx = audioContextRef.current
+  const ctx = getSharedAudioContext() ?? audioContextRef.current
   if (!ctx || ctx.state === 'closed') return
   if (ctx.state === 'suspended' && audioUnlockedByGesture) {
     void ctx.resume().catch(() => undefined)
@@ -369,12 +465,8 @@ export function tryResumeExistingAudioContext(): void {
 }
 
 /**
- * Primeira linha de playTrack / togglePlay — marca gesto + resume/cria.
- * Preferir unlockAudioContext quando o <audio> já está montado.
+ * Primeira linha de playTrack / togglePlay — alias síncrono de unlockAudioEngine.
  */
 export function resumeAudioContextSync(): void {
-  markAudioUserGesture()
-  if (audioContextRef.current?.state === 'suspended') {
-    void audioContextRef.current.resume().catch(() => undefined)
-  }
+  unlockAudioEngine(getPlaybackAudioElement())
 }

@@ -16,7 +16,10 @@ import {
 } from '../services/playbackStateService'
 import { recordTrackPlay } from '../services/recommendationService'
 import { searchTracksByQuery } from '../services/spotify'
-import { resolveYoutubeVideoId } from '../services/youtubeResolveService'
+import {
+  resolveAudioStream,
+  resolveYoutubeVideoId,
+} from '../services/youtubeResolveService'
 import {
   extractYoutubeVideoId,
   resolveOfficialMusicVideo,
@@ -24,10 +27,7 @@ import {
   type OfficialVideoAlternative,
   type VideoKind,
 } from '../services/videoService'
-import {
-  audioContextRef,
-  unlockAudioContext,
-} from '../services/audioEngine'
+import { unlockAudioEngine } from '../services/audioEngine'
 import {
   beginPlayRequest,
   getPlaybackAudioElement,
@@ -37,13 +37,12 @@ import {
 } from '../services/playbackGuard'
 import { showToast } from './useToastStore'
 
-/** Resume síncrono no gesto — antes de qualquer await de stream/DB. */
-function resumeAudioContextSync() {
-  if (audioContextRef.current?.state === 'suspended') {
-    void audioContextRef.current.resume()
-  }
-  // Se o <audio> já está montado, cria/conecta o grafo sob o mesmo gesto
-  unlockAudioContext(getPlaybackAudioElement())
+/**
+ * 1ª linha síncrona de playTrack / togglePlay —
+ * cria/resume AudioContext sem await (antes de fetch /api/stream/resolve).
+ */
+function unlockEngineOnPlayGesture() {
+  unlockAudioEngine(getPlaybackAudioElement())
 }
 
 export type VideoDisplayMode = 'stage' | 'split-lyrics' | 'pip'
@@ -190,15 +189,23 @@ interface PlayerState {
   videoChannel: string | null
   /** off | all — usado por playPrevious no fim/início da fila. */
   repeatMode: RepeatMode
-  /** Monotonic id da última playTrack — UI / fallback checam stale loads. */
+  /**
+   * Monotonic id da última playTrack (activeRequestId).
+   * beginPlayRequest() aborta o AbortController de /api/stream/resolve anterior
+   * e a UI descarta respostas cujo requestId ≠ faixa ativa.
+   */
   playRequestId: number
   /**
    * true = faixa iniciada por clique explícito do usuário.
    * false = avanço automático da fila/playlist (permite auto-skip).
    */
   manualSelection: boolean
-  /** Já tentou recovery SoundCloud nesta seleção/faixa. */
+  /** Já tentou recovery com excludeSource nesta seleção/faixa. */
   streamRecoveryAttempted: boolean
+  /** Já tentou 1ª recovery SC com forceTranscode (sem excluir SoundCloud). */
+  streamScForceTranscodeAttempted: boolean
+  /** Fonte do último resolve bem-sucedido (youtube | soundcloud). */
+  lastStreamSource: 'youtube' | 'soundcloud' | null
   playTrack: (
     track: PlayerTrack,
     newQueue?: PlayerTrack[],
@@ -206,8 +213,8 @@ interface PlayerState {
   ) => Promise<void>
   /**
    * Falha de stream (resolve / onError / travado em 0:00).
-   * Manual: 1× recovery SoundCloud; senão pausa + toast (sem nextTrack).
-   * Automático: nextTrack (auto-skip da fila).
+   * Manual SC: 1º forceTranscode; 2º excludeSource=soundcloud; senão pausa + toast.
+   * Manual YT: 1× recovery com excludeSource; Automático: nextTrack.
    */
   handleStreamLoadFailure: () => Promise<void>
   /**
@@ -361,13 +368,10 @@ async function startPlayback(
   }
 
   // Valida resolução antes de atribuir src / chamar play() (evita NotSupportedError)
-  const resolvedId = await resolveYoutubeVideoId(
-    track,
-    getStreamAbortSignal(),
-  )
+  const resolved = await resolveAudioStream(track, getStreamAbortSignal())
   if (!isPlayRequestCurrent(requestId)) return
 
-  if (!resolvedId && autoplay) {
+  if (!resolved?.videoId && autoplay) {
     // Clique manual: NUNCA handleNextTrack — recovery SC ou pausa na faixa
     if (manualSelection) {
       await usePlayerStore.getState().handleStreamLoadFailure()
@@ -386,6 +390,11 @@ async function startPlayback(
     return
   }
 
+  const resolvedSource =
+    resolved?.source === 'soundcloud' || resolved?.source === 'youtube'
+      ? resolved.source
+      : null
+
   // Streams externos via proxy CORS → permite EQ / Web Audio
   // Em restore (autoplay:false) ainda prepara a URL para o play seguinte
   const proxyUrl = buildStreamProxyUrl(trackStreamParams(track))
@@ -397,6 +406,7 @@ async function startPlayback(
     youtubeVideoId: null,
     isEqActive: false,
     isPlaying: autoplay,
+    lastStreamSource: resolvedSource,
   })
 }
 
@@ -426,6 +436,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   playRequestId: 0,
   manualSelection: false,
   streamRecoveryAttempted: false,
+  streamScForceTranscodeAttempted: false,
+  lastStreamSource: null,
   setEqActive: (active) => set({ isEqActive: active }),
   handleStreamLoadFailure: async () => {
     if (streamFailureInFlight) return
@@ -438,24 +450,94 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const requestId = state.playRequestId
       const trackId = track.id
 
-      // Seleção manual: 1 tentativa SoundCloud + bypassCache; sem nextTrack
+      // Seleção manual: recovery em etapas; sem nextTrack
       if (state.manualSelection) {
-        if (!state.streamRecoveryAttempted && !track.audioUrl) {
-          set({ streamRecoveryAttempted: true })
+        if (track.audioUrl) {
+          pauseUnavailableKeepTrack(track)
+          return
+        }
 
-          const resolvedId = await resolveYoutubeVideoId(track, {
+        const failedSource = state.lastStreamSource
+
+        // 1ª falha SC (score já >= 180): forceTranscode, NÃO excluir SoundCloud
+        if (
+          failedSource === 'soundcloud' &&
+          !state.streamScForceTranscodeAttempted
+        ) {
+          set({ streamScForceTranscodeAttempted: true })
+
+          const resolved = await resolveAudioStream(track, {
             signal: getStreamAbortSignal(),
             preferSource: 'soundcloud',
             bypassCache: true,
+            forceTranscode: true,
           })
 
           if (!isPlayRequestCurrent(requestId)) return
           if (get().currentTrack?.id !== trackId) return
 
-          if (resolvedId) {
+          if (resolved?.videoId) {
             const proxyUrl = buildStreamProxyUrl({
               ...trackStreamParams(track),
               preferSource: 'soundcloud',
+              bypassCache: true,
+              forceTranscode: true,
+            })
+            resetNativeAudioElement()
+            set({
+              localAudioUrl: proxyUrl,
+              youtubeVideoId: null,
+              isEqActive: false,
+              isPlaying: true,
+              progress: 0,
+              duration: 0,
+              lastStreamSource: 'soundcloud',
+            })
+            return
+          }
+          // Resolve forceTranscode falhou → cai no exclude abaixo
+        }
+
+        // 2ª falha SC (ou 1ª falha YT/desconhecida): excludeSource da fonte que falhou
+        if (!state.streamRecoveryAttempted) {
+          set({ streamRecoveryAttempted: true })
+
+          const recovery =
+            failedSource === 'soundcloud'
+              ? {
+                  preferSource: 'youtube' as const,
+                  excludeSource: 'soundcloud' as const,
+                  bypassCache: true,
+                }
+              : failedSource === 'youtube'
+                ? {
+                    preferSource: 'soundcloud' as const,
+                    excludeSource: 'youtube' as const,
+                    bypassCache: true,
+                  }
+                : {
+                    preferSource: 'youtube' as const,
+                    excludeSource: 'soundcloud' as const,
+                    bypassCache: true,
+                  }
+
+          const resolved = await resolveAudioStream(track, {
+            signal: getStreamAbortSignal(),
+            ...recovery,
+          })
+
+          if (!isPlayRequestCurrent(requestId)) return
+          if (get().currentTrack?.id !== trackId) return
+
+          if (resolved?.videoId) {
+            const nextSource =
+              resolved.source === 'soundcloud' || resolved.source === 'youtube'
+                ? resolved.source
+                : recovery.preferSource
+            const proxyUrl = buildStreamProxyUrl({
+              ...trackStreamParams(track),
+              preferSource: recovery.preferSource,
+              excludeSource: recovery.excludeSource,
               bypassCache: true,
             })
             resetNativeAudioElement()
@@ -466,6 +548,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
               isPlaying: true,
               progress: 0,
               duration: 0,
+              lastStreamSource: nextSource,
             })
             return
           }
@@ -617,7 +700,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
   setVideoMode: async (enabled) => {
     // Gesto do usuário (abrir/fechar equalizador de clipe / Fechar Vídeo)
-    resumeAudioContextSync()
+    unlockEngineOnPlayGesture()
 
     const state = get()
     if (enabled === state.isVideoMode) {
@@ -741,7 +824,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
   playTrack: async (track, newQueue, options) => {
     // Primeira linha: resume síncrono — não perde o token de gesto do browser
-    resumeAudioContextSync()
+    unlockEngineOnPlayGesture()
 
     const { currentTrack } = get()
     const skipHistory = suppressHistoryPush
@@ -781,6 +864,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       playRequestId: requestId,
       manualSelection: isManual,
       streamRecoveryAttempted: false,
+      streamScForceTranscodeAttempted: false,
+      lastStreamSource: null,
     }
 
     if (newQueue) {
@@ -882,6 +967,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       playRequestId: requestId,
       manualSelection: false,
       streamRecoveryAttempted: false,
+      streamScForceTranscodeAttempted: false,
+      lastStreamSource: null,
     })
 
     if (!isPlayRequestCurrent(requestId)) return
@@ -945,7 +1032,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
   togglePlay: () => {
     // Primeira linha: resume síncrono no gesto do usuário
-    resumeAudioContextSync()
+    unlockEngineOnPlayGesture()
     const prev = get()
     const nextPlaying = !prev.isPlaying
     set({ isPlaying: nextPlaying })
@@ -994,6 +1081,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       playRequestId: requestId,
       manualSelection: false,
       streamRecoveryAttempted: false,
+      streamScForceTranscodeAttempted: false,
+      lastStreamSource: null,
     })
   },
   setVolume: (value) => {
@@ -1143,7 +1232,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     pushToPlayHistory(currentTrack)
 
-    resumeAudioContextSync()
+    unlockEngineOnPlayGesture()
 
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
@@ -1169,6 +1258,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       // Avanço automático da fila — permite auto-skip em falhas seguintes
       manualSelection: false,
       streamRecoveryAttempted: false,
+      streamScForceTranscodeAttempted: false,
+      lastStreamSource: null,
     })
 
     if (!isPlayRequestCurrent(requestId)) return

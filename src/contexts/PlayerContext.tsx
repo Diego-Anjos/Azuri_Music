@@ -16,7 +16,7 @@ import {
   getExistingGraph,
   hasAudioUserGesture,
   tryResumeExistingAudioContext,
-  unlockAudioContext,
+  unlockAudioEngine,
   type AudioGraph,
 } from '../services/audioEngine'
 import {
@@ -316,8 +316,8 @@ export function PlayerProvider({
   const resumeAudioContext = useCallback(async () => {
     const audio = audioRef.current
     try {
-      // Lazy create + resume — só sob gesto (play / pointerdown / keydown)
-      const created = unlockAudioContext(audio)
+      // Síncrono: cria + dispara resume() sem await bloqueante
+      const created = unlockAudioEngine(audio)
       graphRef.current = created
       syncEqFlag(Boolean(created))
 
@@ -328,13 +328,9 @@ export function PlayerProvider({
       if (!active.gain || !Number.isFinite(active.gain.gain.value)) {
         if (active.gain) active.gain.gain.value = 1
       }
-
-      // Se ainda suspenso, aguarda o resume já disparado de forma sync
-      if (active.context.state === 'suspended') {
-        await active.context.resume()
-      }
+      // Não await resume() — play() do <audio> segue em paralelo
     } catch (error) {
-      console.warn('[Azuri] AudioContext.resume() falhou:', error)
+      console.warn('[Azuri] unlockAudioEngine falhou:', error)
       syncEqFlag(false)
     }
   }, [audioRef, syncEqFlag])
@@ -586,9 +582,9 @@ export function PlayerProvider({
           applyAudioPreferences(audio, latest.volume, latest.isMuted, false)
 
           try {
-            // Só cria/resume Web Audio se já houve gesto; senão <audio>.play() direto
+            // Unlock síncrono em paralelo — não await resume() antes do play()
             if (hasAudioUserGesture()) {
-              await unlockAudioContext(audio)
+              unlockAudioEngine(audio)
             }
             await audio.play()
           } catch (error) {
@@ -737,10 +733,7 @@ export function PlayerProvider({
         }
 
         applySettingsToGraph(graph, getAudioSettings())
-        if (graph.context.state === 'suspended' && hasAudioUserGesture()) {
-          // Só resume após gesto — nunca no boot/useEffect sem interação
-          void graph.context.resume().catch(() => undefined)
-        }
+        // Nunca resume() aqui — useEffect de stream não é gesto do usuário
         if (!cancelled) syncEqFlag(true)
       } catch (error) {
         console.warn('[Azuri EQ] falha ao sincronizar grafo:', error)

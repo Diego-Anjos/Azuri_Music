@@ -301,8 +301,12 @@ export type StreamProxyParams = {
   mode?: 'audio' | 'video'
   /** Prioriza fonte alternativa no backend (ex.: recovery SoundCloud). */
   preferSource?: 'youtube' | 'soundcloud'
+  /** Exclui fonte que já falhou (evita repetir SoundCloud HLS). */
+  excludeSource?: 'youtube' | 'soundcloud'
   /** Ignora cache de resolução no backend. */
   bypassCache?: boolean
+  /** Força pipe yt-dlp|ffmpeg→mp3 (1ª recovery SC). */
+  forceTranscode?: boolean
 }
 
 /** URL do proxy CORS no backend para Web Audio API. */
@@ -325,11 +329,24 @@ export function buildStreamProxyUrl(
   }
   search.set('mode', params.mode === 'video' ? 'video' : 'audio')
   search.set('quality', q)
-  if (params.preferSource === 'youtube' || params.preferSource === 'soundcloud') {
-    search.set('preferSource', params.preferSource)
+  const prefer =
+    params.preferSource === params.excludeSource
+      ? undefined
+      : params.preferSource
+  if (prefer === 'youtube' || prefer === 'soundcloud') {
+    search.set('preferSource', prefer)
   }
-  if (params.bypassCache) {
+  if (
+    params.excludeSource === 'youtube' ||
+    params.excludeSource === 'soundcloud'
+  ) {
+    search.set('excludeSource', params.excludeSource)
+  }
+  if (params.bypassCache || params.forceTranscode) {
     search.set('bypassCache', '1')
+  }
+  if (params.forceTranscode) {
+    search.set('forceTranscode', '1')
   }
   return `http://localhost:3001/api/stream?${search.toString()}`
 }

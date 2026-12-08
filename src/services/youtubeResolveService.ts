@@ -28,6 +28,7 @@ type CacheEntry = {
   videoId: string
   title?: string
   duration?: number
+  source?: string
   mode: 'audio'
   at: number
 }
@@ -77,12 +78,17 @@ function titleKeywordsPresent(expected: string, candidate: string): boolean {
     .split(/\s+/)
     .filter((t) => t.length >= 2)
   if (expectedTokens.length === 0) return true
-  const candidateNorm = normalizeMatchText(candidate)
+  // Só tokens inteiros — evita "ain"⊂"AinNunNice"
+  const candidateSet = new Set(
+    normalizeMatchText(candidate)
+      .split(/\s+/)
+      .filter((t) => t.length >= 2),
+  )
   const significant = expectedTokens.filter(
     (t) => t.length >= 3 || expectedTokens.length <= 2,
   )
   if (significant.length === 0) return true
-  const hits = significant.filter((t) => candidateNorm.includes(t))
+  const hits = significant.filter((t) => candidateSet.has(t))
   return hits.length >= Math.ceil(significant.length * 0.7)
 }
 
@@ -98,10 +104,41 @@ function artistCompatible(expectedArtist: string, haystack: string): boolean {
 function durationWithinTolerance(
   expectedSec: number,
   candidateSec: number | undefined,
+  toleranceSec = DURATION_TOLERANCE_SEC,
 ): boolean {
   if (!(expectedSec > 0)) return true
   if (!(candidateSec && candidateSec > 0)) return true
-  return Math.abs(candidateSec - expectedSec) <= DURATION_TOLERANCE_SEC
+  return Math.abs(candidateSec - expectedSec) <= toleranceSec
+}
+
+/**
+ * Backend já ranqueou alto (cypher/coletivo): aceita se título + duração (±15s)
+ * casam — sem exigir cada artista participante no título do upload.
+ */
+function isHighConfidenceBackendMatch(
+  track: YoutubeResolveTrack,
+  data: ResolveResponse,
+): boolean {
+  if (!(typeof data.score === 'number' && data.score >= 100)) return false
+  if (!data.videoId) return false
+
+  const expectedTitle = track.name ?? ''
+  if (data.title && hasUnrequestedVersionContext(data.title, expectedTitle)) {
+    return false
+  }
+  if (expectedTitle && data.title) {
+    if (!titleKeywordsPresent(expectedTitle, data.title)) return false
+  } else if (expectedTitle && !data.title) {
+    return false
+  }
+
+  const expectedSec =
+    track.duration_ms && track.duration_ms > 0
+      ? track.duration_ms / 1000
+      : 0
+  if (!durationWithinTolerance(expectedSec, data.duration, 15)) return false
+
+  return true
 }
 
 /**
@@ -197,7 +234,12 @@ function readCache(track: YoutubeResolveTrack): string | null {
 
 function writeCache(
   track: YoutubeResolveTrack,
-  data: { videoId: string; title?: string; duration?: number },
+  data: {
+    videoId: string
+    title?: string
+    duration?: number
+    source?: string
+  },
 ) {
   if (typeof localStorage === 'undefined') return
   try {
@@ -205,12 +247,35 @@ function writeCache(
       videoId: data.videoId,
       title: data.title,
       duration: data.duration,
+      source: data.source,
       mode: 'audio',
       at: Date.now(),
     }
     localStorage.setItem(cacheKey(track), JSON.stringify(entry))
   } catch {
     // ignore
+  }
+}
+
+function readCacheEntry(track: YoutubeResolveTrack): CacheEntry | null {
+  clearLegacyYoutubeCaches()
+  if (typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(cacheKey(track))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CacheEntry
+    if (!parsed?.videoId) return null
+    if (parsed.mode && parsed.mode !== 'audio') {
+      localStorage.removeItem(cacheKey(track))
+      return null
+    }
+    if (Date.now() - (parsed.at || 0) > AUDIO_CACHE_TTL_MS) {
+      localStorage.removeItem(cacheKey(track))
+      return null
+    }
+    return parsed
+  } catch {
+    return null
   }
 }
 
@@ -236,12 +301,24 @@ function isValidResolveMatch(
     if (!titleKeywordsPresent(expectedTitle, data.title)) return false
   }
 
-  if (data.title && expectedArtist) {
+  if (expectedArtist) {
+    const artistInResolvedTitle = data.title
+      ? artistCompatible(expectedArtist, data.title)
+      : false
+    // Sem canal no JSON de resolve — exige artista no título resolvido
+    // (títulos curtos nunca passam só por duração/homônimo).
+    const titleNorm = normalizeMatchText(expectedTitle)
+    const words = titleNorm.split(/\s+/).filter(Boolean)
+    const shortTitle = words.length <= 2 || titleNorm.length <= 10
+    if (shortTitle && !artistInResolvedTitle) {
+      return false
+    }
     if (
-      !artistCompatible(expectedArtist, data.title) &&
+      data.title &&
+      !artistInResolvedTitle &&
       !artistCompatible(expectedArtist, expectedTitle)
     ) {
-      if (!durationWithinTolerance(expectedSec, data.duration)) return false
+      return false
     }
   }
 
@@ -254,13 +331,27 @@ export type ResolveYoutubeOptions = {
   signal?: AbortSignal
   /** Prioriza SoundCloud / YouTube no backend. */
   preferSource?: 'youtube' | 'soundcloud'
+  /** Exclui fonte que já falhou (ex.: SoundCloud HLS sem áudio). */
+  excludeSource?: 'youtube' | 'soundcloud'
   /** Ignora cache local e backend. */
   bypassCache?: boolean
+  /** Força pipe yt-dlp|ffmpeg→mp3 (1ª recovery SC, sem excludeSource). */
+  forceTranscode?: boolean
+}
+
+export type ResolvedAudioMatch = {
+  videoId: string
+  title?: string
+  duration?: number
+  source?: 'youtube' | 'soundcloud' | string
 }
 
 function buildResolveSearchParams(
   track: YoutubeResolveTrack,
-  options?: Pick<ResolveYoutubeOptions, 'preferSource' | 'bypassCache'>,
+  options?: Pick<
+    ResolveYoutubeOptions,
+    'preferSource' | 'excludeSource' | 'bypassCache' | 'forceTranscode'
+  >,
 ): URLSearchParams {
   const artist = track.artists?.[0]?.name ?? ''
   const title = track.name ?? ''
@@ -275,14 +366,24 @@ function buildResolveSearchParams(
   }
   params.set('mode', 'audio')
   params.set('quality', quality)
-  if (
-    options?.preferSource === 'youtube' ||
-    options?.preferSource === 'soundcloud'
-  ) {
-    params.set('preferSource', options.preferSource)
+  const prefer =
+    options?.preferSource === options?.excludeSource
+      ? undefined
+      : options?.preferSource
+  if (prefer === 'youtube' || prefer === 'soundcloud') {
+    params.set('preferSource', prefer)
   }
-  if (options?.bypassCache) {
+  if (
+    options?.excludeSource === 'youtube' ||
+    options?.excludeSource === 'soundcloud'
+  ) {
+    params.set('excludeSource', options.excludeSource)
+  }
+  if (options?.bypassCache || options?.forceTranscode) {
     params.set('bypassCache', '1')
+  }
+  if (options?.forceTranscode) {
+    params.set('forceTranscode', '1')
   }
   return params
 }
@@ -307,21 +408,32 @@ function normalizeResolveOptions(
 }
 
 /**
- * Resolve videoId YouTube/SoundCloud para mode=audio (áudio oficial).
+ * Resolve match YouTube/SoundCloud (videoId + source) para mode=audio.
  * Cache local: azuri_stream_audio_${track.id}
  */
-export async function resolveYoutubeVideoId(
+export async function resolveAudioStream(
   track: YoutubeResolveTrack,
   signalOrOptions?: AbortSignal | ResolveYoutubeOptions,
-): Promise<string | null> {
+): Promise<ResolvedAudioMatch | null> {
   clearLegacyYoutubeCaches()
 
   const options = normalizeResolveOptions(signalOrOptions)
   if (options.bypassCache) {
     invalidateCache(track)
   } else {
-    const cached = readCache(track)
-    if (cached) return cached
+    const cached = readCacheEntry(track)
+    // Cache legado sem source: revalida no backend (priorização HTTP vs HLS)
+    if (cached?.videoId && cached.source) {
+      return {
+        videoId: cached.videoId,
+        title: cached.title,
+        duration: cached.duration,
+        source: cached.source,
+      }
+    }
+    if (cached?.videoId && !cached.source) {
+      invalidateCache(track)
+    }
   }
 
   const params = buildResolveSearchParams(track, options)
@@ -357,32 +469,64 @@ export async function resolveYoutubeVideoId(
     }
 
     if (!isValidResolveMatch(track, data)) {
-      // Recovery (preferSource/bypassCache): backend já validou extração — não rejeitar
-      if (!options.preferSource && !options.bypassCache) {
+      // Cypher/coletivo: score alto + título/duração → aceita sem todos os artistas
+      if (isHighConfidenceBackendMatch(track, data)) {
+        console.warn(
+          '[audio-resolve] Match de confiança (score>=100, título/duração) — aceitando sem exigir todos os artistas:',
+          data.title,
+          data.score,
+          data.source,
+        )
+      } else if (
+        !options.preferSource &&
+        !options.excludeSource &&
+        !options.bypassCache &&
+        !options.forceTranscode
+      ) {
+        // Recovery (preferSource/bypassCache/forceTranscode/excludeSource): backend já validou
         console.warn(
           '[audio-resolve] Candidato rejeitado por título/artista/duração:',
           data.title,
           data.duration,
         )
         return null
+      } else {
+        console.warn(
+          '[audio-resolve] Match frouxo no recovery — aceitando:',
+          data.title,
+          data.source,
+        )
       }
-      console.warn(
-        '[audio-resolve] Match frouxo no recovery — aceitando:',
-        data.title,
-        data.source,
-      )
     }
 
     writeCache(track, {
       videoId: data.videoId,
       title: data.title,
       duration: data.duration,
+      source: data.source,
     })
 
-    return data.videoId
+    return {
+      videoId: data.videoId,
+      title: data.title,
+      duration: data.duration,
+      source: data.source,
+    }
   } catch (error) {
     if ((error as { name?: string })?.name === 'AbortError') return null
     console.error('Erro ao resolver áudio no YouTube:', error)
     return null
   }
+}
+
+/**
+ * Resolve videoId YouTube/SoundCloud para mode=audio (áudio oficial).
+ * Cache local: azuri_stream_audio_${track.id}
+ */
+export async function resolveYoutubeVideoId(
+  track: YoutubeResolveTrack,
+  signalOrOptions?: AbortSignal | ResolveYoutubeOptions,
+): Promise<string | null> {
+  const match = await resolveAudioStream(track, signalOrOptions)
+  return match?.videoId ?? null
 }

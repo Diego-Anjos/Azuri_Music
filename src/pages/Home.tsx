@@ -407,16 +407,18 @@ export function Home() {
         seen.add(key)
         picked.push({ artistId, artistName: name, score: 0 })
       }
-      for (const seed of topArtists.slice(0, 4)) {
+      for (const seed of topArtists.slice(0, 6)) {
         push(seed.artistId, seed.artistName)
-        if (picked.length >= 3) break
+        if (picked.length >= 5) break
       }
-      for (const artist of followed.slice(0, 4)) {
-        if (picked.length >= 3) break
+      for (const artist of followed.slice(0, 6)) {
+        if (picked.length >= 5) break
         push(artist.id, artist.name)
       }
-      return picked.slice(0, 3)
+      return picked.slice(0, 5)
     })()
+
+    const SUGGESTED_LIMIT = 18
 
     if (seeds.length === 0) {
       return suggestedArtists
@@ -424,6 +426,7 @@ export function Home() {
         .map((artist) =>
           withOfficialImage({
             ...artist,
+            imageUrl: '',
             genreTag:
               artist.genreTag ||
               (favoriteGenres[0]
@@ -431,7 +434,7 @@ export function Home() {
                 : 'Artista'),
           }),
         )
-        .slice(0, 5)
+        .slice(0, SUGGESTED_LIMIT)
     }
 
     const buckets: SuggestedArtist[][] = seeds.map((seed) => {
@@ -441,7 +444,7 @@ export function Home() {
         catalogArtists,
         history: userHistory,
         favoriteGenres,
-        artistLimit: 6,
+        artistLimit: 8,
       })
       const bucket: SuggestedArtist[] = []
       for (const artist of similar.artists) {
@@ -449,36 +452,38 @@ export function Home() {
         bucket.push(
           withOfficialImage({
             ...artist,
+            imageUrl: '',
             genreTag:
               artist.genreTag ||
               `Semelhante a ${sanitizeArtistDisplayName(seed.artistName) || seed.artistName}`,
           }),
         )
-        if (bucket.length >= 2) break
+        if (bucket.length >= 6) break
       }
       return bucket
     })
 
     const ranked: SuggestedArtist[] = []
     const seen = new Set<string>()
-    for (let slot = 0; slot < 2; slot++) {
+    for (let slot = 0; slot < 6; slot++) {
       for (const bucket of buckets) {
         const candidate = bucket[slot]
         if (!candidate || seen.has(candidate.id)) continue
         seen.add(candidate.id)
         ranked.push(candidate)
-        if (ranked.length >= 5) break
+        if (ranked.length >= SUGGESTED_LIMIT) break
       }
-      if (ranked.length >= 5) break
+      if (ranked.length >= SUGGESTED_LIMIT) break
     }
 
     for (const artist of suggestedArtists) {
-      if (ranked.length >= 5) break
+      if (ranked.length >= SUGGESTED_LIMIT) break
       if (seen.has(artist.id) || isFollowed(artist)) continue
       seen.add(artist.id)
       ranked.push(
         withOfficialImage({
           ...artist,
+          imageUrl: '',
           genreTag:
             artist.genreTag ||
             (favoriteGenres[0]
@@ -488,7 +493,7 @@ export function Home() {
       )
     }
 
-    return ranked.slice(0, 5)
+    return ranked.slice(0, SUGGESTED_LIMIT)
   }, [
     topArtists,
     catalogTracks,
@@ -535,11 +540,13 @@ export function Home() {
             Atualizar
           </button>
         }
+        onRefreshArtists={handleRefresh}
       />
       <RightSidebar
         variant="rail"
         artists={affinitySuggested}
         newTracks={newTracks.slice(0, 6)}
+        onRefreshArtists={handleRefresh}
       />
     </div>
   )

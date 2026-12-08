@@ -70,6 +70,7 @@ interface MainContentProps {
   error: string | null
   userHandle?: string
   refreshControl?: ReactNode
+  onRefreshArtists?: () => void
 }
 
 const FILTERS: { id: HomeFilter; label: string }[] = [
@@ -199,6 +200,7 @@ export function MainContent({
   error,
   userHandle,
   refreshControl,
+  onRefreshArtists,
 }: MainContentProps) {
   const navigate = useNavigate()
   const playTrack = usePlayerStore((state) => state.playTrack)
@@ -900,6 +902,7 @@ export function MainContent({
           variant="stack"
           artists={suggestedArtists}
           newTracks={newTracks.slice(0, 6)}
+          onRefreshArtists={onRefreshArtists}
         />
       </div>
     </main>

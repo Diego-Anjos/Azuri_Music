@@ -1,11 +1,34 @@
 import 'dotenv/config'
-import { spawn } from 'node:child_process'
-import { dirname, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { spawn, spawnSync } from 'node:child_process'
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  readdirSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { config as loadDotenv } from 'dotenv'
 import cors from 'cors'
 import express from 'express'
+import ffmpegStaticImport from 'ffmpeg-static'
 import play from 'play-dl'
+
+/** Binário ffmpeg: ffmpeg-static primeiro; fallback para PATH. */
+function resolveFfmpegBinaryPath(): string {
+  const raw = ffmpegStaticImport as unknown
+  if (typeof raw === 'string' && raw.length > 0) return raw
+  if (raw && typeof raw === 'object' && 'default' in (raw as object)) {
+    const inner = (raw as { default: unknown }).default
+    if (typeof inner === 'string' && inner.length > 0) return inner
+  }
+  return 'ffmpeg'
+}
+const ffmpegPath = resolveFfmpegBinaryPath()
 import {
   buildProportionalSyncedLines,
   handleAiLyricsSync,
@@ -73,6 +96,97 @@ function serverLyricsLog(...args: unknown[]) {
 
 app.use(cors())
 app.use(express.json({ limit: '2mb' }))
+
+/** Pasta temporária do SO — yt-dlp nunca grava .part/.frag dentro do projeto. */
+const YT_DLP_TMP_DIR = tmpdir()
+
+function ytDlpIsolationArgs(): string[] {
+  return ['--no-part', '--paths', `temp:${YT_DLP_TMP_DIR}`]
+}
+
+function ytDlpSpawnOptions(): {
+  cwd: string
+  windowsHide: boolean
+  stdio: ['ignore', 'pipe', 'pipe']
+} {
+  return {
+    cwd: YT_DLP_TMP_DIR,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }
+}
+
+/**
+ * Anti-bot YouTube ("Sign in to confirm you’re not a bot"):
+ * após detectar, prioriza SoundCloud por 10 minutos —
+ * salvo excludeSource=soundcloud / preferSource=youtube (recovery).
+ */
+let youtubeBotBlockedUntil = 0
+
+function isYoutubeBotBlocked(): boolean {
+  return Date.now() < youtubeBotBlockedUntil
+}
+
+function markYoutubeBotBlocked(): void {
+  youtubeBotBlockedUntil = Date.now() + 10 * 60 * 1000
+  console.warn(
+    `[stream] YouTube anti-bot ativo até ${new Date(youtubeBotBlockedUntil).toISOString()} — priorizando SoundCloud`,
+  )
+}
+
+function isYoutubeBotBlockMessage(text: string): boolean {
+  return /not a bot|Sign in to confirm/i.test(text)
+}
+
+/** Recovery: cliente pediu YouTube (ou excluiu SC) → ignora trava temporária. */
+function shouldBypassYoutubeBotLock(opts?: {
+  preferSource?: 'youtube' | 'soundcloud'
+  excludeSource?: 'youtube' | 'soundcloud'
+}): boolean {
+  return (
+    opts?.excludeSource === 'soundcloud' || opts?.preferSource === 'youtube'
+  )
+}
+
+/** Pula candidatos YouTube só se a trava estiver ativa e NÃO for recovery. */
+function shouldSkipYoutubeDueToBotLock(opts?: {
+  preferSource?: 'youtube' | 'soundcloud'
+  excludeSource?: 'youtube' | 'soundcloud'
+  /** false = ranked sem SoundCloud válido → nunca pular YouTube. */
+  hasSoundCloudCandidate?: boolean
+}): boolean {
+  if (!isYoutubeBotBlocked()) return false
+  if (shouldBypassYoutubeBotLock(opts)) return false
+  // Sem candidatos SC na lista ranqueada: ignora youtubeBotBlockedUntil
+  if (opts?.hasSoundCloudCandidate === false) return false
+  return true
+}
+
+class YoutubeBotBlockError extends Error {
+  constructor(detail: string) {
+    super(`YouTube anti-bot: ${detail.slice(0, 200)}`)
+    this.name = 'YoutubeBotBlockError'
+  }
+}
+
+/**
+ * Args YouTube para yt-dlp: player_client + cookies opcionais (.env).
+ * YTDLP_COOKIES_FROM_BROWSER=chrome|edge|…  ou  YTDLP_COOKIES_FILE=caminho
+ */
+function ytDlpYoutubeExtraArgs(): string[] {
+  const args: string[] = [
+    '--extractor-args',
+    'youtube:player_client=default,-android_sdkless',
+  ]
+  const cookiesFile = (process.env.YTDLP_COOKIES_FILE || '').trim()
+  const cookiesBrowser = (process.env.YTDLP_COOKIES_FROM_BROWSER || '').trim()
+  if (cookiesFile) {
+    args.push('--cookies', cookiesFile)
+  } else if (cookiesBrowser) {
+    args.push('--cookies-from-browser', cookiesBrowser)
+  }
+  return args
+}
 
 const SC_HEADERS = {
   'User-Agent':
@@ -605,16 +719,150 @@ type StreamResolveInput = {
   mode: MediaResolveMode
   /** Prioriza candidatos desta fonte ao iterar fallbacks. */
   preferSource?: 'youtube' | 'soundcloud'
+  /** Exclui fonte já tentada (ex.: recovery após falha SoundCloud HLS). */
+  excludeSource?: 'youtube' | 'soundcloud'
   /** Ignora cache de resolução bem-sucedida. */
   bypassCache?: boolean
+  /** Força pipe yt-dlp|ffmpeg→mp3 (recovery SC / sem CDN direto). */
+  forceTranscode?: boolean
 }
 
 const STREAM_RESOLVE_CACHE_TTL_MS = 1000 * 60 * 45
+/** Cache compartilhado /api/stream/resolve → /api/stream (evita re-busca). */
+const STREAM_WINNER_CACHE_TTL_MS = 1000 * 60 * 10
+/** Score mínimo para considerar candidato "confiável" (adiar HLS só se houver outro). */
+const RELIABLE_STREAM_SCORE = 160
 const STREAM_AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
 const streamResolveCache = new Map<
   string,
   { at: number; value: ResolvedStream }
 >()
+
+type StreamWinnerCacheEntry = {
+  at: number
+  candidate: ResolvedStream
+  candidateUrl: string
+  source: 'youtube' | 'soundcloud'
+  title: string
+  isHls: boolean
+}
+
+const streamWinnerCache = new Map<string, StreamWinnerCacheEntry>()
+
+function rememberStreamWinner(
+  input: StreamResolveInput,
+  candidate: ResolvedStream,
+  isHls: boolean,
+): void {
+  const key = streamCacheKey(input)
+  const entry: StreamWinnerCacheEntry = {
+    at: Date.now(),
+    candidate,
+    candidateUrl: candidate.url,
+    source: candidate.source,
+    title: candidate.title,
+    isHls,
+  }
+  streamWinnerCache.set(key, entry)
+  streamResolveCache.set(key, { at: Date.now(), value: candidate })
+}
+
+function readStreamWinner(
+  input: StreamResolveInput,
+): StreamWinnerCacheEntry | null {
+  const key = streamCacheKey(input)
+  const entry = streamWinnerCache.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.at > STREAM_WINNER_CACHE_TTL_MS) {
+    streamWinnerCache.delete(key)
+    return null
+  }
+  return entry
+}
+
+function clearStreamWinner(input: StreamResolveInput): void {
+  const key = streamCacheKey(input)
+  streamWinnerCache.delete(key)
+  streamResolveCache.delete(key)
+}
+
+/** Outro candidato com score >= 160 ainda não falhou (ignora YT se anti-bot, salvo bypass). */
+function hasReliableAlternativeCandidate(
+  attempts: ResolvedStream[],
+  current: ResolvedStream,
+  settledKeys?: Set<string>,
+  botLockOpts?: {
+    preferSource?: 'youtube' | 'soundcloud'
+    excludeSource?: 'youtube' | 'soundcloud'
+    hasSoundCloudCandidate?: boolean
+  },
+): boolean {
+  const currentKey = normalizeStreamCandidateKey(current)
+  const hasSoundCloudCandidate =
+    botLockOpts?.hasSoundCloudCandidate ??
+    attempts.some((item) => item.source === 'soundcloud')
+  return attempts.some((item) => {
+    const key = normalizeStreamCandidateKey(item)
+    if (key === currentKey) return false
+    if (settledKeys?.has(key)) return false
+    if (!(item.score >= RELIABLE_STREAM_SCORE)) return false
+    if (
+      item.source === 'youtube' &&
+      shouldSkipYoutubeDueToBotLock({
+        ...botLockOpts,
+        hasSoundCloudCandidate,
+      })
+    ) {
+      return false
+    }
+    return true
+  })
+}
+
+/** SC forte ainda na fila — não aceitar HTTP fraco (<160) no lugar. */
+function hasStrongerSoundCloudCandidate(
+  attempts: ResolvedStream[],
+  current: ResolvedStream,
+  settledKeys?: Set<string>,
+): boolean {
+  return attempts.some((item) => {
+    const key = normalizeStreamCandidateKey(item)
+    if (settledKeys?.has(key)) return false
+    return (
+      item.source === 'soundcloud' &&
+      item.score >= RELIABLE_STREAM_SCORE &&
+      item.score > current.score
+    )
+  })
+}
+
+/**
+ * Adiar HLS só se houver alternativa confiável (score>=160) ainda pendente.
+ * Match SC forte sem rival → NÃO adiar (pipe imediato).
+ * Com ffmpegPath (ffmpeg-static), HLS nunca é rejeitado — só adiado.
+ */
+function shouldDeferHlsCandidate(
+  candidate: ResolvedStream,
+  attempts: ResolvedStream[],
+  settledKeys?: Set<string>,
+  botLockOpts?: {
+    preferSource?: 'youtube' | 'soundcloud'
+    excludeSource?: 'youtube' | 'soundcloud'
+    hasSoundCloudCandidate?: boolean
+    forceTranscode?: boolean
+  },
+): boolean {
+  // Recovery forceTranscode: SC deve tocar via pipe agora (não adiar)
+  if (botLockOpts?.forceTranscode && candidate.source === 'soundcloud') {
+    return false
+  }
+  return hasReliableAlternativeCandidate(
+    attempts,
+    candidate,
+    settledKeys,
+    botLockOpts,
+  )
+}
 
 /**
  * Contexto indesejado no mode=audio — NÃO inclui MV / official video / live
@@ -673,16 +921,67 @@ function parseStreamArtistParts(rawArtist: string): {
   return { primary, groupOrLast, parts: cleaned }
 }
 
-/** Título da faixa aparece completo no título do vídeo (ignora tags/MV). */
+/**
+ * Frase do título como tokens consecutivos (palavras inteiras).
+ * Evita "ain"⊂"AinNunNice" — só casa "it ain nun" em "... it ain nun ...".
+ */
+function titlePhraseAsWholeWords(
+  expectedTitle: string,
+  candidateTitle: string,
+): boolean {
+  const needle = streamTitleTokens(expectedTitle)
+  if (needle.length === 0) return false
+  const haystack = streamTitleTokens(candidateTitle)
+  if (needle.length > haystack.length) return false
+  for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+    let ok = true
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return true
+  }
+  return false
+}
+
+/** Título da faixa aparece completo no título do vídeo (palavras inteiras). */
 function titleFullyPresentInCandidate(
   expectedTitle: string,
   candidateTitle: string,
 ): boolean {
   const expected = normalizeStreamText(expectedTitle)
   if (!expected || expected.length < 2) return false
-  const candidate = normalizeStreamText(candidateTitle)
-  if (candidate.includes(expected)) return true
+  if (titlePhraseAsWholeWords(expectedTitle, candidateTitle)) return true
   return titleKeywordsPresent(expectedTitle, candidateTitle, 1)
+}
+
+/** react / reacts / reacting / reaction / reagindo no título ou canal. */
+const REACTION_STREAM_RE =
+  /\b(reacts?|reacting|reaction|reagindo)\b/i
+
+function textHasReactionMarker(value: string): boolean {
+  if (!value?.trim()) return false
+  return REACTION_STREAM_RE.test(value)
+}
+
+/**
+ * Tolerância estrita de duração (soft: false):
+ * ±25s, ou ±15% em faixas longas (quando 15% > 25s).
+ */
+function strictDurationToleranceSec(expectedDuration: number): number {
+  if (!(expectedDuration > 0)) return 25
+  return Math.max(25, expectedDuration * 0.15)
+}
+
+function durationWithinStrictTolerance(
+  candidateDuration: number,
+  expectedDuration: number,
+): boolean {
+  if (!(expectedDuration > 0) || !(candidateDuration > 0)) return true
+  const diff = Math.abs(candidateDuration - expectedDuration)
+  return diff <= strictDurationToleranceSec(expectedDuration)
 }
 
 function durationWithinSeconds(
@@ -859,6 +1158,84 @@ function normalizeStreamText(value: string): string {
     .trim()
 }
 
+/** Sufixo de canal/arquivo: "suwako archive" → "suwako". */
+const ARTIST_CATALOG_SUFFIX_RE =
+  /\s*(?:-\s*)?(archive|records|official|topic|tema)\s*$/i
+
+function stripArtistCatalogSuffix(artist: string): string {
+  const trimmed = artist.trim()
+  if (!trimmed) return ''
+  const stripped = trimmed.replace(ARTIST_CATALOG_SUFFIX_RE, '').trim()
+  return stripped || trimmed
+}
+
+/** Bases de busca: nome completo + sem sufixo archive/records/official/topic. */
+function artistSearchBases(artist: string): string[] {
+  const trimmed = artist.trim()
+  if (!trimmed) return []
+  const bases = [trimmed]
+  const stripped = stripArtistCatalogSuffix(trimmed)
+  if (stripped && stripped.toLowerCase() !== trimmed.toLowerCase()) {
+    bases.push(stripped)
+  }
+  return bases
+}
+
+/** Identidade de artista/canal: remove Topic/VEVO/Official/Archive, acentos e pontuação. */
+function normalizeArtistIdentity(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/\s*-\s*(topic|tema|archive|records|official)\s*$/i, '')
+    .replace(/\b(vevo|official|topic|tema|archive|records)\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Canal === artista ou "Artista - Topic" (após normalização). */
+function channelExactArtistMatch(
+  channel: string | undefined,
+  artist: string,
+): boolean {
+  if (!channel?.trim() || !artist?.trim()) return false
+  const channelRaw = channel.trim()
+  const artistRaw = artist.trim()
+  if (
+    channelRaw === artistRaw ||
+    channelRaw === `${artistRaw} - Topic` ||
+    channelRaw === `${artistRaw} - Tema`
+  ) {
+    return true
+  }
+  const ch = normalizeArtistIdentity(channelRaw)
+  const art = normalizeArtistIdentity(artistRaw)
+  return Boolean(ch && art && ch === art)
+}
+
+/** Algum artista creditado aparece no título ou no canal/uploader. */
+function anyCreditedArtistInCandidate(
+  expectedArtist: string,
+  candidateTitle: string,
+  candidateChannel: string | undefined,
+): boolean {
+  const parts = parseStreamArtistParts(expectedArtist)
+  const artists =
+    parts.parts.length > 0
+      ? parts.parts
+      : expectedArtist.trim()
+        ? [expectedArtist.trim()]
+        : []
+  for (const artist of artists) {
+    if (!artist) continue
+    if (isArtistMatch(artist, candidateTitle)) return true
+    if (candidateChannel && isArtistMatch(artist, candidateChannel)) return true
+    if (channelExactArtistMatch(candidateChannel, artist)) return true
+  }
+  return false
+}
+
 function streamTitleTokens(value: string): string[] {
   return normalizeStreamText(value)
     .split(/\s+/)
@@ -909,15 +1286,13 @@ function titleKeywordsPresent(
 ): boolean {
   const expectedTokens = streamTitleTokens(expectedTitle)
   if (expectedTokens.length === 0) return true
-  const candidateNorm = normalizeStreamText(candidateTitle)
+  // Só tokens inteiros — NUNCA substring ("ain" ⊄ "ainnunnice")
   const candidateSet = new Set(streamTitleTokens(candidateTitle))
   const significant = expectedTokens.filter(
     (token) => token.length >= 3 || expectedTokens.length <= 2,
   )
   if (significant.length === 0) return true
-  const hits = significant.filter(
-    (token) => candidateSet.has(token) || candidateNorm.includes(token),
-  )
+  const hits = significant.filter((token) => candidateSet.has(token))
   return hits.length >= Math.ceil(significant.length * ratio)
 }
 
@@ -965,7 +1340,8 @@ type StreamScoreResult = {
 
 /**
  * Pontua candidato YouTube/SoundCloud para mode=audio (áudio oficial).
- * soft=true: aceita independentes/SoundCloud (prod., repost, ±35s).
+ * soft=true: relaxa título/contexto (prod., repost); reação e duração
+ * (±25s / ±15%) continuam soft:false e descartam antes do score.
  */
 function evaluateStreamCandidate(
   candidate: StreamCandidate,
@@ -978,6 +1354,55 @@ function evaluateStreamCandidate(
     return {
       score: Number.NEGATIVE_INFINITY,
       discardReason: 'sem título ou URL',
+    }
+  }
+
+  // Reações: soft:false — descarte antes de pontuar (salvo se a faixa pedir reaction)
+  if (!textHasReactionMarker(expectedTitle)) {
+    const reactionHaystack = `${candidate.title} ${candidate.channel ?? ''}`
+    if (textHasReactionMarker(reactionHaystack)) {
+      return {
+        score: Number.NEGATIVE_INFINITY,
+        discardReason:
+          'vídeo de reação bloqueado (soft:false — react/reaction/reagindo)',
+      }
+    }
+  }
+
+  // Duração estrita: soft:false — ±25s (ou ±15% em faixas longas) para TODOS
+  if (
+    expectedDuration > 0 &&
+    !isEstimatedExpectedDuration(expectedDuration) &&
+    candidate.duration > 0 &&
+    !durationWithinStrictTolerance(candidate.duration, expectedDuration)
+  ) {
+    const diff = Math.abs(candidate.duration - expectedDuration)
+    const tol = strictDurationToleranceSec(expectedDuration)
+    return {
+      score: Number.NEGATIVE_INFINITY,
+      discardReason: `duração estrita fora (±${Math.round(tol)}s / ±15%): cand=${candidate.duration}s expected=${expectedDuration}s diff=${diff}s`,
+    }
+  }
+
+  // Falso positivo: sem artista no título/canal E título sem frase exata (tokens)
+  // — descarte soft:false ANTES de bônus de duração / Official Audio
+  if (expectedTitle.trim() || expectedArtist.trim()) {
+    const artistPresent = expectedArtist.trim()
+      ? anyCreditedArtistInCandidate(
+          expectedArtist,
+          candidate.title,
+          candidate.channel,
+        )
+      : false
+    const titlePhraseOk = expectedTitle.trim()
+      ? titlePhraseAsWholeWords(expectedTitle, candidate.title)
+      : false
+    if (!artistPresent && !titlePhraseOk) {
+      return {
+        score: Number.NEGATIVE_INFINITY,
+        discardReason:
+          'artista ausente no título/canal e título sem frase exata (palavras inteiras)',
+      }
     }
   }
 
@@ -1110,12 +1535,16 @@ function evaluateStreamCandidate(
 
   const artistParts = parseStreamArtistParts(expectedArtist)
   const primaryArtist = artistParts.primary || expectedArtist
-  const inTitle = primaryArtist
-    ? isArtistMatch(primaryArtist, candidate.title) ||
-      (artistParts.groupOrLast
-        ? isArtistMatch(artistParts.groupOrLast, candidate.title)
-        : false)
-    : false
+  const creditedArtists =
+    artistParts.parts.length > 0
+      ? artistParts.parts
+      : primaryArtist
+        ? [primaryArtist]
+        : []
+  const inTitle = creditedArtists.some(
+    (artist) =>
+      Boolean(artist) && isArtistMatch(artist, candidate.title),
+  )
   const topicChannelArtist =
     primaryArtist && candidate.channel && isTopicChannel(candidate.channel)
       ? isArtistMatch(
@@ -1124,44 +1553,64 @@ function evaluateStreamCandidate(
         )
       : false
   const inChannel =
-    primaryArtist && candidate.channel
-      ? isArtistMatch(primaryArtist, candidate.channel) ||
-        (artistParts.groupOrLast
-          ? isArtistMatch(artistParts.groupOrLast, candidate.channel)
-          : false) ||
-        topicChannelArtist
-      : false
+    Boolean(candidate.channel) &&
+    (creditedArtists.some((artist) =>
+      isArtistMatch(artist, candidate.channel as string),
+    ) ||
+      topicChannelArtist ||
+      channelExactArtistMatch(candidate.channel, primaryArtist))
   // Canal/uploader = artista: título pode omitir o nome (ex.: "Ghost Hunta Prod. X")
   const titleOkWithChannelArtist =
     Boolean(inChannel) &&
     Boolean(expectedTitle) &&
     titleKeywordsPresent(expectedTitle, candidate.title, soft ? 0.4 : 0.55)
-  // Repost/archive: artista+faixa no título completo contam como match de artista
+  // Artista: prioridade (+80) / penalidade (-40) — sem descarte absoluto
+  // quando título + duração (±25s) coincidem (contas coletivas SC/YT).
   const artistMatched =
-    inTitle || inChannel || identityInTitle || titleOkWithChannelArtist
+    Boolean(expectedArtist) &&
+    (anyCreditedArtistInCandidate(
+      expectedArtist,
+      candidate.title,
+      candidate.channel,
+    ) ||
+      identityInTitle)
 
   if (expectedArtist) {
-    if (!artistMatched) {
-      if (titleDurationRescue) {
-        // Título + duração batem — não exige os 5 co-artistas no vídeo
-        score += 12
-      } else {
-        // Evita "Official Audio" genérico de outro artista (ex.: BROKEASF - Automatic)
-        return {
-          score: Number.NEGATIVE_INFINITY,
-          discardReason:
-            'artista ausente no título/canal (sem identity artist+title no título)',
-        }
-      }
+    const titleMatched =
+      Boolean(expectedTitle) &&
+      (titleKeywordsPresent(expectedTitle, candidate.title, soft ? 0.4 : 0.55) ||
+        titleComplete ||
+        identityInTitle ||
+        titleOkWithChannelArtist)
+    const durationMatched =
+      expectedDuration > 0 &&
+      candidate.duration > 0 &&
+      durationWithinSeconds(candidate.duration, expectedDuration, 25)
+
+    if (artistMatched) {
+      // Prioridade alta quando o artista também aparece
+      score += 80
+      if (inTitle && inChannel) score += 10
+      else if (inChannel && titleOkWithChannelArtist) score += 6
+    } else if (titleMatched && durationMatched) {
+      // Título+duração ok, canal/uploader diferente — não descarta.
+      // Títulos longos exatos (3+ palavras) no SoundCloud: penalidade suave
+      // para uploads completos em canais secundários não caírem abaixo do minScore.
+      const expectedWords = streamTitleTokens(expectedTitle)
+      const candidateWordSet = new Set(streamTitleTokens(candidate.title))
+      const longExactTitle =
+        candidate.source === 'soundcloud' &&
+        expectedWords.length >= 3 &&
+        expectedWords.every((word) => candidateWordSet.has(word)) &&
+        durationWithinSeconds(candidate.duration, expectedDuration, 20)
+      score -= longExactTitle ? 15 : 50
+    } else if (titleMatched) {
+      // Título ok sem duração conhecida/próxima — penalidade leve
+      score -= 40
     } else {
-      score +=
-        inTitle && inChannel
-          ? 35
-          : inChannel && titleOkWithChannelArtist
-            ? 32
-            : identityInTitle && !inChannel
-              ? 28
-              : 25
+      // Sem keywords de título: já teria sido descartado acima;
+      // defesa extra se soft/uploader rescue passou sem artista.
+      score -= 40
     }
   }
 
@@ -1218,32 +1667,14 @@ function evaluateStreamCandidate(
     if (candDur <= 0) {
       score -= soft ? 4 : 8
     } else {
+      // Fora da tolerância estrita já foi descartado acima (soft:false).
+      // Aqui só pontua proximidade (±25s / ±15%).
       const diff = Math.abs(candDur - expectedDuration)
-      if (soft) {
-        // Independentes / SC: tolerância ±35s
-        if (diff <= 6) score += 45
-        else if (diff <= 15) score += 22
-        else if (diff <= 35) score += 8
-        else if (diff <= 50) score -= 12
-        else {
-          return {
-            score: Number.NEGATIVE_INFINITY,
-            discardReason: `duração soft fora (±50s): cand=${candDur}s expected=${expectedDuration}s diff=${diff}s`,
-          }
-        }
-      } else {
-        // Prioriza ±6s (evita intros cinematográficas de clipe)
-        if (diff <= 6) score += 45
-        else if (diff <= 10) score += 20
-        else if (diff <= 15) score += 6
-        else if (diff <= 25) score -= 30
-        else {
-          return {
-            score: Number.NEGATIVE_INFINITY,
-            discardReason: `duração estrita fora (±25s): cand=${candDur}s expected=${expectedDuration}s diff=${diff}s`,
-          }
-        }
-      }
+      const tol = strictDurationToleranceSec(expectedDuration)
+      if (diff <= 6) score += 45
+      else if (diff <= 10) score += 20
+      else if (diff <= 15) score += 6
+      else if (diff <= tol) score -= 30
     }
   }
 
@@ -1258,14 +1689,18 @@ function evaluateStreamCandidate(
 }
 
 function streamCacheKey(input: StreamResolveInput): string {
-  const artist = (input.artist ?? '').trim().toLowerCase()
-  const title = (input.title ?? input.query).trim().toLowerCase()
+  const artistParts = parseStreamArtistParts(input.artist ?? '')
+  const artistNorm = normalizeArtistIdentity(
+    artistParts.primary || input.artist || '',
+  )
+  const titleNorm = normalizeStreamText(input.title ?? input.query)
   const duration =
     input.expectedDuration && input.expectedDuration > 0
       ? Math.round(input.expectedDuration)
       : 0
   const mode = input.mode === 'video' ? 'video' : 'audio'
-  return `${STREAM_AUDIO_CACHE_PREFIX}${mode}::${artist}::${title}::${duration}`
+  // Inclui artista normalizado para evitar colisão entre faixas homônimas
+  return `${STREAM_AUDIO_CACHE_PREFIX}${mode}::${artistNorm}::${titleNorm}::${duration}`
 }
 
 function parseExpectedDuration(value: unknown): number {
@@ -1295,6 +1730,12 @@ function parsePreferSource(
   return undefined
 }
 
+function parseExcludeSource(
+  value: unknown,
+): 'youtube' | 'soundcloud' | undefined {
+  return parsePreferSource(value)
+}
+
 function parseBypassCache(value: unknown): boolean {
   if (typeof value === 'boolean') return value
   if (typeof value === 'number') return value !== 0
@@ -1319,14 +1760,24 @@ function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
 
   if (!query) return null
 
+  const preferSource = parsePreferSource(req.query.preferSource)
+  const excludeSource = parseExcludeSource(req.query.excludeSource)
+  // Evita preferir uma fonte que o cliente pediu para excluir
+  const safePrefer =
+    preferSource && preferSource === excludeSource ? undefined : preferSource
+
+  const forceTranscode = parseBypassCache(req.query.forceTranscode)
   return {
     query,
     title: title || undefined,
     artist: artist || undefined,
     expectedDuration: parseExpectedDuration(req.query.duration),
     mode: parseMediaResolveMode(req.query.mode),
-    preferSource: parsePreferSource(req.query.preferSource),
-    bypassCache: parseBypassCache(req.query.bypassCache),
+    preferSource: safePrefer,
+    excludeSource,
+    // forceTranscode implica revalidar (sem winner cache CDN/progressivo)
+    bypassCache: forceTranscode || parseBypassCache(req.query.bypassCache),
+    forceTranscode,
   }
 }
 
@@ -1363,18 +1814,45 @@ function dedupeResolvedStreams(ranked: ResolvedStream[]): ResolvedStream[] {
   return out
 }
 
-/** Dedupa + reordena os N melhores priorizando preferSource (ex.: soundcloud). */
+/**
+ * Dedupa + reordena os N melhores.
+ * - Anti-bot YouTube ativo: SoundCloud antes
+ *   (salvo excludeSource=soundcloud ou preferSource=youtube)
+ * - preferSource explícito: essa fonte primeiro
+ * - senão: YouTube (HTTP progressivo) antes de SoundCloud (muitas vezes só HLS)
+ * HLS pipe continua sendo adiado no loop de resolve/proxy.
+ */
 function orderStreamAttempts(
   ranked: ResolvedStream[],
   preferSource?: 'youtube' | 'soundcloud',
   limit = 4,
+  excludeSource?: 'youtube' | 'soundcloud',
 ): ResolvedStream[] {
-  const deduped = dedupeResolvedStreams(ranked)
+  const deduped = dedupeResolvedStreams(ranked).filter((item) =>
+    excludeSource ? item.source !== excludeSource : true,
+  )
   const top = deduped.slice(0, Math.max(1, limit))
-  if (!preferSource) return top
+
+  // Bloqueio anti-bot: SC primeiro — NÃO aplica em recovery YouTube
+  if (
+    shouldSkipYoutubeDueToBotLock({ preferSource, excludeSource })
+  ) {
+    return [
+      ...top.filter((item) => item.source === 'soundcloud'),
+      ...top.filter((item) => item.source !== 'soundcloud'),
+    ]
+  }
+
+  if (preferSource === 'soundcloud' || preferSource === 'youtube') {
+    return [
+      ...top.filter((item) => item.source === preferSource),
+      ...top.filter((item) => item.source !== preferSource),
+    ]
+  }
+  // Default: HTTP direto YouTube antes de SoundCloud HLS
   return [
-    ...top.filter((item) => item.source === preferSource),
-    ...top.filter((item) => item.source !== preferSource),
+    ...top.filter((item) => item.source === 'youtube'),
+    ...top.filter((item) => item.source !== 'youtube'),
   ]
 }
 
@@ -1436,13 +1914,11 @@ function searchYtDlpCandidates(
       '--flat-playlist',
       '--dump-json',
       '--no-warnings',
+      ...ytDlpIsolationArgs(),
       `${prefix}:${trimmed}`,
     ]
 
-    const child = spawn('python', args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const child = spawn('python', args, ytDlpSpawnOptions())
 
     let stdout = ''
     let stderr = ''
@@ -1623,6 +2099,15 @@ function toResolvedStream(
   }
 }
 
+type StreamDiscardNote = {
+  soft: boolean
+  title: string
+  duration: number
+  source: string
+  channel: string | null
+  reason: string
+}
+
 function rankStreamCandidates(
   candidates: StreamCandidate[],
   expectedTitle: string,
@@ -1630,6 +2115,7 @@ function rankStreamCandidates(
   expectedDuration: number,
   soft = false,
   logDiscards = false,
+  discardSink?: StreamDiscardNote[],
 ): ResolvedStream[] {
   const scored: ResolvedStream[] = []
   const durationKnown = !isEstimatedExpectedDuration(expectedDuration)
@@ -1650,30 +2136,32 @@ function rankStreamCandidates(
       soft,
     )
     if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) {
+      const note: StreamDiscardNote = {
+        soft,
+        title: candidate.title,
+        duration: candidate.duration,
+        source: candidate.source,
+        channel: candidate.channel ?? null,
+        reason: discardReason ?? 'score inválido',
+      }
+      discardSink?.push(note)
       if (logDiscards) {
-        console.log('[stream.debug]', {
-          event: 'discard',
-          soft,
-          title: candidate.title,
-          duration: candidate.duration,
-          source: candidate.source,
-          channel: candidate.channel ?? null,
-          reason: discardReason ?? 'score inválido',
-        })
+        console.log('[stream.debug]', { event: 'discard', ...note })
       }
       continue
     }
     if (score < minScore) {
+      const note: StreamDiscardNote = {
+        soft,
+        title: candidate.title,
+        duration: candidate.duration,
+        source: candidate.source,
+        channel: candidate.channel ?? null,
+        reason: `score ${score.toFixed(1)} < minScore ${minScore}`,
+      }
+      discardSink?.push(note)
       if (logDiscards) {
-        console.log('[stream.debug]', {
-          event: 'discard',
-          soft,
-          title: candidate.title,
-          duration: candidate.duration,
-          source: candidate.source,
-          channel: candidate.channel ?? null,
-          reason: `score ${score.toFixed(1)} < minScore ${minScore}`,
-        })
+        console.log('[stream.debug]', { event: 'discard', ...note })
       }
       continue
     }
@@ -1727,7 +2215,10 @@ async function collectStreamCandidates(
   primaryQuery: string
   expectedDuration: number
   ranked: ResolvedStream[]
+  rawCount: number
+  discardReasons: StreamDiscardNote[]
 }> {
+  const discardReasons: StreamDiscardNote[] = []
   const expectedTitle = (input.title ?? input.query).trim()
   const expectedArtist = (input.artist ?? '').trim()
   const expectedDuration =
@@ -1758,6 +2249,9 @@ async function collectStreamCandidates(
       ? `${primaryArtist} ${cleanTitle}`
       : cleanTitle || input.query.trim()
 
+  const primaryArtistBases = artistSearchBases(primaryArtist)
+  const groupArtistBases = artistSearchBases(groupOrLastArtist)
+
   // Queries limpas: artista principal / grupo / título (+ official audio só se NÃO for karaoke/instrumental)
   // (sem hífens colados que o YouTube interpreta como negação)
   const wantsAlternateVersion = requestedVersionTerms.length > 0
@@ -1765,11 +2259,34 @@ async function collectStreamCandidates(
     primaryArtist && cleanTitle
       ? `${primaryArtist} ${cleanTitle}`
       : null,
+    // "suwako archive" → também "suwako psycho audio"
+    ...primaryArtistBases
+      .filter((base) => base.toLowerCase() !== primaryArtist.toLowerCase())
+      .flatMap((base) =>
+        cleanTitle
+          ? [
+              `${base} ${cleanTitle}`,
+              `${base} ${cleanTitle} audio`,
+              !wantsAlternateVersion
+                ? `${base} ${cleanTitle} Official Audio`
+                : null,
+            ]
+          : [],
+      ),
     groupOrLastArtist &&
     cleanTitle &&
     groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
       ? `${groupOrLastArtist} ${cleanTitle}`
       : null,
+    ...groupArtistBases
+      .filter(
+        (base) =>
+          base.toLowerCase() !== primaryArtist.toLowerCase() &&
+          base.toLowerCase() !== groupOrLastArtist.toLowerCase(),
+      )
+      .flatMap((base) =>
+        cleanTitle ? [`${base} ${cleanTitle}`, `${base} ${cleanTitle} audio`] : [],
+      ),
     // Faixa já karaoke/instrumental: busca a versão pedida, não "official audio" cantado
     wantsAlternateVersion && cleanTitle
       ? `${cleanTitle} ${requestedVersionTerms[0]}`
@@ -1784,7 +2301,7 @@ async function collectStreamCandidates(
       ? `${primaryArtist} ${cleanTitle} Official Audio`
       : null,
     !wantsAlternateVersion && primaryArtist && cleanTitle
-      ? `"${primaryArtist}" "${cleanTitle}" "Provided to YouTube"`
+      ? `${primaryArtist} ${cleanTitle} Provided to YouTube`
       : null,
     primaryArtist && cleanTitle
       ? `${primaryArtist} ${cleanTitle} Audio`
@@ -1841,7 +2358,7 @@ async function collectStreamCandidates(
   const runYtDlpFallback = async (reason: string) => {
     const ytDlpJobs: Array<Promise<StreamCandidate[]>> = []
     if (cleanTitle) {
-      // Paralelo: ytsearch6 | ytsearch5 Topic | scsearch6 (+ grupo / versão)
+      // Paralelo: ytsearch6 | ytsearch5 Topic | scsearch6 (sem aspas rígidas)
       if (primaryArtist) {
         ytDlpJobs.push(
           searchYtDlpCandidates(
@@ -1860,6 +2377,19 @@ async function collectStreamCandidates(
             6,
           ),
         )
+        const stripped = stripArtistCatalogSuffix(primaryArtist)
+        if (
+          stripped &&
+          stripped.toLowerCase() !== primaryArtist.toLowerCase()
+        ) {
+          ytDlpJobs.push(
+            searchYtDlpCandidates(
+              `${stripped} ${cleanTitle} audio`,
+              'youtube',
+              6,
+            ),
+          )
+        }
       }
       if (
         groupOrLastArtist &&
@@ -1938,23 +2468,51 @@ async function collectStreamCandidates(
 
   const primaryYtDlpSearch = (async () => {
     if (!primaryArtist || !cleanTitle) return
-    const [ytBatch, scBatch, topicBatch] = await Promise.all([
-      searchYtDlpCandidates(`${primaryArtist} ${cleanTitle}`, 'youtube', 6),
-      searchYtDlpCandidates(`${primaryArtist} ${cleanTitle}`, 'soundcloud', 6),
+    const strippedPrimary = stripArtistCatalogSuffix(primaryArtist)
+    const ytDlpPrimaryJobs: Array<Promise<StreamCandidate[]>> = [
+      searchYtDlpCandidates(
+        `${primaryArtist} ${cleanTitle}`,
+        'youtube',
+        6,
+      ),
       searchYtDlpCandidates(
         `${primaryArtist} - Topic ${cleanTitle}`,
         'youtube',
         5,
       ),
-    ])
+      searchYtDlpCandidates(
+        `${primaryArtist} ${cleanTitle}`,
+        'soundcloud',
+        6,
+      ),
+    ]
+    // Contas "archive/records/official/topic": busca também o nome base
+    if (
+      strippedPrimary &&
+      strippedPrimary.toLowerCase() !== primaryArtist.toLowerCase()
+    ) {
+      ytDlpPrimaryJobs.push(
+        searchYtDlpCandidates(
+          `${strippedPrimary} ${cleanTitle} audio`,
+          'youtube',
+          6,
+        ),
+        searchYtDlpCandidates(
+          `${strippedPrimary} ${cleanTitle}`,
+          'soundcloud',
+          6,
+        ),
+      )
+    }
+    const batches = await Promise.all(ytDlpPrimaryJobs)
     ytDlpRan = true
-    ytDlpYoutubeCount += ytBatch.length + topicBatch.length
-    ytDlpSoundCloudCount += scBatch.length
-    pushUniqueCandidates(candidates, seenIds, [
-      ...ytBatch,
-      ...topicBatch,
-      ...scBatch,
-    ])
+    for (const batch of batches) {
+      for (const item of batch) {
+        if (item.source === 'youtube') ytDlpYoutubeCount += 1
+        else ytDlpSoundCloudCount += 1
+      }
+      pushUniqueCandidates(candidates, seenIds, batch)
+    }
   })()
 
   await Promise.all([playDlSearch, primaryYtDlpSearch])
@@ -2002,6 +2560,7 @@ async function collectStreamCandidates(
     expectedDuration,
     false,
     true,
+    discardReasons,
   )
 
   // Segunda passagem flexível — independentes / prod. / ±35s / reposts
@@ -2016,6 +2575,7 @@ async function collectStreamCandidates(
       expectedDuration,
       true,
       true,
+      discardReasons,
     )
   }
 
@@ -2037,6 +2597,7 @@ async function collectStreamCandidates(
       expectedDuration,
       false,
       true,
+      discardReasons,
     )
     if (ranked.length === 0 && candidates.length > 0) {
       ranked = rankStreamCandidates(
@@ -2046,6 +2607,7 @@ async function collectStreamCandidates(
         expectedDuration,
         true,
         true,
+        discardReasons,
       )
     }
   }
@@ -2084,6 +2646,7 @@ async function collectStreamCandidates(
       expectedDuration,
       false,
       true,
+      discardReasons,
     )
     if (ranked.length === 0 && candidates.length > 0) {
       ranked = rankStreamCandidates(
@@ -2093,6 +2656,7 @@ async function collectStreamCandidates(
         expectedDuration,
         true,
         true,
+        discardReasons,
       )
     }
 
@@ -2124,40 +2688,92 @@ async function collectStreamCandidates(
     })),
   })
 
-  return { primaryQuery, expectedDuration, ranked }
+  return {
+    primaryQuery,
+    expectedDuration,
+    ranked,
+    rawCount: candidates.length,
+    discardReasons,
+  }
 }
 
 async function resolveStreamResult(
   input: StreamResolveInput,
   quality: StreamQuality = 'high',
 ): Promise<ResolvedStream | null> {
-  const cacheKey = streamCacheKey(input)
   if (input.bypassCache) {
-    streamResolveCache.delete(cacheKey)
+    clearStreamWinner(input)
   } else {
+    const winner = readStreamWinner(input)
+    if (winner) return winner.candidate
+    const cacheKey = streamCacheKey(input)
     const cached = streamResolveCache.get(cacheKey)
     if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
       return cached.value
     }
   }
 
-  const { primaryQuery, expectedDuration, ranked } =
+  const { primaryQuery, expectedDuration, ranked, rawCount, discardReasons } =
     await collectStreamCandidates(input)
 
   if (ranked.length === 0) {
+    const reasonCounts = new Map<string, number>()
+    for (const note of discardReasons) {
+      reasonCounts.set(note.reason, (reasonCounts.get(note.reason) ?? 0) + 1)
+    }
+    console.warn('[stream.resolve] 404', {
+      query: primaryQuery,
+      rawCount,
+      discardReasons: [...reasonCounts.entries()].map(([reason, count]) => ({
+        reason,
+        count,
+      })),
+      samples: discardReasons.slice(0, 12).map((n) => ({
+        title: n.title,
+        duration: n.duration,
+        source: n.source,
+        reason: n.reason,
+      })),
+    })
     console.warn(
-      `[stream] Nenhum candidato válido para "${primaryQuery}" (duration=${expectedDuration || 'n/a'})`,
+      `[stream] Nenhum candidato válido para "${primaryQuery}" (duration=${expectedDuration || 'n/a'}, raw=${rawCount})`,
     )
     return null
   }
 
-  // Não parar no top[0]: testa extração nos 4 melhores deduplicados
-  const attempts = orderStreamAttempts(ranked, input.preferSource, 4)
+  // HTTP confiável primeiro; HLS forte só adiado se houver rival score>=160
+  const hasSoundCloudCandidate = ranked.some(
+    (item) => item.source === 'soundcloud',
+  )
+  const attempts = orderStreamAttempts(
+    ranked,
+    input.preferSource,
+    4,
+    input.excludeSource,
+  )
+  const deferredHls: ResolvedStream[] = []
+  const settledKeys = new Set<string>()
+
   for (const candidate of attempts) {
     const attemptSource = candidate.source
     const attemptUrl = candidate.url
     const attemptTitle = candidate.title
     const attemptScore = candidate.score
+    const attemptKey = normalizeStreamCandidateKey(candidate)
+    if (
+      attemptSource === 'youtube' &&
+      shouldSkipYoutubeDueToBotLock({
+        preferSource: input.preferSource,
+        excludeSource: input.excludeSource,
+        hasSoundCloudCandidate,
+      })
+    ) {
+      console.warn(
+        `[stream] Resolve pulando YouTube (anti-bot) → "${attemptTitle}"`,
+      )
+      settledKeys.add(attemptKey)
+      continue
+    }
     try {
       console.log(
         `[stream] Resolve tentando score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
@@ -2167,24 +2783,69 @@ async function resolveStreamResult(
         quality,
         attemptSource,
       )
-      // HLS pipe ainda é tocável via /api/stream — aceita o candidato
-      if (resolved.kind === 'url' && !resolved.url?.trim()) {
+      if (resolved.kind === 'pipe') {
+        // ffmpegPath (ffmpeg-static) disponível → HLS SoundCloud é aprovado
+        if (
+          shouldDeferHlsCandidate(candidate, attempts, settledKeys, {
+            preferSource: input.preferSource,
+            excludeSource: input.excludeSource,
+            hasSoundCloudCandidate,
+            forceTranscode: input.forceTranscode,
+          })
+        ) {
+          console.warn(
+            `[stream] Resolve HLS adiado (${attemptSource} score=${attemptScore.toFixed(1)}) — há rival score>=${RELIABLE_STREAM_SCORE} → "${attemptTitle}"`,
+          )
+          deferredHls.push(candidate)
+          settledKeys.add(attemptKey)
+          continue
+        }
+        // Match SC forte sem rival confiável — vencedor imediato (pipe no /api/stream)
+        rememberStreamWinner(input, candidate, true)
+        console.log(
+          `[stream] Match HLS imediato score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
+        )
+        return candidate
+      }
+      if (!resolved.url?.trim()) {
         console.warn(
           `[stream] Resolve URL vazia (${attemptSource}) — próximo candidato`,
         )
+        settledKeys.add(attemptKey)
         continue
       }
-      streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
+      // Não trocar match SC forte por HTTP fraco (<160)
+      if (
+        attemptScore < RELIABLE_STREAM_SCORE &&
+        hasStrongerSoundCloudCandidate(attempts, candidate, settledKeys)
+      ) {
+        console.warn(
+          `[stream] Resolve HTTP fraco score=${attemptScore.toFixed(1)} — priorizando SC forte → "${attemptTitle}"`,
+        )
+        settledKeys.add(attemptKey)
+        continue
+      }
+      rememberStreamWinner(input, candidate, false)
       console.log(
         `[stream] Match score=${attemptScore.toFixed(1)} source=${attemptSource} dur=${candidate.duration}s → "${attemptTitle}"`,
       )
       return candidate
     } catch (error) {
+      settledKeys.add(attemptKey)
       console.warn(
         `[stream] Resolve candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
       )
     }
+  }
+
+  // Último recurso: candidato HLS adiado (tocável via /api/stream + ffmpeg→mp3)
+  for (const candidate of deferredHls) {
+    rememberStreamWinner(input, candidate, true)
+    console.log(
+      `[stream] Match HLS (último recurso) score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
+    )
+    return candidate
   }
 
   console.warn(
@@ -2201,21 +2862,23 @@ async function resolvePlayableStream(
   input: StreamResolveInput,
   quality: StreamQuality,
 ): Promise<{ resolved: ResolvedStream; directUrl: string } | null> {
-  const cacheKey = streamCacheKey(input)
   if (input.bypassCache) {
-    streamResolveCache.delete(cacheKey)
+    clearStreamWinner(input)
   } else {
-    const cached = streamResolveCache.get(cacheKey)
-    if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
+    const winner = readStreamWinner(input)
+    if (winner && !winner.isHls) {
       try {
-        const directUrl = await resolveDirectAudioUrl(cached.value.url, quality)
-        return { resolved: cached.value, directUrl }
+        const directUrl = await resolveDirectAudioUrl(
+          winner.candidateUrl,
+          quality,
+        )
+        return { resolved: winner.candidate, directUrl }
       } catch (error) {
         console.warn(
-          `[stream] Cache inválido (${cached.value.source}) — tentando outros candidatos:`,
+          `[stream] Winner cache inválido (${winner.source}) — re-resolvendo:`,
           error instanceof Error ? error.message : error,
         )
-        streamResolveCache.delete(cacheKey)
+        clearStreamWinner(input)
       }
     }
   }
@@ -2226,7 +2889,12 @@ async function resolvePlayableStream(
     return null
   }
 
-  const attempts = orderStreamAttempts(ranked, input.preferSource, 4)
+  const attempts = orderStreamAttempts(
+    ranked,
+    input.preferSource,
+    4,
+    input.excludeSource,
+  )
   for (const candidate of attempts) {
     const attemptSource = candidate.source
     const attemptUrl = candidate.url
@@ -2254,7 +2922,13 @@ async function resolvePlayableStream(
         )
         continue
       }
-      streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
+      if (
+        attemptScore < RELIABLE_STREAM_SCORE &&
+        hasStrongerSoundCloudCandidate(attempts, candidate)
+      ) {
+        continue
+      }
+      rememberStreamWinner(input, candidate, false)
       return { resolved: candidate, directUrl: resolved.url }
     } catch (error) {
       console.warn(
@@ -2281,7 +2955,6 @@ async function resolveAndProxyPlayableStream(
   quality: StreamQuality,
 ): Promise<boolean> {
   const cacheKey = streamCacheKey(input)
-  const cached = streamResolveCache.get(cacheKey)
 
   const tryProxyCandidate = async (
     candidate: ResolvedStream,
@@ -2314,10 +2987,27 @@ async function resolveAndProxyPlayableStream(
         } else {
           await proxyAudioFromUrl(req, res, resolved.url)
         }
-        streamResolveCache.set(cacheKey, { at: Date.now(), value: candidate })
+        rememberStreamWinner(input, candidate, resolved.kind === 'pipe')
         return 'ok'
       } catch (proxyError) {
         if (isUpstreamForbiddenError(proxyError) && !res.headersSent) {
+          // YouTube: URL assinada do googlevideo expirou/403 → pipe direto yt-dlp
+          if (attemptSource === 'youtube') {
+            try {
+              console.warn(
+                `[stream] Upstream 403 (youtube) — pipe direto yt-dlp → "${attemptTitle}"`,
+              )
+              await proxyYoutubeAudioViaYtDlp(req, res, attemptUrl)
+              rememberStreamWinner(input, candidate, false)
+              return 'ok'
+            } catch (pipeError) {
+              console.warn(
+                `[stream] Pipe yt-dlp YouTube falhou:`,
+                pipeError instanceof Error ? pipeError.message : pipeError,
+              )
+              return 'forbidden'
+            }
+          }
           console.warn(
             `[stream] Upstream 403 (${attemptSource}) — fallback imediato para próximo candidato`,
           )
@@ -2334,19 +3024,32 @@ async function resolveAndProxyPlayableStream(
     }
   }
 
-  if (
-    !input.bypassCache &&
-    cached &&
-    Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS
-  ) {
-    const cachedResult = await tryProxyCandidate(cached.value)
-    if (cachedResult === 'ok') return true
-    if (cachedResult === 'forbidden' || cachedResult === 'failed') {
-      streamResolveCache.delete(cacheKey)
-      if (res.headersSent) return false
+  if (input.bypassCache) {
+    clearStreamWinner(input)
+  } else {
+    // Reusa vencedor de /api/stream/resolve — sem play-dl / ytsearch / scsearch
+    const winner = readStreamWinner(input)
+    if (winner) {
+      console.log(
+        `[stream] Reusando vencedor do resolve (${winner.source} hls=${winner.isHls}) → "${winner.title}"`,
+      )
+      const cachedResult = await tryProxyCandidate(winner.candidate)
+      if (cachedResult === 'ok') return true
+      if (cachedResult === 'forbidden' || cachedResult === 'failed') {
+        clearStreamWinner(input)
+        if (res.headersSent) return false
+      }
+    } else {
+      const legacy = streamResolveCache.get(cacheKey)
+      if (legacy && Date.now() - legacy.at < STREAM_RESOLVE_CACHE_TTL_MS) {
+        const cachedResult = await tryProxyCandidate(legacy.value)
+        if (cachedResult === 'ok') return true
+        if (cachedResult === 'forbidden' || cachedResult === 'failed') {
+          clearStreamWinner(input)
+          if (res.headersSent) return false
+        }
+      }
     }
-  } else if (input.bypassCache) {
-    streamResolveCache.delete(cacheKey)
   }
 
   const { primaryQuery, ranked } = await collectStreamCandidates(input)
@@ -2355,11 +3058,37 @@ async function resolveAndProxyPlayableStream(
     return false
   }
 
-  const attempts = orderStreamAttempts(ranked, input.preferSource, 4)
+  const hasSoundCloudCandidate = ranked.some(
+    (item) => item.source === 'soundcloud',
+  )
+  const attempts = orderStreamAttempts(
+    ranked,
+    input.preferSource,
+    4,
+    input.excludeSource,
+  )
+  const deferredHls: ResolvedStream[] = []
+  const settledKeys = new Set<string>()
+
   for (let i = 0; i < attempts.length; i += 1) {
     if (res.headersSent) return false
     // Snapshot imutável por iteração (sem compartilhar refs mutáveis)
     const attempt = { ...attempts[i]! }
+    const attemptKey = normalizeStreamCandidateKey(attempt)
+    if (
+      attempt.source === 'youtube' &&
+      shouldSkipYoutubeDueToBotLock({
+        preferSource: input.preferSource,
+        excludeSource: input.excludeSource,
+        hasSoundCloudCandidate,
+      })
+    ) {
+      console.warn(
+        `[stream] Proxy pulando YouTube (anti-bot) → "${attempt.title}"`,
+      )
+      settledKeys.add(attemptKey)
+      continue
+    }
     if (
       attempt.source === 'soundcloud' &&
       attempt.duration > 0 &&
@@ -2368,8 +3097,95 @@ async function resolveAndProxyPlayableStream(
       console.warn(
         `[stream] Ignorando SoundCloud preview/DRM (${attempt.duration}s) → "${attempt.title}"`,
       )
+      settledKeys.add(attemptKey)
       continue
     }
+
+    try {
+      const probed = await resolveDirectAudioSource(
+        attempt.url,
+        quality,
+        attempt.source,
+      )
+      if (probed.kind === 'pipe') {
+        if (
+          shouldDeferHlsCandidate(attempt, attempts, settledKeys, {
+            preferSource: input.preferSource,
+            excludeSource: input.excludeSource,
+            hasSoundCloudCandidate,
+            forceTranscode: input.forceTranscode,
+          })
+        ) {
+          console.warn(
+            `[stream] Proxy HLS adiado (${attempt.source} score=${attempt.score.toFixed(1)}) — há rival score>=${RELIABLE_STREAM_SCORE} → "${attempt.title}"`,
+          )
+          deferredHls.push(attempt)
+          settledKeys.add(attemptKey)
+          continue
+        }
+        // SC forte sem rival: pipe yt-dlp|ffmpeg imediato
+        console.log(
+          `[stream] Proxy HLS imediato score=${attempt.score.toFixed(1)} source=${attempt.source} → "${attempt.title}"`,
+        )
+        const pipeResult = await tryProxyCandidate(attempt)
+        if (pipeResult === 'ok') return true
+        settledKeys.add(attemptKey)
+        continue
+      }
+      // Não aceitar HTTP fraco se existe SC forte na fila
+      if (
+        attempt.score < RELIABLE_STREAM_SCORE &&
+        hasStrongerSoundCloudCandidate(attempts, attempt, settledKeys)
+      ) {
+        console.warn(
+          `[stream] Proxy HTTP fraco score=${attempt.score.toFixed(1)} — priorizando SC forte → "${attempt.title}"`,
+        )
+        settledKeys.add(attemptKey)
+        continue
+      }
+      try {
+        await proxyAudioFromUrl(req, res, probed.url)
+        rememberStreamWinner(input, attempt, false)
+        return true
+      } catch (proxyError) {
+        if (isUpstreamForbiddenError(proxyError) && !res.headersSent) {
+          if (attempt.source === 'youtube') {
+            try {
+              console.warn(
+                `[stream] Upstream 403 (youtube) — pipe direto yt-dlp → "${attempt.title}"`,
+              )
+              await proxyYoutubeAudioViaYtDlp(req, res, attempt.url)
+              rememberStreamWinner(input, attempt, false)
+              return true
+            } catch (pipeError) {
+              console.warn(
+                `[stream] Pipe yt-dlp YouTube falhou:`,
+                pipeError instanceof Error ? pipeError.message : pipeError,
+              )
+              settledKeys.add(attemptKey)
+              continue
+            }
+          }
+          console.warn(
+            `[stream] Upstream 403 (${attempt.source}) — próximo candidato direto`,
+          )
+          settledKeys.add(attemptKey)
+          continue
+        }
+        throw proxyError
+      }
+    } catch (error) {
+      settledKeys.add(attemptKey)
+      console.warn(
+        `[stream] Candidato direto falhou (${attempt.source}):`,
+        error instanceof Error ? error.message : error,
+      )
+    }
+  }
+
+  // Último recurso: pipe HLS→MP3 (ffmpeg). Falha rápida se ffmpeg ausente.
+  for (const attempt of deferredHls) {
+    if (res.headersSent) return false
     const result = await tryProxyCandidate(attempt)
     if (result === 'ok') return true
   }
@@ -2384,12 +3200,6 @@ async function resolveAndProxyPlayableStream(
 async function resolveYoutubeResult(query: string) {
   return resolveStreamResult({ query, mode: 'audio' })
 }
-
-/** Clientes YT amigáveis ao proxy (android + web_safari + web). */
-const YT_DLP_PLAYER_CLIENT_ARGS = [
-  '--extractor-args',
-  'youtube:player_client=android,web_safari,web',
-] as const
 
 function isUpstreamForbiddenError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
@@ -2435,6 +3245,7 @@ function runYtDlpGetAudioUrl(
   options?: { timeoutMs?: number },
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    const isYoutube = isYoutubeMediaUrl(mediaUrl)
     const args = [
       '-m',
       'yt_dlp',
@@ -2443,15 +3254,12 @@ function runYtDlpGetAudioUrl(
       '-g',
       '--no-playlist',
       '--no-warnings',
-      // YouTube: android+web evita cipher/formatos quebrados do cliente web puro
-      ...(isYoutubeMediaUrl(mediaUrl) ? YT_DLP_PLAYER_CLIENT_ARGS : []),
+      ...ytDlpIsolationArgs(),
+      ...(isYoutube ? ytDlpYoutubeExtraArgs() : []),
       mediaUrl,
     ]
 
-    const child = spawn('python', args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const child = spawn('python', args, ytDlpSpawnOptions())
 
     let stdout = ''
     let stderr = ''
@@ -2494,6 +3302,13 @@ function runYtDlpGetAudioUrl(
     })
     child.on('close', (code) => {
       finish(() => {
+        const combined = `${stderr}\n${stdout}`
+        if (isYoutube && isYoutubeBotBlockMessage(combined)) {
+          markYoutubeBotBlocked()
+          reject(new YoutubeBotBlockError(stderr.trim() || stdout.trim()))
+          return
+        }
+
         const url = stdout
           .split(/\r?\n/)
           .map((line) => line.trim())
@@ -2515,9 +3330,58 @@ function runYtDlpGetAudioUrl(
 }
 
 /**
+ * Fallback anti-bot: play.stream → URL HTTP de áudio (video_info / url privada).
+ */
+async function tryPlayDlYoutubeAudioUrl(
+  videoUrl: string,
+): Promise<string | null> {
+  try {
+    const streamed = await play.stream(videoUrl, {
+      discordPlayerCompatibility: true,
+    })
+    try {
+      streamed.stream?.destroy?.()
+    } catch {
+      // ignore
+    }
+
+    const privateUrl = (streamed as unknown as { url?: string }).url
+    if (typeof privateUrl === 'string' && /^https?:\/\//i.test(privateUrl)) {
+      console.log(
+        `[stream] play-dl stream URL YouTube → ${privateUrl.slice(0, 100)}`,
+      )
+      return privateUrl
+    }
+
+    const info = await play.video_info(videoUrl)
+    const formats = Array.isArray(info.format) ? info.format : []
+    const withUrl = formats.filter(
+      (f): f is (typeof formats)[number] & { url: string } =>
+        typeof f.url === 'string' && /^https?:\/\//i.test(f.url),
+    )
+    const audio =
+      withUrl.find((f) => /audio\//i.test(String(f.mimeType || ''))) ||
+      withUrl[0]
+    if (audio?.url) {
+      console.log(
+        `[stream] play-dl video_info URL YouTube → ${audio.url.slice(0, 100)}`,
+      )
+      return audio.url
+    }
+    return null
+  } catch (error) {
+    console.warn(
+      `[stream] play-dl fallback YouTube falhou:`,
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  }
+}
+
+/**
  * Resolve fonte de áudio com yt-dlp.
- * YouTube: bestaudio/best + player_client android/web_safari/web.
- * SoundCloud: progressive HTTP; se só HLS → kind:'pipe' (yt-dlp -o -).
+ * YouTube: bestaudio/best + player_client=default,-android_sdkless.
+ * SoundCloud: SEMPRE pipe yt-dlp|ffmpeg→mp3 (nunca CDN .opus/.m3u8/.aac no <audio>).
  */
 async function resolveDirectAudioSource(
   mediaUrl: string,
@@ -2529,34 +3393,11 @@ async function resolveDirectAudioSource(
     if (!isSoundCloudMediaUrl(mediaUrl)) {
       throw new Error(`Candidato soundcloud com URL inválida: ${mediaUrl.slice(0, 80)}`)
     }
-    try {
-      const url = await runYtDlpGetAudioUrl(
-        mediaUrl,
-        SOUNDCLOUD_PROGRESSIVE_FORMAT,
-        { timeoutMs: SOUNDCLOUD_EXTRACT_TIMEOUT_MS },
-      )
-      if (isPlayableHttpAudioUrl(url)) {
-        return { kind: 'url', url, source: 'soundcloud' }
-      }
-      console.warn(
-        `[stream] SoundCloud HLS detectado — pipe yt-dlp (${url.slice(0, 100)})`,
-      )
-      return { kind: 'pipe', mediaUrl, source: 'soundcloud' }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      // Timeout / HLS / falha progressive → tenta transmitir via pipe
-      if (
-        /HLS|m3u8?|timeout|não-HTTP|Requested format is not available/i.test(
-          message,
-        )
-      ) {
-        console.warn(
-          `[stream] SoundCloud progressive falhou — pipe yt-dlp: ${message.slice(0, 160)}`,
-        )
-        return { kind: 'pipe', mediaUrl, source: 'soundcloud' }
-      }
-      throw error
-    }
+    // webpageUrl canônica → pipe transcoder; <audio> só recebe audio/mpeg do proxy
+    console.log(
+      `[stream] SoundCloud → pipe obrigatório yt-dlp|ffmpeg (${mediaUrl.slice(0, 100)})`,
+    )
+    return { kind: 'pipe', mediaUrl, source: 'soundcloud' }
   }
 
   // ——— YouTube only ———
@@ -2564,12 +3405,32 @@ async function resolveDirectAudioSource(
     throw new Error(`Candidato youtube com URL inválida: ${mediaUrl.slice(0, 80)}`)
   }
 
-  const primaryFormat = qualityToYtDlpFormat(quality)
+  const primaryFormat = qualityToYtDlpFormat(quality) || YT_DLP_BROAD_AUDIO_FORMAT
   try {
     const url = await runYtDlpGetAudioUrl(mediaUrl, primaryFormat)
     return { kind: 'url', url, source: 'youtube' }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    // Anti-bot: tenta play-dl antes de desistir do candidato
+    if (
+      error instanceof YoutubeBotBlockError ||
+      isYoutubeBotBlockMessage(message)
+    ) {
+      if (!(error instanceof YoutubeBotBlockError)) markYoutubeBotBlocked()
+      console.warn(
+        `[stream] YouTube anti-bot — tentando play-dl: ${message.slice(0, 160)}`,
+      )
+      const playDlUrl = await tryPlayDlYoutubeAudioUrl(mediaUrl)
+      if (playDlUrl) {
+        return { kind: 'url', url: playDlUrl, source: 'youtube' }
+      }
+      console.warn(
+        `[stream] YouTube anti-bot — abortando candidato (play-dl sem URL)`,
+      )
+      throw error instanceof YoutubeBotBlockError
+        ? error
+        : new YoutubeBotBlockError(message)
+    }
     if (/Requested format is not available/i.test(message)) {
       console.warn(
         `[stream] YouTube format indisponível — retry -f "${YT_DLP_BROAD_AUDIO_FORMAT}"`,
@@ -2596,98 +3457,871 @@ async function resolveDirectAudioUrl(
   )
 }
 
-/** Transmite áudio via yt-dlp -o - (HLS SoundCloud / fallback). */
+/** Cache HLS→MP3 em os.tmpdir(); TTL 15 min; lock in-flight por trackKey. */
+const HLS_MP3_TTL_MS = 15 * 60 * 1000
+/** Sem primeiros bytes MP3 neste prazo → aborta e passa ao próximo candidato. */
+const HLS_FIRST_BYTE_TIMEOUT_MS = 6000
+const hlsMp3InFlight = new Map<string, Promise<string>>()
+const hlsMp3Ready = new Map<string, { path: string; at: number }>()
+
+let ffmpegAvailableCache: boolean | null = null
+
+function isFfmpegAvailable(): boolean {
+  if (ffmpegAvailableCache != null) return ffmpegAvailableCache
+  try {
+    const result = spawnSync(ffmpegPath, ['-version'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 4000,
+    })
+    ffmpegAvailableCache = result.status === 0
+  } catch {
+    ffmpegAvailableCache = false
+  }
+  if (!ffmpegAvailableCache) {
+    console.warn(
+      `[stream] ffmpeg indisponível (${ffmpegPath}) — SoundCloud HLS será pulado (só HTTP direto / YouTube)`,
+    )
+  } else {
+    console.log(`[stream] ffmpeg pronto: ${ffmpegPath}`)
+  }
+  return ffmpegAvailableCache
+}
+
+function hlsTrackKey(mediaUrl: string, source: string): string {
+  return createHash('sha1').update(`${source}::${mediaUrl}`).digest('hex')
+}
+
+function cleanupExpiredHlsMp3Files() {
+  const now = Date.now()
+  for (const [key, entry] of hlsMp3Ready) {
+    if (now - entry.at <= HLS_MP3_TTL_MS) continue
+    hlsMp3Ready.delete(key)
+    try {
+      if (existsSync(entry.path)) unlinkSync(entry.path)
+    } catch {
+      // ignore
+    }
+  }
+  // Limpa órfãos azuri-hls-*.mp3 com mtime > 15 min
+  try {
+    for (const name of readdirSync(YT_DLP_TMP_DIR)) {
+      if (!/^azuri-hls-[a-f0-9]+\.mp3$/i.test(name)) continue
+      const full = join(YT_DLP_TMP_DIR, name)
+      try {
+        const st = statSync(full)
+        if (now - st.mtimeMs > HLS_MP3_TTL_MS) unlinkSync(full)
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function guessAudioMimeFromChunk(buf: Buffer): string {
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x1a &&
+    buf[1] === 0x45 &&
+    buf[2] === 0xdf &&
+    buf[3] === 0xa3
+  ) {
+    return 'audio/webm'
+  }
+  if (buf.length >= 8 && buf.slice(4, 8).toString('ascii') === 'ftyp') {
+    return 'audio/mp4'
+  }
+  if (buf.length >= 3 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
+    return 'audio/mpeg'
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0) {
+    return 'audio/mpeg'
+  }
+  return 'audio/webm'
+}
+
+/**
+ * YouTube: pipe direto yt-dlp → res (evita fetch 403 em googlevideo assinado).
+ * Resolve assim que os primeiros bytes fluem (não espera o download inteiro).
+ */
+function proxyYoutubeAudioViaYtDlp(
+  req: express.Request,
+  res: express.Response,
+  webpageUrl: string,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const ytArgs = [
+      '-m',
+      'yt_dlp',
+      '--no-part',
+      '-f',
+      'bestaudio/best',
+      '-o',
+      '-',
+      '--no-playlist',
+      '--no-warnings',
+      ...ytDlpIsolationArgs(),
+      ...ytDlpYoutubeExtraArgs(),
+      webpageUrl,
+    ]
+
+    console.log(
+      `[stream] YouTube pipe yt-dlp → ${webpageUrl.slice(0, 100)}`,
+    )
+
+    const yt = spawn('python', ytArgs, {
+      ...ytDlpSpawnOptions(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let settled = false
+    let gotBytes = false
+    let stderr = ''
+    let clientGone = false
+
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(firstByteTimer)
+      if (error) {
+        try {
+          yt.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        if (!res.headersSent) reject(error)
+        else {
+          try {
+            res.end()
+          } catch {
+            // ignore
+          }
+          resolve()
+        }
+        return
+      }
+      resolve()
+    }
+
+    const firstByteTimer = setTimeout(() => {
+      if (!gotBytes) {
+        finish(
+          new Error(
+            `yt-dlp YouTube pipe sem bytes em ${HLS_FIRST_BYTE_TIMEOUT_MS}ms`,
+          ),
+        )
+      }
+    }, HLS_FIRST_BYTE_TIMEOUT_MS)
+
+    req.on('close', () => {
+      clientGone = true
+      try {
+        yt.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+    })
+
+    yt.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      stderr += text
+      const line = text.trim()
+      if (line) {
+        console.warn(`[stream] yt-dlp youtube stderr: ${line.slice(0, 300)}`)
+      }
+      if (isYoutubeBotBlockMessage(text)) markYoutubeBotBlocked()
+    })
+
+    yt.stdout?.on('data', (chunk: Buffer) => {
+      if (!chunk.length) return
+      if (!gotBytes) {
+        gotBytes = true
+        clearTimeout(firstByteTimer)
+        if (!res.headersSent) {
+          setStreamCorsHeaders(res)
+          res.status(200)
+          res.setHeader('Content-Type', guessAudioMimeFromChunk(chunk))
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Accept-Ranges', 'none')
+        }
+        if (req.method === 'HEAD') {
+          res.end()
+          try {
+            yt.kill('SIGTERM')
+          } catch {
+            // ignore
+          }
+          finish()
+          return
+        }
+        // Primeiros bytes OK — libera o handler (stream continua em background)
+        finish()
+      }
+      if (clientGone || res.writableEnded || req.method === 'HEAD') return
+      const ok = res.write(chunk)
+      if (!ok) yt.stdout?.pause()
+    })
+
+    res.on('drain', () => {
+      yt.stdout?.resume()
+    })
+
+    yt.on('error', (error) => finish(error))
+    yt.on('close', (code) => {
+      if (!gotBytes) {
+        finish(
+          new Error(
+            `yt-dlp YouTube pipe falhou (code=${code}): ${stderr.trim().slice(0, 160) || 'sem saída'}`,
+          ),
+        )
+        return
+      }
+      if (!res.writableEnded && !clientGone) {
+        try {
+          res.end()
+        } catch {
+          // ignore
+        }
+      }
+    })
+  })
+}
+
+/**
+ * yt-dlp --no-part -o - | ffmpegPath → MP3 em disco (para Range / waiters).
+ * Abort se ffmpeg ausente ou sem bytes em HLS_FIRST_BYTE_TIMEOUT_MS.
+ */
+function runYtDlpFfmpegPipeToMp3(
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+  outPath: string,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!isFfmpegAvailable()) {
+      reject(new Error(`ffmpeg não disponível (${ffmpegPath})`))
+      return
+    }
+
+    const ytArgs = [
+      '-m',
+      'yt_dlp',
+      '-f',
+      'bestaudio/best',
+      '--no-part',
+      '-o',
+      '-',
+      '--no-playlist',
+      '--no-warnings',
+      ...ytDlpIsolationArgs(),
+      ...(source === 'youtube' || isYoutubeMediaUrl(mediaUrl)
+        ? ytDlpYoutubeExtraArgs()
+        : []),
+      mediaUrl,
+    ]
+
+    const yt = spawn('python', ytArgs, {
+      ...ytDlpSpawnOptions(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const ff = spawn(
+      ffmpegPath,
+      [
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-vn',
+        '-acodec',
+        'libmp3lame',
+        '-b:a',
+        '192k',
+        '-f',
+        'mp3',
+        'pipe:1',
+      ],
+      {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    )
+
+    const out = createWriteStream(outPath)
+    let settled = false
+    let gotBytes = false
+    let totalBytes = 0
+    let ytStderr = ''
+    let ffStderr = ''
+
+    const killChildren = () => {
+      try {
+        yt.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      try {
+        ff.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      try {
+        out.destroy()
+      } catch {
+        // ignore
+      }
+    }
+
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(firstByteTimer)
+      killChildren()
+      if (error) {
+        try {
+          if (existsSync(outPath)) unlinkSync(outPath)
+        } catch {
+          // ignore
+        }
+        reject(error)
+        return
+      }
+      if (!existsSync(outPath) || statSync(outPath).size <= 0) {
+        reject(new Error('ffmpeg gerou arquivo MP3 vazio'))
+        return
+      }
+      resolve(outPath)
+    }
+
+    const firstByteTimer = setTimeout(() => {
+      if (!gotBytes) {
+        finish(
+          new Error(
+            `yt-dlp|ffmpeg sem bytes MP3 em ${HLS_FIRST_BYTE_TIMEOUT_MS}ms`,
+          ),
+        )
+      }
+    }, HLS_FIRST_BYTE_TIMEOUT_MS)
+
+    yt.stdout.pipe(ff.stdin)
+    ff.stdout.pipe(out)
+
+    ff.stdout.on('data', (chunk: Buffer) => {
+      if (chunk.length > 0) {
+        gotBytes = true
+        totalBytes += chunk.length
+      }
+    })
+
+    yt.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      ytStderr += text
+      const line = text.trim()
+      if (line) console.warn(`[stream] yt-dlp stderr: ${line.slice(0, 300)}`)
+    })
+    ff.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      ffStderr += text
+      const line = text.trim()
+      if (line) console.warn(`[stream] ffmpeg stderr: ${line.slice(0, 300)}`)
+    })
+
+    yt.on('error', (error) => finish(error))
+    ff.on('error', (error) => finish(error))
+    out.on('error', (error) => finish(error))
+
+    yt.on('close', (code) => {
+      if (settled) return
+      if (code !== 0 && code !== null && !gotBytes) {
+        finish(
+          new Error(
+            `yt-dlp pipe falhou (code=${code}): ${ytStderr.trim().slice(0, 160) || 'sem saída'}`,
+          ),
+        )
+      }
+      // Fecha stdin do ffmpeg para ele finalizar o encode
+      try {
+        ff.stdin.end()
+      } catch {
+        // ignore
+      }
+    })
+
+    ff.on('close', (code) => {
+      if (settled) return
+      if (code !== 0 && code !== null) {
+        try {
+          out.destroy()
+        } catch {
+          // ignore
+        }
+        finish(
+          new Error(
+            `ffmpeg falhou (code=${code}): ${ffStderr.trim().slice(0, 160) || 'sem saída'}`,
+          ),
+        )
+        return
+      }
+      const settleOk = () => {
+        if (totalBytes > 0 || (existsSync(outPath) && statSync(outPath).size > 0)) {
+          finish()
+        } else {
+          finish(new Error('ffmpeg gerou arquivo MP3 vazio'))
+        }
+      }
+      out.once('finish', settleOk)
+      try {
+        out.end()
+      } catch {
+        settleOk()
+      }
+    })
+  })
+}
+
+async function downloadHlsToMp3File(
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+  trackKey: string,
+): Promise<string> {
+  const outPath = join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
+  console.log(
+    `[stream] HLS→mp3 (yt-dlp|ffmpeg) source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
+  )
+  // Sem ffmpeg / sem bytes: rejeita — NÃO envia AAC/TS cru ao <audio>
+  return runYtDlpFfmpegPipeToMp3(mediaUrl, source, outPath)
+}
+
+async function ensureHlsMp3Cached(
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+): Promise<string> {
+  cleanupExpiredHlsMp3Files()
+  const trackKey = hlsTrackKey(mediaUrl, source)
+
+  if (!isFfmpegAvailable()) {
+    throw new Error(`ffmpeg não disponível (${ffmpegPath}) — pulando candidato HLS`)
+  }
+
+  const ready = hlsMp3Ready.get(trackKey)
+  if (ready && existsSync(ready.path) && statSync(ready.path).size > 0) {
+    ready.at = Date.now()
+    return ready.path
+  }
+
+  const inflight = hlsMp3InFlight.get(trackKey)
+  if (inflight) return inflight
+
+  const job = downloadHlsToMp3File(mediaUrl, source, trackKey)
+    .then((filePath) => {
+      hlsMp3Ready.set(trackKey, { path: filePath, at: Date.now() })
+      return filePath
+    })
+    .finally(() => {
+      if (hlsMp3InFlight.get(trackKey) === job) {
+        hlsMp3InFlight.delete(trackKey)
+      }
+    })
+
+  hlsMp3InFlight.set(trackKey, job)
+  return job
+}
+
+/**
+ * Stream progressivo: responde 200 audio/mpeg no primeiro byte do ffmpeg,
+ * faz pipe simultâneo para res + arquivo tmp (Range subsequentes).
+ * Se o processo sair sem bytes → rejeita (próximo candidato).
+ */
+function streamHlsMp3Progressive(
+  req: express.Request,
+  res: express.Response,
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+  trackKey: string,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!isFfmpegAvailable()) {
+      reject(new Error(`ffmpeg não disponível (${ffmpegPath})`))
+      return
+    }
+
+    const outPath = join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
+    console.log(
+      `[stream] HLS→mp3 progressivo source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
+    )
+
+    const ytArgs = [
+      '-m',
+      'yt_dlp',
+      '-f',
+      'bestaudio/best',
+      '--no-part',
+      '-o',
+      '-',
+      '--no-playlist',
+      '--no-warnings',
+      ...ytDlpIsolationArgs(),
+      ...(source === 'youtube' || isYoutubeMediaUrl(mediaUrl)
+        ? ytDlpYoutubeExtraArgs()
+        : []),
+      mediaUrl,
+    ]
+
+    const yt = spawn('python', ytArgs, {
+      ...ytDlpSpawnOptions(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const ff = spawn(
+      ffmpegPath,
+      [
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-vn',
+        '-acodec',
+        'libmp3lame',
+        '-b:a',
+        '192k',
+        '-f',
+        'mp3',
+        'pipe:1',
+      ],
+      {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    )
+
+    const out = createWriteStream(outPath)
+    let gotBytes = false
+    let streamResolved = false
+    let fileSettled = false
+    let totalBytes = 0
+    let ytStderr = ''
+    let ffStderr = ''
+    let clientGone = false
+    let resolveFile!: (path: string) => void
+    let rejectFile!: (error: Error) => void
+
+    const filePromise = new Promise<string>((resFile, rejFile) => {
+      resolveFile = resFile
+      rejectFile = rejFile
+    })
+
+    const job = filePromise.finally(() => {
+      if (hlsMp3InFlight.get(trackKey) === job) {
+        hlsMp3InFlight.delete(trackKey)
+      }
+    })
+    hlsMp3InFlight.set(trackKey, job)
+
+    const killChildren = () => {
+      try {
+        yt.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      try {
+        ff.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+    }
+
+    const settleFileOk = () => {
+      if (fileSettled) return
+      fileSettled = true
+      if (existsSync(outPath) && statSync(outPath).size > 0) {
+        hlsMp3Ready.set(trackKey, { path: outPath, at: Date.now() })
+        resolveFile(outPath)
+      } else {
+        try {
+          if (existsSync(outPath)) unlinkSync(outPath)
+        } catch {
+          // ignore
+        }
+        rejectFile(new Error('ffmpeg gerou arquivo MP3 vazio'))
+      }
+    }
+
+    const settleFileErr = (error: Error) => {
+      if (fileSettled) return
+      fileSettled = true
+      try {
+        if (existsSync(outPath)) unlinkSync(outPath)
+      } catch {
+        // ignore
+      }
+      rejectFile(error)
+    }
+
+    const failBeforeBytes = (error: Error) => {
+      clearTimeout(firstByteTimer)
+      killChildren()
+      try {
+        out.destroy()
+      } catch {
+        // ignore
+      }
+      settleFileErr(error)
+      if (!streamResolved) {
+        streamResolved = true
+        reject(error)
+      }
+    }
+
+    const firstByteTimer = setTimeout(() => {
+      if (!gotBytes) {
+        failBeforeBytes(
+          new Error(
+            `yt-dlp|ffmpeg sem bytes MP3 em ${HLS_FIRST_BYTE_TIMEOUT_MS}ms`,
+          ),
+        )
+      }
+    }, HLS_FIRST_BYTE_TIMEOUT_MS)
+
+    req.on('close', () => {
+      clientGone = true
+      // Mantém encode → arquivo para Ranges posteriores
+    })
+
+    yt.stdout.pipe(ff.stdin)
+
+    yt.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      ytStderr += text
+      const line = text.trim()
+      if (line) console.warn(`[stream] yt-dlp stderr: ${line.slice(0, 300)}`)
+      if (isYoutubeBotBlockMessage(text)) markYoutubeBotBlocked()
+    })
+    ff.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      ffStderr += text
+      const line = text.trim()
+      if (line) console.warn(`[stream] ffmpeg stderr: ${line.slice(0, 300)}`)
+    })
+
+    ff.stdout.on('data', (chunk: Buffer) => {
+      if (!chunk.length) return
+      totalBytes += chunk.length
+      if (!gotBytes) {
+        gotBytes = true
+        clearTimeout(firstByteTimer)
+        if (!res.headersSent) {
+          setStreamCorsHeaders(res)
+          res.status(200)
+          res.setHeader('Content-Type', 'audio/mpeg')
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('Accept-Ranges', 'bytes')
+        }
+        if (req.method === 'HEAD') {
+          res.end()
+        }
+        if (!streamResolved) {
+          streamResolved = true
+          resolve()
+        }
+      }
+      try {
+        out.write(chunk)
+      } catch {
+        // ignore
+      }
+      if (
+        req.method !== 'HEAD' &&
+        !clientGone &&
+        !res.writableEnded &&
+        res.headersSent
+      ) {
+        const ok = res.write(chunk)
+        if (!ok) ff.stdout.pause()
+      }
+    })
+
+    res.on('drain', () => {
+      ff.stdout.resume()
+    })
+
+    out.on('error', (error) => {
+      if (!gotBytes) failBeforeBytes(error)
+      else settleFileErr(error)
+    })
+
+    yt.on('error', (error) => {
+      if (!gotBytes) failBeforeBytes(error)
+      else settleFileErr(error)
+    })
+    ff.on('error', (error) => {
+      if (!gotBytes) failBeforeBytes(error)
+      else settleFileErr(error)
+    })
+
+    yt.on('close', (code) => {
+      if (!gotBytes && code !== 0 && code !== null) {
+        failBeforeBytes(
+          new Error(
+            `yt-dlp pipe falhou (code=${code}): ${ytStderr.trim().slice(0, 160) || 'sem saída'}`,
+          ),
+        )
+        return
+      }
+      try {
+        ff.stdin.end()
+      } catch {
+        // ignore
+      }
+    })
+
+    ff.on('close', (code) => {
+      if (code !== 0 && code !== null) {
+        const err = new Error(
+          `ffmpeg falhou (code=${code}): ${ffStderr.trim().slice(0, 160) || 'sem saída'}`,
+        )
+        if (!gotBytes) failBeforeBytes(err)
+        else {
+          try {
+            out.destroy()
+          } catch {
+            // ignore
+          }
+          settleFileErr(err)
+        }
+        return
+      }
+      const onFinish = () => {
+        if (totalBytes > 0) settleFileOk()
+        else {
+          const err = new Error('ffmpeg gerou arquivo MP3 vazio')
+          if (!gotBytes) failBeforeBytes(err)
+          else settleFileErr(err)
+        }
+      }
+      out.once('finish', onFinish)
+      try {
+        out.end()
+      } catch {
+        onFinish()
+      }
+      if (!res.writableEnded && !clientGone && gotBytes) {
+        try {
+          res.end()
+        } catch {
+          // ignore
+        }
+      }
+    })
+  })
+}
+
+/** Serve MP3 local com Accept-Ranges / Content-Range reais. */
+function serveLocalMp3WithRange(
+  req: express.Request,
+  res: express.Response,
+  filePath: string,
+): void {
+  const size = statSync(filePath).size
+  setStreamCorsHeaders(res)
+  res.setHeader('Content-Type', 'audio/mpeg')
+  res.setHeader('Accept-Ranges', 'bytes')
+  res.setHeader('Cache-Control', 'no-store')
+
+  const rangeHeader = req.headers.range
+  if (typeof rangeHeader === 'string' && rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+    if (!match) {
+      res.status(416)
+      res.setHeader('Content-Range', `bytes */${size}`)
+      res.end()
+      return
+    }
+    let start = match[1] ? Number(match[1]) : 0
+    let end = match[2] ? Number(match[2]) : size - 1
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0) {
+      start = 0
+    }
+    if (end >= size) end = size - 1
+    if (start > end || start >= size) {
+      res.status(416)
+      res.setHeader('Content-Range', `bytes */${size}`)
+      res.end()
+      return
+    }
+    const chunkSize = end - start + 1
+    res.status(206)
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`)
+    res.setHeader('Content-Length', String(chunkSize))
+    if (req.method === 'HEAD') {
+      res.end()
+      return
+    }
+    const stream = createReadStream(filePath, { start, end })
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end()
+      else res.end()
+    })
+    stream.pipe(res)
+    return
+  }
+
+  res.status(200)
+  res.setHeader('Content-Length', String(size))
+  if (req.method === 'HEAD') {
+    res.end()
+    return
+  }
+  const stream = createReadStream(filePath)
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end()
+    else res.end()
+  })
+  stream.pipe(res)
+}
+
+/**
+ * HLS SoundCloud/YouTube: stream progressivo imediato (ffmpeg stdout → res)
+ * + cache em tmpdir para Ranges posteriores (lock in-flight).
+ */
 async function proxyAudioViaYtDlpPipe(
   req: express.Request,
   res: express.Response,
   mediaUrl: string,
   source: 'youtube' | 'soundcloud',
 ): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const args = [
-      '-m',
-      'yt_dlp',
-      '-f',
-      YT_DLP_BROAD_AUDIO_FORMAT,
-      '-o',
-      '-',
-      '--no-playlist',
-      '--no-warnings',
-      ...(source === 'youtube' || isYoutubeMediaUrl(mediaUrl)
-        ? [...YT_DLP_PLAYER_CLIENT_ARGS]
-        : []),
-      mediaUrl,
-    ]
+  cleanupExpiredHlsMp3Files()
+  const trackKey = hlsTrackKey(mediaUrl, source)
 
-    console.log(
-      `[stream] Pipe yt-dlp -o - source=${source} → ${mediaUrl.slice(0, 100)}`,
+  if (!isFfmpegAvailable()) {
+    throw new Error(
+      `ffmpeg não disponível (${ffmpegPath}) — pulando candidato HLS`,
     )
+  }
 
-    const child = spawn('python', args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+  const ready = hlsMp3Ready.get(trackKey)
+  if (ready && existsSync(ready.path) && statSync(ready.path).size > 0) {
+    ready.at = Date.now()
+    serveLocalMp3WithRange(req, res, ready.path)
+    return
+  }
 
-    let stderr = ''
-    let settled = false
-    let started = false
+  const rangeHeader =
+    typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
+  const rangeMatch = rangeHeader
+    ? /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader)
+    : null
+  const rangeStart = rangeMatch?.[1] ? Number(rangeMatch[1]) : 0
+  const wantsMidRange =
+    Boolean(rangeMatch) && Number.isFinite(rangeStart) && rangeStart > 0
 
-    const finish = (fn: () => void) => {
-      if (settled) return
-      settled = true
-      fn()
-    }
+  // Range no meio do arquivo: espera o MP3 completar no disco
+  if (wantsMidRange || hlsMp3InFlight.has(trackKey)) {
+    const filePath = await ensureHlsMp3Cached(mediaUrl, source)
+    serveLocalMp3WithRange(req, res, filePath)
+    return
+  }
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8')
-    })
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (!started) {
-        started = true
-        if (!res.headersSent) {
-          setStreamCorsHeaders(res)
-          res.status(200)
-          res.setHeader('Content-Type', 'audio/mpeg')
-          res.setHeader('Cache-Control', 'no-store')
-          res.setHeader('Transfer-Encoding', 'chunked')
-        }
-      }
-      if (!res.write(chunk)) {
-        child.stdout.pause()
-        res.once('drain', () => child.stdout.resume())
-      }
-    })
-
-    const onClose = () => {
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // ignore
-      }
-    }
-    req.on('close', onClose)
-
-    child.on('error', (error) => {
-      finish(() => reject(error))
-    })
-
-    child.on('close', (code) => {
-      finish(() => {
-        req.off('close', onClose)
-        if (!started) {
-          reject(
-            new Error(
-              `yt-dlp pipe falhou (code=${code}): ${stderr.trim().slice(0, 240) || 'sem áudio'}`,
-            ),
-          )
-          return
-        }
-        res.end()
-        resolve()
-      })
-    })
-  })
+  // Primeira requisição: 200 imediato + pipe progressivo
+  await streamHlsMp3Progressive(req, res, mediaUrl, source, trackKey)
 }
 
 async function proxyAudioFromUrl(
@@ -2695,10 +4329,10 @@ async function proxyAudioFromUrl(
   res: express.Response,
   sourceUrl: string,
 ) {
-  // UA mobile combina melhor com player_client=android (menos 403 no googlevideo)
+  // UA desktop padrão; YouTube 403 cai no pipe yt-dlp (player_client=default)
   const headers: Record<string, string> = {
     'User-Agent':
-      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
     Accept: '*/*',
   }
 
@@ -2773,6 +4407,10 @@ function buildStreamProxyPath(
   }
   params.set('mode', input.mode || 'audio')
   params.set('quality', quality)
+  if (input.preferSource) params.set('preferSource', input.preferSource)
+  if (input.excludeSource) params.set('excludeSource', input.excludeSource)
+  if (input.bypassCache) params.set('bypassCache', '1')
+  if (input.forceTranscode) params.set('forceTranscode', '1')
   return `/api/stream?${params.toString()}`
 }
 
@@ -2793,6 +4431,13 @@ app.get('/api/stream/resolve', async (req, res) => {
     const quality = parseStreamQuality(req.query.quality)
     const resolved = await resolveStreamResult(input, quality)
     if (!resolved) {
+      // Log resumo detalhado já emitido em resolveStreamResult ([stream.resolve] 404)
+      console.warn('[stream.resolve] HTTP 404', {
+        query: input.query,
+        title: input.title ?? null,
+        artist: input.artist ?? null,
+        duration: input.expectedDuration ?? null,
+      })
       res.status(404).json({ error: 'Vídeo não encontrado' })
       return
     }
@@ -3543,13 +5188,12 @@ function resolveDirectVideoUrl(videoId: string): Promise<string> {
       '-g',
       '--no-playlist',
       '--no-warnings',
+      ...ytDlpIsolationArgs(),
+      ...ytDlpYoutubeExtraArgs(),
       videoUrl,
     ]
 
-    const child = spawn('python', args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const child = spawn('python', args, ytDlpSpawnOptions())
 
     let stdout = ''
     let stderr = ''
@@ -3562,6 +5206,11 @@ function resolveDirectVideoUrl(videoId: string): Promise<string> {
     })
     child.on('error', (error) => reject(error))
     child.on('close', (code) => {
+      if (isYoutubeBotBlockMessage(`${stderr}\n${stdout}`)) {
+        markYoutubeBotBlocked()
+        reject(new YoutubeBotBlockError(stderr.trim() || stdout.trim()))
+        return
+      }
       const urls = stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -3912,6 +5561,26 @@ async function fetchSpotifyArtistAvatar(
   }
 }
 
+/** Silhueta cinza genérica do Deezer (sem hash de foto real). */
+function isGenericDeezerArtistImage(url: string | null | undefined): boolean {
+  if (!url?.trim()) return true
+  const cleaned = url.trim().toLowerCase()
+  return (
+    /images\/artist\/\//i.test(cleaned) ||
+    /\/artist\/\/+/i.test(cleaned) ||
+    /default_artist/i.test(cleaned) ||
+    /\/artist\/0\//i.test(cleaned) ||
+    /placeholder/i.test(cleaned)
+  )
+}
+
+function sanitizeArtistAvatarUrl(url: string | null | undefined): string | null {
+  const cleaned = url?.trim() || ''
+  if (!cleaned) return null
+  if (isGenericDeezerArtistImage(cleaned)) return null
+  return cleaned
+}
+
 async function fetchDeezerArtistAvatar(name: string): Promise<string | null> {
   const trimmed = name.trim()
   if (!trimmed) return null
@@ -3944,7 +5613,7 @@ async function fetchDeezerArtistAvatar(name: string): Promise<string | null> {
     if (!best) return null
     const url =
       best.picture_medium?.trim() || best.picture_big?.trim() || ''
-    return url || null
+    return sanitizeArtistAvatarUrl(url)
   } catch (error) {
     console.warn('[avatar] Deezer fallback falhou:', error)
     return null
@@ -3964,9 +5633,17 @@ app.get('/api/artist/avatar', async (req, res) => {
     const cacheKey = `${id || ''}|${name.toLowerCase()}`
     const cached = artistAvatarRouteCache.get(cacheKey)
     if (cached && Date.now() - cached.at < ARTIST_AVATAR_CACHE_TTL_MS) {
+      const cachedUrl = sanitizeArtistAvatarUrl(cached.imageUrl)
+      if (cachedUrl !== cached.imageUrl) {
+        artistAvatarRouteCache.set(cacheKey, {
+          ...cached,
+          imageUrl: cachedUrl,
+          source: cachedUrl ? cached.source : 'none',
+        })
+      }
       res.status(200).json({
-        imageUrl: cached.imageUrl,
-        source: cached.source,
+        imageUrl: cachedUrl,
+        source: cachedUrl ? cached.source : 'none',
         cached: true,
       })
       return
@@ -3976,7 +5653,9 @@ app.get('/api/artist/avatar', async (req, res) => {
     let source = 'none'
 
     if (!isServerSpotifyCoolingDown()) {
-      imageUrl = await fetchSpotifyArtistAvatar(name, id || undefined)
+      imageUrl = sanitizeArtistAvatarUrl(
+        await fetchSpotifyArtistAvatar(name, id || undefined),
+      )
       if (imageUrl) source = 'spotify'
     }
 
@@ -3985,13 +5664,21 @@ app.get('/api/artist/avatar', async (req, res) => {
       if (imageUrl) source = 'deezer'
     }
 
+    // Nunca cachear/devolver silhueta cinza genérica do Deezer
+    imageUrl = sanitizeArtistAvatarUrl(imageUrl)
+    if (!imageUrl) source = source === 'deezer' ? 'none' : source
+
     artistAvatarRouteCache.set(cacheKey, {
       at: Date.now(),
       imageUrl,
-      source,
+      source: imageUrl ? source : 'none',
     })
 
-    res.status(200).json({ imageUrl, source, cached: false })
+    res.status(200).json({
+      imageUrl,
+      source: imageUrl ? source : 'none',
+      cached: false,
+    })
   } catch (error) {
     console.error('Erro em /api/artist/avatar:', error)
     res.status(200).json({ imageUrl: null, source: 'error' })
