@@ -10,6 +10,7 @@ import {
   MapPin,
   Play,
   Shuffle,
+  Trash2,
   Upload,
   User,
   UserCog,
@@ -30,12 +31,16 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { Pagination, getPageSlice } from '../components/Pagination'
 import { PlaylistCover } from '../components/PlaylistCover'
 import {
-  getUserReleases,
+  getUserReleases as getLocalUserReleases,
   incrementTrackPlays,
   subscribeReleasesUpdates,
   userTrackToPlayerTrack,
   type UserRelease,
 } from '../services/creatorService'
+import {
+  deleteRelease,
+  getUserReleases as fetchUserReleases,
+} from '../services/releasesService'
 import { useAuth } from '../contexts/AuthContext'
 import { cleanUsername, getAppwriteErrorMessage } from '../lib/appwrite'
 import {
@@ -98,14 +103,18 @@ export function Profile() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const playTrack = usePlayerStore((state) => state.playTrack)
-  const { profile: authProfile } = useAuth()
+  const { user, profile: authProfile } = useAuth()
   const tabsBarRef = useRef<HTMLDivElement | null>(null)
 
   const [profile, setProfile] = useState<UserProfile>(
     () => authProfile ?? getUserProfile(),
   )
   const [stats, setStats] = useState<UserProfileStats>(() => getProfileStats())
-  const [releases, setReleases] = useState<UserRelease[]>(() => getUserReleases())
+  const [releases, setReleases] = useState<UserRelease[]>(() =>
+    getLocalUserReleases(),
+  )
+  const [releasesLoading, setReleasesLoading] = useState(false)
+  const [deletingReleaseId, setDeletingReleaseId] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<ProfileTab>('overview')
   const [currentPage, setCurrentPage] = useState(1)
   const [editOpen, setEditOpen] = useState(false)
@@ -133,9 +142,48 @@ export function Profile() {
 
   useEffect(() => {
     return subscribeReleasesUpdates(() => {
-      setReleases(getUserReleases())
+      setReleases(getLocalUserReleases())
     })
   }, [])
+
+  useEffect(() => {
+    const userId = user?.$id?.trim()
+    if (!userId) {
+      setReleases(getLocalUserReleases())
+      return
+    }
+
+    let cancelled = false
+    setReleasesLoading(true)
+    void fetchUserReleases(userId)
+      .then((remote) => {
+        if (!cancelled) setReleases(remote)
+      })
+      .catch((error) => {
+        console.warn('[Azuri] Falha ao carregar lançamentos remotos:', error)
+        if (!cancelled) setReleases(getLocalUserReleases())
+      })
+      .finally(() => {
+        if (!cancelled) setReleasesLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [user?.$id])
+
+  useEffect(() => {
+    const tab = searchParams.get('tab')
+    if (
+      tab === 'releases' ||
+      tab === 'playlists' ||
+      tab === 'liked' ||
+      tab === 'following' ||
+      tab === 'overview'
+    ) {
+      setActiveTab(tab)
+    }
+  }, [searchParams])
 
   /** Ao trocar de aba, sempre volta para a página 1. */
   useEffect(() => {
@@ -207,6 +255,34 @@ export function Profile() {
     if (!selected) return
     incrementTrackPlays(release.id, selected.id)
     void playTrack(selected, queue)
+  }
+
+  async function handleDeleteRelease(releaseId: string) {
+    const confirmed = window.confirm(
+      'Excluir este lançamento? Capas e áudios no Storage também serão removidos.',
+    )
+    if (!confirmed) return
+
+    setDeletingReleaseId(releaseId)
+    try {
+      await deleteRelease(releaseId)
+      setReleases((prev) => prev.filter((item) => item.id !== releaseId))
+      showToast({
+        title: 'Lançamento excluído',
+        variant: 'success',
+      })
+    } catch (error) {
+      showToast({
+        title: 'Falha ao excluir',
+        subtitle: getAppwriteErrorMessage(
+          error,
+          'Não foi possível excluir o lançamento.',
+        ),
+        variant: 'error',
+      })
+    } finally {
+      setDeletingReleaseId(null)
+    }
   }
 
   useEffect(() => {
@@ -345,13 +421,20 @@ export function Profile() {
                 )}
               </div>
 
-              {releases.length === 0 ? null : (
+              {releasesLoading && releases.length === 0 ? (
+                <div className="flex items-center gap-2 text-sm text-[#94A3B8]">
+                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={ICON_STROKE} />
+                  A carregar lançamentos…
+                </div>
+              ) : releases.length === 0 ? null : (
                 <div className="space-y-4">
                   {releases.slice(0, OVERVIEW_RELEASES_PREVIEW).map((release) => (
                     <ReleaseCard
                       key={release.id}
                       release={release}
                       onPlayTrack={playReleaseTrack}
+                      onDelete={handleDeleteRelease}
+                      deleting={deletingReleaseId === release.id}
                     />
                   ))}
                 </div>
@@ -466,7 +549,12 @@ export function Profile() {
               <h2 className="text-xl font-bold text-white">Lançamentos</h2>
             </div>
 
-            {releases.length === 0 ? (
+            {releasesLoading && releases.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-4 py-10 text-sm text-[#94A3B8]">
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={ICON_STROKE} />
+                A carregar lançamentos…
+              </div>
+            ) : releases.length === 0 ? (
               <EmptyState message="Nenhum lançamento publicado ainda. Use Upload no topo." />
             ) : (
               <>
@@ -476,6 +564,8 @@ export function Profile() {
                       key={release.id}
                       release={release}
                       onPlayTrack={playReleaseTrack}
+                      onDelete={handleDeleteRelease}
+                      deleting={deletingReleaseId === release.id}
                     />
                   ))}
                 </div>
@@ -637,9 +727,13 @@ function EmptyState({ message }: { message: string }) {
 function ReleaseCard({
   release,
   onPlayTrack,
+  onDelete,
+  deleting,
 }: {
   release: UserRelease
   onPlayTrack: (release: UserRelease, trackId: string) => void
+  onDelete?: (releaseId: string) => void
+  deleting?: boolean
 }) {
   return (
     <article className="rounded-2xl border border-white/10 bg-gradient-to-r from-[#111827] via-[#131C2E] to-cyan-950/20 p-4">
@@ -655,6 +749,21 @@ function ReleaseCard({
               {release.type}
             </span>
             <span className="text-xs text-[#94A3B8]">{release.releaseDate}</span>
+            {onDelete && (
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => onDelete(release.id)}
+                className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1 text-[11px] font-semibold text-red-300 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {deleting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={ICON_STROKE} />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
+                )}
+                Excluir
+              </button>
+            )}
           </div>
           <h3 className="truncate text-lg font-bold text-white">
             {release.title}

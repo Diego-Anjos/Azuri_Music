@@ -11,7 +11,7 @@ import {
   UserRound,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import {
   getUserProfile,
@@ -29,6 +29,7 @@ function canGoBackInTab(): boolean {
 
 export function TopNavControls() {
   const navigate = useNavigate()
+  const location = useLocation()
   const { profile: authProfile, logout } = useAuth()
   const menuRef = useRef<HTMLDivElement>(null)
   const [profile, setProfile] = useState<UserProfile>(
@@ -36,6 +37,8 @@ export function TopNavControls() {
   )
   const [menuOpen, setMenuOpen] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
+  const isUploadActive =
+    location.pathname === '/studio/upload' || location.pathname === '/upload'
 
   useEffect(() => {
     setProfile(authProfile)
@@ -125,11 +128,16 @@ export function TopNavControls() {
       <div className="flex items-center gap-2.5">
         <button
           type="button"
+          aria-current={isUploadActive ? 'page' : undefined}
           onClick={() => navigate('/studio/upload')}
-          className="flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3.5 py-1.5 text-sm text-gray-200 transition-all hover:border-cyan-400/50 hover:bg-cyan-500/15 hover:text-cyan-400"
+          className={`flex items-center gap-2 rounded-full border border-cyan-300/40 bg-gradient-to-r from-[#00d4ff] to-[#0099ff] px-4 py-2 text-sm font-semibold text-[#041019] transition-all duration-200 hover:brightness-110 hover:shadow-[0_0_24px_rgba(0,212,255,0.55)] active:scale-95 ${
+            isUploadActive
+              ? 'shadow-[0_0_26px_rgba(0,212,255,0.65)] ring-2 ring-cyan-300/60'
+              : 'shadow-[0_0_18px_rgba(0,212,255,0.35)]'
+          }`}
         >
-          <UploadCloud className="h-4 w-4" strokeWidth={ICON_STROKE} />
-          <span className="hidden sm:inline">Upload</span>
+          <UploadCloud className="h-4 w-4 text-[#041019]" strokeWidth={2.2} />
+          <span className="hidden text-[#041019] sm:inline">Upload</span>
         </button>
 
         <div className="relative" ref={menuRef}>

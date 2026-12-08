@@ -53,6 +53,70 @@ export const APPWRITE_AVATARS_BUCKET_ID = envOr(
   import.meta.env.VITE_APPWRITE_AVATARS_BUCKET_ID,
   '6b09a94a0025a34cf773',
 )
+
+/**
+ * Bucket único de mídia (capas, faixas, avatares — organização por prefixo).
+ * Override: VITE_APPWRITE_MEDIA_BUCKET_ID — fallback = avatars bucket.
+ */
+export const APPWRITE_MEDIA_BUCKET_ID = envOr(
+  import.meta.env.VITE_APPWRITE_MEDIA_BUCKET_ID,
+  APPWRITE_AVATARS_BUCKET_ID || '6b09a94a0025a34cf773',
+)
+
+/**
+ * Tabela releases (azuri_db) — lançamentos do Azuri Studio.
+ * Override: VITE_APPWRITE_RELEASES_TABLE_ID
+ */
+export const RELEASES_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_RELEASES_TABLE_ID,
+  '6b181a810007635b6827',
+)
+
+export const APPWRITE_RELEASES_TABLE_ID = RELEASES_TABLE_ID
+
+/**
+ * Tabela release_tracks (azuri_db) — faixas vinculadas a um lançamento.
+ * Override: VITE_APPWRITE_RELEASE_TRACKS_TABLE_ID
+ */
+export const RELEASE_TRACKS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_RELEASE_TRACKS_TABLE_ID,
+  '6b1826ef001d88d3c240',
+)
+
+export const APPWRITE_RELEASE_TRACKS_TABLE_ID = RELEASE_TRACKS_TABLE_ID
+
+export type ReleaseRow = {
+  $id: string
+  userId: string
+  artistName?: string | null
+  artistHandle?: string | null
+  format?: string | null
+  title?: string | null
+  coverUrl?: string | null
+  coverFileId?: string | null
+  genre?: string | null
+  tags?: string | string[] | null
+  description?: string | null
+  visibility?: string | null
+  tracksCount?: number | null
+  $createdAt?: string
+}
+
+export type ReleaseTrackRow = {
+  $id: string
+  releaseId: string
+  userId?: string | null
+  trackNumber?: number | null
+  title?: string | null
+  featArtists?: string | null
+  audioUrl?: string | null
+  audioFileId?: string | null
+  durationSec?: number | null
+  lyrics?: string | null
+  videoUrl?: string | null
+  plays?: number | null
+}
+
 /**
  * Tabela listening_history (azuri_db).
  * Override: VITE_APPWRITE_LISTENING_HISTORY_TABLE_ID

@@ -22,6 +22,11 @@ import {
 } from '../../services/artistAffinity'
 import { syncFollowedArtistsFromRemote } from '../../services/followedArtistsService'
 import {
+  subscribeReleasesUpdates,
+  userTrackToPlayerTrack,
+  type UserRelease,
+} from '../../services/creatorService'
+import {
   getFollowingArtistIds,
   getFollowingArtists,
   getRecentLikedTracks,
@@ -30,6 +35,7 @@ import {
   type FollowingArtist,
   type LikedTrackEntry,
 } from '../../services/libraryStorage'
+import { getPublicReleases } from '../../services/releasesService'
 import type { SuggestedArtist } from '../../services/recommendationService'
 import {
   getAlbumDetails,
@@ -691,6 +697,52 @@ function releaseTooltip(release: FollowedArtistRelease): string {
   return `${release.name} · ${release.artistName} · Lançamento recente`
 }
 
+function studioReleaseTooltip(release: UserRelease): string {
+  return `${release.title} · ${release.artistName} · Azuri Studio`
+}
+
+type NovasFaixasCarouselItem =
+  | {
+      key: string
+      kind: 'studio'
+      release: UserRelease
+      name: string
+      artistName: string
+      coverUrl: string
+    }
+  | {
+      key: string
+      kind: 'spotify'
+      release: FollowedArtistRelease
+      name: string
+      artistName: string
+      coverUrl: string
+    }
+
+function studioReleaseToCarouselItem(release: UserRelease): NovasFaixasCarouselItem {
+  return {
+    key: `studio-${release.id}`,
+    kind: 'studio',
+    release,
+    name: release.title,
+    artistName: release.artistName,
+    coverUrl: release.coverUrl,
+  }
+}
+
+function spotifyReleaseToCarouselItem(
+  release: FollowedArtistRelease,
+): NovasFaixasCarouselItem {
+  return {
+    key: `spotify-${release.id}`,
+    kind: 'spotify',
+    release,
+    name: release.name,
+    artistName: release.artistName,
+    coverUrl: release.albumCoverUrl,
+  }
+}
+
 /** Assinatura estável dos IDs — evita refetch de Novas Faixas sem mudança real. */
 function followedArtistIdsSignature(artists: Array<{ id: string }>): string {
   return artists
@@ -721,7 +773,9 @@ export function RightSidebar({
   const [followedReleases, setFollowedReleases] = useState<
     FollowedArtistRelease[]
   >([])
+  const [studioReleases, setStudioReleases] = useState<UserRelease[]>([])
   const [releasesLoading, setReleasesLoading] = useState(false)
+  const [studioLoading, setStudioLoading] = useState(false)
   const [playingReleaseId, setPlayingReleaseId] = useState<string | null>(null)
   const loadGenRef = useRef(0)
   const lastReleaseIdsSigRef = useRef<string | null>(null)
@@ -829,6 +883,37 @@ export function RightSidebar({
     })
   }, [refreshFollowState, loadNovasFaixas, isAuthenticated])
 
+  // Lançamentos públicos do Azuri Studio (Appwrite releases / release_tracks).
+  useEffect(() => {
+    let cancelled = false
+    setStudioLoading(true)
+
+    const loadStudio = () => {
+      void getPublicReleases(12)
+        .then((releases) => {
+          if (!cancelled) setStudioReleases(releases)
+        })
+        .catch((error) => {
+          console.warn('[Azuri] Falha ao carregar lançamentos públicos:', error)
+          if (!cancelled) setStudioReleases([])
+        })
+        .finally(() => {
+          if (!cancelled) setStudioLoading(false)
+        })
+    }
+
+    loadStudio()
+    const unsubscribe = subscribeReleasesUpdates(() => {
+      setStudioLoading(true)
+      loadStudio()
+    })
+
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [])
+
   // Pool até 18; avatares só dos 5 da sidebar no load (lazy para o modal)
   useEffect(() => {
     const source = artists.length > 0 ? artists : FALLBACK_ARTISTS
@@ -908,10 +993,28 @@ export function RightSidebar({
   const guestTracks =
     newTracks.length > 0 ? newTracks.slice(0, 6) : FALLBACK_TRACKS
   const isStack = variant === 'stack'
-  const showFollowedEmpty =
-    isAuthenticated && followingCount === 0 && !releasesLoading
-  const showFollowedCarousel =
-    isAuthenticated && followingCount > 0
+  const novasFaixasItems: NovasFaixasCarouselItem[] = [
+    ...studioReleases.map(studioReleaseToCarouselItem),
+    ...(isAuthenticated
+      ? followedReleases.map(spotifyReleaseToCarouselItem)
+      : []),
+  ]
+  const novasFaixasLoading =
+    (studioLoading && studioReleases.length === 0) ||
+    (isAuthenticated &&
+      followingCount > 0 &&
+      releasesLoading &&
+      followedReleases.length === 0 &&
+      studioReleases.length === 0)
+  const showNovasFaixasEmpty =
+    isAuthenticated &&
+    followingCount === 0 &&
+    studioReleases.length === 0 &&
+    !studioLoading &&
+    !releasesLoading
+  const showNovasFaixasCarousel = novasFaixasItems.length > 0
+  const showGuestFallback =
+    !isAuthenticated && !showNovasFaixasCarousel && !novasFaixasLoading
 
   function handleToggleFollow(
     artist: SpotifyArtist | SuggestedArtist | DisplaySuggestedArtist,
@@ -946,6 +1049,35 @@ export function RightSidebar({
       variant: 'success',
       durationMs: 2200,
     })
+  }
+
+  async function handlePlayStudioRelease(release: UserRelease) {
+    setPlayingReleaseId(release.id)
+    try {
+      const queue = release.tracks
+        .filter((track) => Boolean(track.audioUrl?.trim()))
+        .map((track) => userTrackToPlayerTrack(track, release))
+      const first = queue[0]
+      if (!first) {
+        showToast({
+          title: 'Faixa sem áudio',
+          subtitle: release.title,
+          variant: 'error',
+          durationMs: 2400,
+        })
+        return
+      }
+      await playTrack(first, queue)
+    } catch {
+      showToast({
+        title: 'Não foi possível reproduzir',
+        subtitle: release.title,
+        variant: 'error',
+        durationMs: 2400,
+      })
+    } finally {
+      setPlayingReleaseId(null)
+    }
   }
 
   async function handlePlayRelease(release: FollowedArtistRelease) {
@@ -1003,78 +1135,84 @@ export function RightSidebar({
 
   const novasFaixasSection = (
     <section>
-      {showFollowedEmpty ? (
+      {novasFaixasLoading ? (
+        <NovasFaixasSkeleton count={4} />
+      ) : showNovasFaixasEmpty ? (
         <>
           <h2 className="mb-3 text-sm font-semibold text-[#F8FAFC]">
             Novas Faixas
           </h2>
           <div className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-4">
             <p className="text-xs leading-relaxed text-[#94A3B8]">
-              Siga artistas para acompanhar novos lançamentos aqui
+              Publique no Azuri Studio ou siga artistas para ver novos
+              lançamentos aqui
             </p>
-            <Link
-              to="/search"
-              className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-[11px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/15 hover:text-cyan-200"
-            >
-              <Search className="size-3" strokeWidth={ICON_STROKE} />
-              Buscar artistas
-            </Link>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Link
+                to="/studio/upload"
+                className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-[11px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/15 hover:text-cyan-200"
+              >
+                Publicar lançamento
+              </Link>
+              <Link
+                to="/search"
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] font-semibold text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
+              >
+                <Search className="size-3" strokeWidth={ICON_STROKE} />
+                Buscar artistas
+              </Link>
+            </div>
           </div>
         </>
-      ) : showFollowedCarousel ? (
-        releasesLoading && followedReleases.length === 0 ? (
-          <NovasFaixasSkeleton count={4} />
-        ) : followedReleases.length === 0 ? (
-          <>
-            <h2 className="mb-3 text-sm font-semibold text-[#F8FAFC]">
-              Novas Faixas
-            </h2>
-            <p className="text-xs text-[#94A3B8]">
-              Nenhum lançamento recente dos artistas que você segue.
-            </p>
-          </>
-        ) : (
-          <NovasFaixasCarousel itemCount={followedReleases.length}>
-            {followedReleases.map((release) => (
-              <button
-                key={release.id}
-                type="button"
-                title={releaseTooltip(release)}
-                disabled={playingReleaseId === release.id}
-                onClick={() => void handlePlayRelease(release)}
-                className={`group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center transition-transform hover:scale-105 disabled:opacity-70`}
-                aria-label={`Reproduzir ${release.name} de ${release.artistName}`}
+      ) : showNovasFaixasCarousel ? (
+        <NovasFaixasCarousel itemCount={novasFaixasItems.length}>
+          {novasFaixasItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              title={
+                item.kind === 'studio'
+                  ? studioReleaseTooltip(item.release)
+                  : releaseTooltip(item.release)
+              }
+              disabled={playingReleaseId === item.release.id}
+              onClick={() =>
+                void (item.kind === 'studio'
+                  ? handlePlayStudioRelease(item.release)
+                  : handlePlayRelease(item.release))
+              }
+              className={`group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center transition-transform hover:scale-105 disabled:opacity-70`}
+              aria-label={`Reproduzir ${item.name} de ${item.artistName}`}
+            >
+              <div className="relative aspect-square w-[85%]">
+                <img
+                  src={
+                    item.coverUrl ||
+                    'https://picsum.photos/seed/azuri-fallback/80/80'
+                  }
+                  alt=""
+                  className="h-full w-full rounded-full object-cover ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
+                />
+                <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
+                  {item.kind === 'studio' ? 'Studio' : 'Novo'}
+                </span>
+              </div>
+              <span
+                className="mt-2 w-full truncate text-center text-xs font-medium text-white"
+                title={item.name}
               >
-                <div className="relative aspect-square w-[85%]">
-                  <img
-                    src={
-                      release.albumCoverUrl ||
-                      'https://picsum.photos/seed/azuri-fallback/80/80'
-                    }
-                    alt=""
-                    className="h-full w-full rounded-full object-cover ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
-                  />
-                  <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
-                    Novo
-                  </span>
-                </div>
-                <span
-                  className="mt-2 w-full truncate text-center text-xs font-medium text-white"
-                  title={release.name}
-                >
-                  {release.name}
-                </span>
-                <span
-                  className="w-full truncate text-center text-[11px] text-slate-400"
-                  title={release.artistName}
-                >
-                  {release.artistName}
-                </span>
-              </button>
-            ))}
-          </NovasFaixasCarousel>
-        )
-      ) : (
+                {item.name}
+              </span>
+              <span
+                className="w-full truncate text-center text-[11px] text-slate-400"
+                title={item.artistName}
+              >
+                {item.artistName}
+              </span>
+            </button>
+          ))}
+        </NovasFaixasCarousel>
+      ) : showGuestFallback ? (
         <NovasFaixasCarousel itemCount={guestTracks.length}>
           {guestTracks.map((track) => (
             <button
@@ -1112,6 +1250,15 @@ export function RightSidebar({
             </button>
           ))}
         </NovasFaixasCarousel>
+      ) : (
+        <>
+          <h2 className="mb-3 text-sm font-semibold text-[#F8FAFC]">
+            Novas Faixas
+          </h2>
+          <p className="text-xs text-[#94A3B8]">
+            Nenhum lançamento recente por enquanto.
+          </p>
+        </>
       )}
     </section>
   )

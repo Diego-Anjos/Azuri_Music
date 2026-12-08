@@ -2,6 +2,7 @@ import {
   ChevronDown,
   ChevronUp,
   ImagePlus,
+  Loader2,
   Music2,
   Plus,
   Trash2,
@@ -18,14 +19,14 @@ import {
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { showToast } from '../components/AzuriToast'
+import { useAuth } from '../contexts/AuthContext'
 import {
   fileToDataUrl,
   prepareAudioFile,
-  saveUserRelease,
   type ReleaseType,
-  type UserTrack,
 } from '../services/creatorService'
 import { saveCustomLyrics } from '../services/lyricsService'
+import { publishRelease } from '../services/releasesService'
 import { getUserProfile } from '../services/userProfileService'
 
 const ICON_STROKE = 1.5
@@ -74,7 +75,11 @@ function formatDuration(ms: number) {
 
 export function StudioUpload() {
   const navigate = useNavigate()
-  const profile = useMemo(() => getUserProfile(), [])
+  const { user, profile: authProfile, isAuthenticated } = useAuth()
+  const profile = useMemo(
+    () => authProfile ?? getUserProfile(),
+    [authProfile],
+  )
   const coverInputRef = useRef<HTMLInputElement>(null)
 
   const [type, setType] = useState<ReleaseType>('single')
@@ -88,6 +93,8 @@ export function StudioUpload() {
   const [tracks, setTracks] = useState<DraftTrack[]>([createDraftTrack()])
   const [visibility, setVisibility] = useState<'public' | 'private'>('public')
   const [isPublishing, setIsPublishing] = useState(false)
+  const [uploadPercent, setUploadPercent] = useState(0)
+  const [uploadMessage, setUploadMessage] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -169,6 +176,17 @@ export function StudioUpload() {
     setError(null)
     setFeedback(null)
 
+    const userId = user?.$id?.trim()
+    if (!isAuthenticated || !userId) {
+      setError('Faça login para publicar no Azuri Studio.')
+      showToast({
+        title: 'Autenticação necessária',
+        subtitle: 'Entre na sua conta para publicar lançamentos.',
+        variant: 'error',
+      })
+      return
+    }
+
     const releaseTitle = title.trim()
     if (!releaseTitle) {
       setError('Informe o título do lançamento.')
@@ -181,90 +199,81 @@ export function StudioUpload() {
       return
     }
 
-    const resolvedTracks: UserTrack[] = []
-
+    const publishTracks = []
     for (let index = 0; index < expectedCount; index++) {
       const draft = tracks[index]
       if (!draft) continue
 
-      const trackTitle = draft.title.trim() || `${releaseTitle}${type === 'single' ? '' : ` — ${index + 1}`}`
-      let audioUrl = draft.audioUrl.trim()
+      const manualUrl =
+        draft.pendingFile || draft.audioUrl.startsWith('blob:')
+          ? ''
+          : draft.audioUrl.trim()
 
-      if (draft.pendingFile) {
-        try {
-          audioUrl = await fileToDataUrl(draft.pendingFile)
-        } catch {
-          setError(`Não foi possível persistir o áudio da faixa ${index + 1}.`)
-          return
-        }
-      }
-
-      if (!audioUrl) {
+      if (!draft.pendingFile && !manualUrl) {
         setError(`Adicione áudio (ficheiro ou URL) na faixa ${index + 1}.`)
         return
       }
 
-      const trackId = `user-track-${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 6)}`
-
-      resolvedTracks.push({
-        id: trackId,
-        trackNumber: index + 1,
-        title: trackTitle,
+      publishTracks.push({
+        title:
+          draft.title.trim() ||
+          `${releaseTitle}${type === 'single' ? '' : ` — ${index + 1}`}`,
         featArtists: draft.featArtists.trim(),
-        audioUrl,
+        audioFile: draft.pendingFile,
+        audioUrlManual: manualUrl || undefined,
         durationMs: draft.durationMs,
         lyrics: draft.lyrics.trim(),
         videoUrl: draft.videoUrl.trim() || undefined,
-        plays: 0,
       })
-
-      if (draft.lyrics.trim()) {
-        saveCustomLyrics(
-          trackId,
-          draft.lyrics.trim(),
-          draft.durationMs > 0 ? draft.durationMs / 1000 : undefined,
-        )
-      }
     }
 
-    if (resolvedTracks.length === 0) {
+    if (publishTracks.length === 0) {
       setError('Adicione pelo menos uma faixa válida.')
       return
     }
 
     setIsPublishing(true)
-    try {
-      let finalCover = coverUrl.trim()
-      if (coverFile) {
-        finalCover = await fileToDataUrl(coverFile)
-      } else if (coverPreview) {
-        finalCover = coverPreview
-      }
-      if (!finalCover) {
-        finalCover = `https://picsum.photos/seed/${encodeURIComponent(releaseTitle)}/600/600`
-      }
+    setUploadPercent(0)
+    setUploadMessage('A preparar upload…')
 
-      saveUserRelease({
-        type,
-        title: releaseTitle,
+    try {
+      const published = await publishRelease({
+        userId,
         artistName: profile.name,
         artistHandle: profile.handle,
-        coverUrl: finalCover,
+        format: type,
+        title: releaseTitle,
         genre: genre.trim(),
         tags,
         description: description.trim(),
-        releaseDate: new Date().toISOString().slice(0, 10),
         visibility,
-        tracks: resolvedTracks,
+        coverFile,
+        coverUrlManual: coverFile ? undefined : coverUrl.trim() || undefined,
+        tracks: publishTracks,
+        onProgress: ({ percent, message }) => {
+          setUploadPercent(percent)
+          setUploadMessage(message)
+        },
       })
 
+      for (const track of published.tracks) {
+        if (track.lyrics.trim()) {
+          saveCustomLyrics(
+            track.id,
+            track.lyrics.trim(),
+            track.durationMs > 0 ? track.durationMs / 1000 : undefined,
+          )
+        }
+      }
+
+      setUploadPercent(100)
       setFeedback('Lançamento publicado! Redirecionando…')
       showToast({
         title: 'Lançamento publicado!',
-        subtitle: 'Redirecionando para o seu perfil…',
+        subtitle: 'Disponível no seu perfil e no Appwrite.',
         variant: 'success',
       })
-      window.setTimeout(() => navigate('/profile'), 900)
+      window.setTimeout(() => navigate('/profile?tab=releases'), 900)
     } catch (err) {
       const friendly =
         err instanceof Error
@@ -294,8 +303,9 @@ export function StudioUpload() {
             Upload de Lançamento
           </h1>
           <p className="mt-2 max-w-2xl text-sm text-[#94A3B8]">
-            Publique singles, EPs e álbuns no modo local. Os dados ficam no seu
-            navegador, prontos para migrar para um banco depois.
+            Publique singles, EPs e álbuns no Azuri Studio. Capas e áudios vão
+            para o Appwrite Storage; metadados ficam nas tabelas releases e
+            release_tracks.
           </p>
         </header>
 
@@ -368,7 +378,7 @@ export function StudioUpload() {
                 <input
                   ref={coverInputRef}
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
                   className="hidden"
                   onChange={(event) =>
                     void handleCoverFile(event.target.files?.[0] ?? null)
@@ -482,12 +492,34 @@ export function StudioUpload() {
               </p>
             )}
 
+            {isPublishing && (
+              <div className="space-y-2 rounded-xl border border-cyan-400/20 bg-cyan-400/5 px-3 py-3">
+                <div className="flex items-center justify-between gap-2 text-xs text-cyan-200">
+                  <span className="truncate">{uploadMessage || 'A enviar…'}</span>
+                  <span className="shrink-0 tabular-nums">{uploadPercent}%</span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-cyan-400 transition-[width] duration-300 ease-out"
+                    style={{ width: `${uploadPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={isPublishing}
               className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-cyan-400 px-5 py-3 text-sm font-bold text-[#0B0F19] shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-transform hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <UploadCloud className="h-4 w-4" strokeWidth={ICON_STROKE} />
+              {isPublishing ? (
+                <Loader2
+                  className="h-4 w-4 animate-spin"
+                  strokeWidth={ICON_STROKE}
+                />
+              ) : (
+                <UploadCloud className="h-4 w-4" strokeWidth={ICON_STROKE} />
+              )}
               {isPublishing ? 'Publicando…' : 'Publicar Lançamento'}
             </button>
           </section>
@@ -671,7 +703,7 @@ function TrackEditor({
             <input
               ref={audioInputRef}
               type="file"
-              accept="audio/mpeg,audio/wav,audio/ogg,audio/*,.mp3,.wav,.ogg"
+              accept="audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/x-m4a,audio/*,.mp3,.wav,.ogg,.m4a"
               className="hidden"
               onChange={onFileChange}
             />

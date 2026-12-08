@@ -10,6 +10,8 @@ export type UserTrack = {
   title: string
   featArtists: string
   audioUrl: string
+  /** ID do ficheiro no Appwrite Storage (quando enviado). */
+  audioFileId?: string
   durationMs: number
   lyrics: string
   plays: number
@@ -24,12 +26,16 @@ export type UserRelease = {
   artistName: string
   artistHandle: string
   coverUrl: string
+  /** ID do ficheiro de capa no Appwrite Storage (quando enviado). */
+  coverFileId?: string
   genre: string
   tags: string[]
   description: string
   releaseDate: string
   visibility: ReleaseVisibility
   tracks: UserTrack[]
+  /** Dono do lançamento (Appwrite userId). */
+  userId?: string
 }
 
 export type PreparedAudio = {
@@ -78,6 +84,7 @@ function normalizeTrack(track: UserTrack, index: number): UserTrack {
     title: track.title?.trim() || `Faixa ${index + 1}`,
     featArtists: track.featArtists?.trim() || '',
     audioUrl: track.audioUrl,
+    audioFileId: track.audioFileId?.trim() || undefined,
     durationMs:
       typeof track.durationMs === 'number' && Number.isFinite(track.durationMs)
         ? Math.max(0, Math.round(track.durationMs))
@@ -96,6 +103,7 @@ function normalizeRelease(release: UserRelease): UserRelease {
     artistName: release.artistName.trim(),
     artistHandle: release.artistHandle.trim(),
     coverUrl: release.coverUrl.trim(),
+    coverFileId: release.coverFileId?.trim() || undefined,
     genre: release.genre.trim(),
     tags: (release.tags ?? [])
       .map((tag) => tag.trim())
@@ -103,6 +111,7 @@ function normalizeRelease(release: UserRelease): UserRelease {
     description: release.description?.trim() || '',
     releaseDate: release.releaseDate || new Date().toISOString().slice(0, 10),
     visibility: release.visibility === 'private' ? 'private' : 'public',
+    userId: release.userId?.trim() || undefined,
     tracks: (release.tracks ?? [])
       .filter(isUserTrack)
       .map((track, index) => normalizeTrack(track, index)),
@@ -128,6 +137,11 @@ function writeReleases(releases: UserRelease[]) {
 
 export function getUserReleases(): UserRelease[] {
   return readReleasesRaw()
+}
+
+/** Substitui o espelho local (após sync Appwrite). */
+export function replaceUserReleases(releases: UserRelease[]): void {
+  writeReleases(releases.map(normalizeRelease))
 }
 
 export function getUserReleaseById(id: string): UserRelease | null {

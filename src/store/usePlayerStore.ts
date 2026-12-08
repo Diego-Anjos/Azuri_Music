@@ -344,25 +344,19 @@ async function startPlayback(
   const autoplay = options?.autoplay !== false
   const manualSelection = usePlayerStore.getState().manualSelection
 
-  // Uploads locais / data URLs / blob — Web Audio direto
-  if (track.audioUrl) {
-    const url = track.audioUrl
-    const needsProxy =
-      /^https?:\/\//i.test(url) &&
-      !url.startsWith('http://localhost:3001/') &&
-      !url.startsWith(window.location.origin)
-
+  // URL direta (release_tracks / upload Appwrite / blob / data) — <audio> sem YouTube/SC
+  if (track.audioUrl?.trim()) {
+    const url = track.audioUrl.trim()
     if (!isPlayRequestCurrent(requestId)) return
 
     consecutiveAutoSkipFails = 0
     usePlayerStore.setState({
-      localAudioUrl: needsProxy
-        ? buildStreamProxyUrl(trackStreamParams(track))
-        : url,
+      localAudioUrl: url,
       youtubeVideoId: null,
       isEqActive: false,
       isPlaying: autoplay,
       duration: track.duration_ms ? track.duration_ms / 1000 : 0,
+      lastStreamSource: null,
     })
     return
   }

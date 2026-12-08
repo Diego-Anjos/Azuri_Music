@@ -13,6 +13,8 @@ export type YoutubeResolveTrack = {
   name: string
   artists?: Array<{ name?: string }>
   duration_ms?: number
+  /** URL direta (Appwrite Storage / CDN) — não resolve YouTube/SoundCloud. */
+  audioUrl?: string
 }
 
 type ResolveResponse = {
@@ -415,6 +417,11 @@ export async function resolveAudioStream(
   track: YoutubeResolveTrack,
   signalOrOptions?: AbortSignal | ResolveYoutubeOptions,
 ): Promise<ResolvedAudioMatch | null> {
+  // Faixas do Studio / release_tracks já têm stream direto
+  if (track.audioUrl?.trim()) {
+    return null
+  }
+
   clearLegacyYoutubeCaches()
 
   const options = normalizeResolveOptions(signalOrOptions)
