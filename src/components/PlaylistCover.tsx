@@ -28,10 +28,17 @@ export function PlaylistCover({
   return (
     <div className={`overflow-hidden bg-[#0B0F19] ${className}`.trim()}>
       <img
+        key={src}
         src={src}
         alt={resolvedAlt}
         className={imgClassName}
         draggable={false}
+        onError={(event) => {
+          const img = event.currentTarget
+          if (img.dataset.fallback) return
+          img.dataset.fallback = '1'
+          img.src = DEFAULT_PLAYLIST_COVER_URL
+        }}
       />
     </div>
   )

@@ -1,4 +1,4 @@
-﻿import {
+import {
   AudioWaveform,
   BadgeCheck,
   Ban,
@@ -14,7 +14,6 @@
   Music2,
   Radio,
   Scale,
-  Search as SearchIcon,
   Shield,
   Sparkles,
   Type,
@@ -29,14 +28,24 @@ import {
   useId,
   useState,
   type FormEvent,
-  type ReactNode,
 } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   AuthModal,
   type AuthMode,
   type InfoModalKey,
 } from '../components/AuthModal'
+import {
+  CatalogShowcase,
+  LibraryShowcase,
+  LyricsShowcase,
+} from '../components/landing/LandingFeatureShowcases'
+import { LandingFooter } from '../components/landing/LandingFooter'
+import {
+  LandingHeader,
+  type LandingNavTarget,
+} from '../components/landing/LandingHeader'
+import { LandingInteractivePreview } from '../components/landing/LandingInteractivePreview'
 import { useAuth } from '../contexts/AuthContext'
 
 const ICON_STROKE = 1.5
@@ -56,14 +65,6 @@ type FooterModalContent = {
   topics: FooterModalTopic[]
   cta?: { label: string }
 }
-
-const FOOTER_LINKS: { key: InfoModalKey; label: string }[] = [
-  { key: 'sobre', label: 'Sobre o Azuri' },
-  { key: 'artistas', label: 'Recursos para Artistas' },
-  { key: 'diretrizes', label: 'Diretrizes' },
-  { key: 'privacidade', label: 'Privacidade' },
-  { key: 'termos', label: 'Termos' },
-]
 
 const FOOTER_MODAL_CONTENT: Record<InfoModalKey, FooterModalContent> = {
   sobre: {
@@ -202,23 +203,42 @@ const FOOTER_MODAL_CONTENT: Record<InfoModalKey, FooterModalContent> = {
 export function Landing() {
   const navigate = useNavigate()
   const location = useLocation()
-  const { isAuthenticated, isInitializing } = useAuth()
+  const {
+    isAuthenticated,
+    isInitializing,
+    isSigningOut,
+    authModalOpen,
+    authModalMode,
+    openAuthModal,
+    setAuthModalOpen,
+    setAuthModalMode,
+  } = useAuth()
   const [preview, setPreview] = useState<DevicePreview>('desktop')
   const [searchQuery, setSearchQuery] = useState('')
-  const [authOpen, setAuthOpen] = useState(false)
-  const [authMode, setAuthMode] = useState<AuthMode>('login')
   const [activeInfoModal, setActiveInfoModal] = useState<InfoModalKey | null>(
     null,
   )
 
-  // Deep-link de rota protegida: abre AuthModal na aba de login.
+  // Visitante tentou abrir rota privada manualmente → pede login.
+  // Nunca durante o logout (RequireAuth já redireciona sem openAuth).
+  // Vindo de /explore pelos links "Letras ao Vivo" / "Para Criadores".
+  useEffect(() => {
+    const state = location.state as { scrollTo?: string } | null
+    if (!state?.scrollTo) return
+    const id = state.scrollTo
+    // Sem cleanup: limpar o state re-executa o efeito antes do scroll.
+    window.setTimeout(() => scrollTo(id), 60)
+    navigate(location.pathname, { replace: true, state: {} })
+  }, [location.pathname, location.state, navigate])
+
   useEffect(() => {
     const state = location.state as { openAuth?: AuthMode } | null
     if (!state?.openAuth) return
-    setAuthMode(state.openAuth === 'signup' ? 'signup' : 'login')
-    setAuthOpen(true)
+    if (!isSigningOut) {
+      openAuthModal(state.openAuth === 'signup' ? 'signup' : 'login')
+    }
     navigate(location.pathname, { replace: true, state: {} })
-  }, [location.pathname, location.state, navigate])
+  }, [location.pathname, location.state, navigate, isSigningOut, openAuthModal])
 
   useEffect(() => {
     if (!isInitializing && isAuthenticated) {
@@ -227,8 +247,7 @@ export function Landing() {
   }, [isAuthenticated, isInitializing, navigate])
 
   function openAuth(mode: AuthMode) {
-    setAuthMode(mode)
-    setAuthOpen(true)
+    openAuthModal(mode)
   }
 
   function requireAuth(mode: AuthMode = 'login') {
@@ -239,106 +258,42 @@ export function Landing() {
     setActiveInfoModal(null)
   }
 
+  function goToExplore(query = '') {
+    const q = query.trim()
+    navigate(q ? `/explore?q=${encodeURIComponent(q)}` : '/explore')
+  }
+
   function handleSearchSubmit(event: FormEvent) {
     event.preventDefault()
-    const q = searchQuery.trim()
-    if (!q) return
-    requireAuth('login')
+    goToExplore(searchQuery)
   }
 
   function scrollTo(id: string) {
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
+  function handleNavigate(target: LandingNavTarget) {
+    if (target === 'explorar') goToExplore()
+    else scrollTo(target)
+  }
+
   return (
-    <div className="min-h-screen bg-[#080B12] text-white">
+    <div className="min-h-dvh w-full max-w-full overflow-x-hidden bg-[#080B12] supports-[overflow:clip]:overflow-x-clip text-white">
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(34,211,238,0.08),_transparent_55%)]" />
 
-      <header className="sticky top-0 z-40 border-b border-white/5 bg-[#080B12]/80 backdrop-blur-xl">
-        <div className="mx-auto flex h-20 max-w-7xl items-center justify-between gap-4 px-6">
-          <div className="flex min-w-0 items-center gap-6">
-            <Link to="/" className="flex shrink-0 items-center gap-2.5">
-              <img
-                src="/logo.png"
-                alt="Azuri Music"
-                className="h-10 w-10 object-contain drop-shadow-[0_0_12px_rgba(34,211,238,0.5)]"
-              />
-              <span className="hidden bg-gradient-to-r from-white to-cyan-400 bg-clip-text text-lg font-bold tracking-tight text-transparent sm:inline">
-                Azuri Music
-              </span>
-            </Link>
-
-            <nav className="hidden items-center gap-5 text-sm text-gray-400 lg:flex">
-              <button
-                type="button"
-                onClick={() => scrollTo('catalogo')}
-                className="transition-colors hover:text-white"
-              >
-                Explorar
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollTo('letras')}
-                className="transition-colors hover:text-white"
-              >
-                Letras ao Vivo
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollTo('estudio')}
-                className="transition-colors hover:text-white"
-              >
-                Para Criadores
-              </button>
-            </nav>
-          </div>
-
-          <form
-            onSubmit={handleSearchSubmit}
-            className="hidden w-full max-w-md flex-1 items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-4 py-2 text-sm transition-colors focus-within:border-cyan-400/60 md:flex"
-          >
-            <SearchIcon
-              className="h-4 w-4 shrink-0 text-gray-500"
-              strokeWidth={ICON_STROKE}
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Pesquisar artistas, faixas ou álbuns..."
-              className="w-full bg-transparent text-white outline-none placeholder:text-gray-500"
-            />
-          </form>
-
-          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-            <button
-              type="button"
-              onClick={() => openAuth('login')}
-              className="px-2 py-2 text-sm text-white transition-colors hover:text-cyan-400 sm:px-3"
-            >
-              Entrar
-            </button>
-            <button
-              type="button"
-              onClick={() => openAuth('signup')}
-              className="rounded-full bg-cyan-400 px-4 py-2 text-sm font-bold text-[#080B12] transition-all hover:bg-cyan-300 sm:px-5"
-            >
-              Criar conta
-            </button>
-            <button
-              type="button"
-              onClick={() => requireAuth('signup')}
-              className="hidden items-center gap-1.5 text-xs text-gray-500 transition-colors hover:text-cyan-400 sm:inline-flex"
-            >
-              <UploadCloud className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
-              Upload
-            </button>
-          </div>
-        </div>
-      </header>
+      <LandingHeader
+        onNavigate={handleNavigate}
+        searchValue={searchQuery}
+        onSearchChange={setSearchQuery}
+        onSearchSubmit={handleSearchSubmit}
+        onLogin={() => openAuth('login')}
+        onSignup={() => openAuth('signup')}
+        onUpload={() => requireAuth('signup')}
+        isAuthenticated={isAuthenticated}
+      />
 
       <main className="relative">
-        <section className="mx-auto max-w-7xl overflow-x-clip px-6 pb-16 pt-14 sm:pt-20">
+        <section className="mx-auto w-full max-w-7xl overflow-x-clip px-4 pb-16 pt-14 sm:px-6 sm:pt-20 lg:px-8">
           <div className="relative mx-auto mb-6 w-full max-w-4xl">
             <div
               className="pointer-events-none absolute inset-0 select-none"
@@ -458,7 +413,7 @@ export function Landing() {
           <div className="mt-10 flex items-center justify-center gap-8">
             {(
               [
-                { id: 'desktop', label: 'Desktop Web' },
+                { id: 'desktop', label: 'Desktop Experience' },
                 { id: 'mobile', label: 'Mobile Experience' },
               ] as const
             ).map((tab) => (
@@ -477,8 +432,8 @@ export function Landing() {
             ))}
           </div>
 
-          <div className="relative mx-auto mt-10 max-w-4xl">
-            {preview === 'desktop' ? <DesktopWireframe /> : <MobileHeroWireframe />}
+          <div className="relative mx-auto mt-10 w-full min-w-0 max-w-4xl">
+            <LandingInteractivePreview mode={preview} />
           </div>
 
           <div className="mt-12 flex flex-col items-center gap-4">
@@ -491,7 +446,7 @@ export function Landing() {
             </button>
             <button
               type="button"
-              onClick={() => requireAuth('login')}
+              onClick={() => goToExplore()}
               className="text-sm text-gray-400 underline-offset-4 transition-colors hover:text-cyan-400 hover:underline"
             >
               Ou explorar sem conta
@@ -501,29 +456,27 @@ export function Landing() {
 
         <section
           id="catalogo"
-          className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-12 px-6 py-20 lg:grid-cols-2 lg:gap-20"
+          className="mx-auto grid w-full max-w-7xl grid-cols-1 items-center gap-10 px-4 py-20 sm:px-6 lg:grid-cols-2 lg:px-8"
         >
           <FeatureCopy
             title="Mais faixas do momento. Mais da cena underground."
             body="Explore catálogos completos, descubra novos produtores e ouça com visualizador de ondas sonoras em tempo real."
             linkLabel="Explorar catálogo →"
-            onLink={() => requireAuth('login')}
+            onLink={() => goToExplore()}
           />
-          <PhoneShell>
-            <CatalogPhoneScreen />
-          </PhoneShell>
+          <div className="min-w-0">
+            <CatalogShowcase mode={preview} />
+          </div>
         </section>
 
         <section
           id="letras"
-          className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-12 px-6 py-20 lg:grid-cols-2 lg:gap-20"
+          className="mx-auto grid w-full max-w-7xl grid-cols-1 items-center gap-10 px-4 py-20 sm:px-6 lg:grid-cols-2 lg:px-8"
         >
-          <div className="order-2 lg:order-1">
-            <PhoneShell>
-              <LyricsPhoneScreen />
-            </PhoneShell>
+          <div className="order-2 min-w-0 lg:order-1">
+            <LyricsShowcase mode={preview} />
           </div>
-          <div className="order-1 lg:order-2">
+          <div className="order-1 min-w-0 lg:order-2">
             <FeatureCopy
               title="Letras sincronizadas. Sinta cada verso ao vivo."
               body="Acompanhe a letra linha por linha no ritmo exato da batida, com ajuste fino de tempo e modo karaoke imersivo."
@@ -535,7 +488,7 @@ export function Landing() {
 
         <section
           id="estudio"
-          className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-12 px-6 py-20 lg:grid-cols-2 lg:gap-20"
+          className="mx-auto grid w-full max-w-7xl grid-cols-1 items-center gap-10 px-4 py-20 sm:px-6 lg:grid-cols-2 lg:px-8"
         >
           <FeatureCopy
             title="Mais curtidas. Mais playlists. E espaço para sua arte."
@@ -543,9 +496,9 @@ export function Landing() {
             linkLabel="Acessar Estúdio →"
             onLink={() => requireAuth('signup')}
           />
-          <PhoneShell>
-            <StudioPhoneScreen />
-          </PhoneShell>
+          <div className="min-w-0">
+            <LibraryShowcase mode={preview} />
+          </div>
         </section>
 
         <section className="mx-auto max-w-3xl px-6 py-24 text-center">
@@ -562,62 +515,18 @@ export function Landing() {
         </section>
       </main>
 
-      <footer className="max-w-7xl mx-auto px-6 py-10 border-t border-white/10">
-        <div className="flex flex-col md:flex-row items-center justify-between gap-4 pb-6 border-b border-white/5">
-          <nav className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 text-xs text-gray-500 md:justify-start">
-            {FOOTER_LINKS.map(({ key, label }, index, arr) => (
-              <span key={key} className="inline-flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setActiveInfoModal(key)}
-                  className="cursor-pointer transition-colors hover:text-cyan-400"
-                >
-                  {label}
-                </button>
-                {index < arr.length - 1 && (
-                  <span className="text-gray-700" aria-hidden>
-                    •
-                  </span>
-                )}
-              </span>
-            ))}
-          </nav>
-          <p className="text-xs text-gray-500">
-            Idioma:{' '}
-            <span className="font-medium text-cyan-400">Português (Brasil)</span>
-          </p>
-        </div>
-
-        <div className="pt-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-gray-500">
-          <div className="flex items-center gap-2">
-            <img
-              src="/logo.png"
-              alt=""
-              className="w-5 h-5 object-contain opacity-80"
-              aria-hidden
-            />
-            <p>© 2026 Azuri Music. Todos os direitos reservados.</p>
-          </div>
-          <p className="text-center sm:text-right">
-            Plataforma Independente de Streaming &amp; Áudio{' '}
-            <span className="text-cyan-400" aria-hidden>
-              •
-            </span>{' '}
-            Brasil
-          </p>
-        </div>
-      </footer>
+      <LandingFooter onOpenInfo={setActiveInfoModal} />
 
       <AuthModal
-        mode={authMode}
-        onModeChange={setAuthMode}
-        onClose={() => setAuthOpen(false)}
+        mode={authModalMode}
+        onModeChange={setAuthModalMode}
+        onClose={() => setAuthModalOpen(false)}
         onSuccess={() => {
-          setAuthOpen(false)
+          setAuthModalOpen(false)
           navigate('/home')
         }}
         onOpenInfo={(key) => setActiveInfoModal(key)}
-        isOpen={authOpen}
+        isOpen={authModalOpen}
       />
 
       {activeInfoModal && (
@@ -646,8 +555,8 @@ function FeatureCopy({
   onLink: () => void
 }) {
   return (
-    <div>
-      <h2 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
+    <div className="min-w-0">
+      <h2 className="break-words text-2xl font-bold tracking-tight text-white sm:text-3xl">
         {title}
       </h2>
       <p className="mt-4 max-w-md text-base leading-relaxed text-gray-400">
@@ -664,238 +573,7 @@ function FeatureCopy({
   )
 }
 
-function PhoneShell({ children }: { children: ReactNode }) {
-  return (
-    <div className="mx-auto w-full max-w-[280px]">
-      <div className="rounded-[2.2rem] border-[1.5px] border-cyan-400/80 p-3 shadow-[0_0_40px_rgba(34,211,238,0.12)]">
-        <div className="overflow-hidden rounded-[1.7rem] border border-cyan-400/30 bg-[#0B0F19]">
-          <div className="flex justify-center py-2">
-            <div className="h-1.5 w-16 rounded-full bg-cyan-400/40" />
-          </div>
-          <div className="min-h-[420px] px-3 pb-4 pt-1">{children}</div>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function WaveBars({ bars = 18, className = '' }: { bars?: number; className?: string }) {
-  return (
-    <div className={`flex h-8 items-end gap-[3px] ${className}`}>
-      {Array.from({ length: bars }, (_, i) => (
-        <span
-          key={i}
-          className="azuri-wave-bar w-[3px] rounded-full bg-cyan-400/80"
-          style={{
-            height: `${30 + ((i * 37) % 70)}%`,
-            animationDelay: `${(i % 8) * 0.12}s`,
-          }}
-        />
-      ))}
-    </div>
-  )
-}
-
-function DesktopWireframe() {
-  return (
-    <div className="relative mx-auto">
-      <div className="overflow-hidden rounded-2xl border border-cyan-400/70 bg-[#0B0F19]/90 shadow-[0_0_40px_rgba(34,211,238,0.12)]">
-        <div className="flex items-center gap-2 border-b border-cyan-400/20 px-4 py-3">
-          <span className="h-2.5 w-2.5 rounded-full border border-cyan-400/60" />
-          <span className="h-2.5 w-2.5 rounded-full border border-cyan-400/40" />
-          <span className="h-2.5 w-2.5 rounded-full border border-cyan-400/30" />
-          <div className="ml-4 h-5 flex-1 rounded-md border border-cyan-400/20 bg-cyan-400/5" />
-        </div>
-
-        <div className="flex min-h-[280px] sm:min-h-[340px]">
-          <aside className="hidden w-36 shrink-0 flex-col gap-3 border-r border-cyan-400/20 p-4 sm:flex">
-            {['Home', 'Search', 'Library'].map((item) => (
-              <div
-                key={item}
-                className="h-7 rounded-full border border-cyan-400/25 bg-cyan-400/[0.04] px-3 text-[10px] leading-7 text-cyan-300/70"
-              >
-                {item}
-              </div>
-            ))}
-            <div className="mt-auto space-y-2">
-              {[1, 2, 3].map((n) => (
-                <div
-                  key={n}
-                  className="h-2 rounded-full bg-cyan-400/15"
-                  style={{ width: `${50 + n * 12}%` }}
-                />
-              ))}
-            </div>
-          </aside>
-
-          <div className="flex min-w-0 flex-1 flex-col p-4 sm:p-6">
-            <div className="flex gap-4">
-              <div className="h-24 w-24 shrink-0 rounded-lg border border-cyan-400/50 bg-gradient-to-br from-cyan-400/20 to-transparent sm:h-32 sm:w-32" />
-              <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">
-                <div className="h-3 w-24 rounded-full bg-cyan-400/40" />
-                <div className="h-5 w-40 max-w-full rounded-full bg-white/80" />
-                <div className="h-2.5 w-28 rounded-full bg-cyan-400/25" />
-                <WaveBars bars={22} className="mt-2 max-w-[220px]" />
-              </div>
-            </div>
-
-            <div className="mt-6 space-y-2.5">
-              {[88, 72, 95, 60].map((w, i) => (
-                <div key={i} className="flex items-center gap-3">
-                  <div className="h-8 w-8 rounded border border-cyan-400/30 bg-cyan-400/10" />
-                  <div
-                    className="h-2.5 rounded-full bg-white/20"
-                    style={{ width: `${w}%` }}
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3 border-t border-cyan-400/25 px-4 py-3">
-          <div className="h-9 w-9 rounded border border-cyan-400/40 bg-cyan-400/15" />
-          <div className="min-w-0 flex-1">
-            <div className="h-2.5 w-28 rounded-full bg-white/70" />
-            <div className="mt-1.5 h-2 w-16 rounded-full bg-cyan-400/30" />
-          </div>
-          <WaveBars bars={12} className="hidden h-5 sm:flex" />
-          <div className="flex items-center gap-2">
-            <div className="h-6 w-6 rounded-full border border-cyan-400/50" />
-            <div className="h-8 w-8 rounded-full bg-cyan-400/80" />
-            <div className="h-6 w-6 rounded-full border border-cyan-400/50" />
-          </div>
-        </div>
-      </div>
-
-      <div className="absolute -bottom-6 -right-2 w-[140px] sm:-right-4 sm:w-[160px]">
-        <div className="rounded-[1.6rem] border-[1.5px] border-cyan-400/80 bg-[#080B12] p-2 shadow-[0_0_30px_rgba(34,211,238,0.2)]">
-          <div className="overflow-hidden rounded-[1.2rem] border border-cyan-400/25 bg-[#0B0F19] p-2.5">
-            <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-cyan-400/40" />
-            <div className="mb-2 h-16 rounded-lg border border-cyan-400/40 bg-cyan-400/10" />
-            <WaveBars bars={10} className="mb-2 h-5" />
-            <div className="space-y-1.5">
-              <div className="h-1.5 w-full rounded-full bg-white/25" />
-              <div className="h-1.5 w-3/4 rounded-full bg-cyan-400/30" />
-              <div className="h-1.5 w-1/2 rounded-full bg-white/15" />
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function MobileHeroWireframe() {
-  return (
-    <div className="mx-auto flex justify-center py-4">
-      <div className="w-full max-w-[300px]">
-        <PhoneShell>
-          <div className="space-y-3">
-            <div className="h-4 w-24 rounded-full bg-cyan-400/40" />
-            <div className="h-36 rounded-xl border border-cyan-400/50 bg-gradient-to-br from-cyan-400/20 to-transparent" />
-            <WaveBars bars={16} />
-            <div className="space-y-2 pt-2">
-              {[1, 2, 3, 4].map((n) => (
-                <div key={n} className="flex items-center gap-2">
-                  <div className="h-9 w-9 rounded-md border border-cyan-400/35 bg-cyan-400/10" />
-                  <div className="flex-1 space-y-1.5">
-                    <div className="h-2 rounded-full bg-white/40" style={{ width: `${70 - n * 8}%` }} />
-                    <div className="h-1.5 w-1/2 rounded-full bg-cyan-400/25" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </PhoneShell>
-      </div>
-    </div>
-  )
-}
-
-function CatalogPhoneScreen() {
-  const tracks = [
-    { title: 'Neon Drift', artist: 'Azuri Lab' },
-    { title: 'Midnight Grid', artist: 'Void Pulse' },
-    { title: 'Cyan Rain', artist: 'Low Signal' },
-    { title: 'Echo Chamber', artist: 'Soft Static' },
-  ]
-
-  return (
-    <div className="space-y-3">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-400/80">
-        Em alta
-      </p>
-      <WaveBars bars={14} className="mb-1" />
-      {tracks.map((track) => (
-        <div key={track.title} className="flex items-center gap-2.5">
-          <div className="h-9 w-9 rounded-md border border-cyan-400/40 bg-cyan-400/10" />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-xs font-medium text-white">{track.title}</p>
-            <p className="truncate text-[10px] text-gray-500">{track.artist}</p>
-          </div>
-          <div className="h-1 w-8 rounded-full bg-cyan-400/30" />
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function LyricsPhoneScreen() {
-  const lines = [
-    'Luzes frias no asfalto',
-    'O baixo ecoa no peito',
-    'Cyan cortando a noite',
-    'Sem limites, só o beat',
-  ]
-
-  return (
-    <div className="flex min-h-[380px] flex-col justify-center gap-5 px-1 text-center">
-      {lines.map((line, index) => (
-        <p
-          key={line}
-          className={
-            index === 2
-              ? 'text-base font-semibold text-cyan-400 drop-shadow-[0_0_12px_rgba(34,211,238,0.55)]'
-              : 'text-sm text-gray-500'
-          }
-        >
-          {line}
-        </p>
-      ))}
-    </div>
-  )
-}
-
-function StudioPhoneScreen() {
-  const tiles = ['Night Drive', 'Synthwave', 'Underground', 'Azuri Mix']
-
-  return (
-    <div className="space-y-4">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-400/80">
-        Sua arte
-      </p>
-      <div className="grid grid-cols-2 gap-2.5">
-        {tiles.map((title) => (
-          <div key={title} className="space-y-1.5">
-            <div className="aspect-square rounded-lg border border-cyan-400/45 bg-gradient-to-br from-cyan-400/20 to-transparent" />
-            <p className="truncate text-[10px] text-gray-300">{title}</p>
-          </div>
-        ))}
-      </div>
-      <div className="flex items-center gap-2 pt-2">
-        {[1, 2, 3, 4].map((n) => (
-          <div
-            key={n}
-            className="h-8 w-8 rounded-full border border-cyan-400/50 bg-cyan-400/10"
-          />
-        ))}
-      </div>
-    </div>
-  )
-}
-
-function InfoModal({
+export function InfoModal({
   modalKey,
   onClose,
   onStudioCta,
@@ -924,7 +602,7 @@ function InfoModal({
       onClick={onClose}
     >
       <div
-        className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-cyan-400/30 bg-[#0D1322]/95 p-6 text-left shadow-[0_0_50px_rgba(34,211,238,0.15)] sm:p-8"
+        className="max-h-[90dvh] w-[calc(100vw-2rem)] max-w-2xl overflow-y-auto overscroll-contain rounded-2xl border border-cyan-400/30 bg-[#0D1322]/95 p-5 text-left shadow-[0_0_50px_rgba(34,211,238,0.15)] sm:p-8"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-6 flex items-start justify-between gap-4">
@@ -950,7 +628,7 @@ function InfoModal({
             type="button"
             aria-label="Fechar"
             onClick={onClose}
-            className="rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/5 hover:text-white"
+            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/5 hover:text-white"
           >
             <X className="h-5 w-5" strokeWidth={ICON_STROKE} />
           </button>

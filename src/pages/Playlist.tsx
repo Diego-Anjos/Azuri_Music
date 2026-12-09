@@ -1,6 +1,7 @@
 import { Clock3, Play } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
+import { CoverImage } from '../components/CoverImage'
 import { PlaylistCover } from '../components/PlaylistCover'
 import {
   getPlaylistById,
@@ -57,7 +58,7 @@ function formatDuration(ms: number) {
 function PlaylistSkeleton() {
   return (
     <div className="animate-pulse">
-      <header className="flex flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
+      <header className="flex min-w-0 flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
         <div className="size-48 shrink-0 rounded-md bg-[#111827] sm:size-56" />
         <div className="min-w-0 flex-1 space-y-3 pb-1">
           <div className="h-3 w-16 rounded bg-white/10" />
@@ -183,7 +184,7 @@ export function Playlist() {
   }
 
   return (
-    <main className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-gradient-to-b from-[#1E293B] to-[#0B0F19]">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-28">
       {isLoading && <PlaylistSkeleton />}
 
       {!isLoading && error && (
@@ -192,7 +193,7 @@ export function Playlist() {
 
       {!isLoading && !error && playlist && (
         <>
-          <header className="flex flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
+          <header className="flex min-w-0 flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
             {playlist.imageUrl ? (
               <PlaylistCover
                 coverUrl={playlist.imageUrl}
@@ -207,11 +208,11 @@ export function Playlist() {
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-[#F8FAFC]">
                 Playlist
               </p>
-              <h1 className="mb-3 text-4xl font-bold tracking-tight text-[#F8FAFC] sm:text-5xl md:text-6xl">
+              <h1 className="mb-3 break-words text-3xl font-bold tracking-tight text-[#F8FAFC] [overflow-wrap:anywhere] sm:text-5xl md:text-6xl">
                 {playlist.name}
               </h1>
               {playlist.description && (
-                <p className="mb-3 line-clamp-2 text-sm text-[#94A3B8]">
+                <p className="mb-3 line-clamp-2 break-words text-sm text-[#94A3B8]">
                   {playlist.description.replace(/<[^>]+>/g, '')}
                 </p>
               )}
@@ -272,15 +273,12 @@ export function Playlist() {
                     </div>
 
                     <div className="flex min-w-0 items-center gap-3">
-                      {coverUrl ? (
-                        <img
-                          src={coverUrl}
-                          alt={track.name}
-                          className="size-10 shrink-0 rounded object-cover"
-                        />
-                      ) : (
-                        <div className="size-10 shrink-0 rounded bg-[#111827]" />
-                      )}
+                      <CoverImage
+                        src={coverUrl}
+                        alt={track.name}
+                        className="size-10 shrink-0 rounded"
+                        iconClassName="size-4"
+                      />
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium text-[#F8FAFC]">
                           {track.name}
@@ -295,7 +293,7 @@ export function Playlist() {
                       {artistName}
                     </p>
 
-                    <p className="text-right text-sm text-[#94A3B8]">
+                    <p className="text-right text-sm tabular-nums text-[#94A3B8]">
                       {formatDuration(track.duration_ms)}
                     </p>
                   </li>
@@ -312,6 +310,6 @@ export function Playlist() {
           </section>
         </>
       )}
-    </main>
+    </div>
   )
 }

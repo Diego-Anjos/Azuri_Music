@@ -119,7 +119,7 @@ export function Album() {
   }
 
   return (
-    <div className="min-h-full w-full pb-36">
+    <div className="min-h-full w-full min-w-0 pb-36 md:pb-28">
       {/* HERO IMERSIVO — fundo full-bleed, conteúdo alinhado ao grid */}
       <div className="relative w-full overflow-hidden bg-[#0B0F19]">
         {coverUrl && (
@@ -130,7 +130,7 @@ export function Album() {
         )}
         <div className="absolute inset-0 bg-gradient-to-t from-[#0B0F19] via-[#0B0F19]/85 to-transparent" />
 
-        <div className="relative z-10 mx-auto flex max-w-[1600px] flex-col items-center gap-4 px-4 pb-8 pt-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-10">
+        <div className="relative z-10 mx-auto flex min-w-0 max-w-[1600px] flex-col items-center gap-4 px-4 pb-8 pt-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-10">
           {coverUrl ? (
             <img
               src={coverUrl}
@@ -148,7 +148,7 @@ export function Album() {
               {albumTypeLabel(album.album_type)}
             </span>
 
-            <h1 className="mb-3 line-clamp-2 text-2xl font-black tracking-tight text-white sm:text-4xl md:text-5xl">
+            <h1 className="mb-3 line-clamp-2 break-words text-2xl font-black tracking-tight text-white sm:text-4xl md:text-5xl">
               {album.name}
             </h1>
 
@@ -202,12 +202,12 @@ export function Album() {
       </div>
 
       {/* AÇÕES + LAYOUT 2 COLUNAS */}
-      <div className="mx-auto max-w-[1600px] px-4 md:px-8">
+      <div className="mx-auto min-w-0 max-w-[1600px] px-4 md:px-8">
         <div className="flex flex-wrap items-center gap-4 py-6">
           <button
             type="button"
             onClick={handlePlayAll}
-            className="flex h-14 w-14 items-center justify-center rounded-full bg-cyan-400 text-black shadow-[0_0_20px_rgba(34,211,238,0.4)] transition-transform hover:scale-105"
+            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-black shadow-[0_0_20px_rgba(34,211,238,0.4)] transition-transform hover:scale-105"
             aria-label="Tocar álbum"
           >
             <Play

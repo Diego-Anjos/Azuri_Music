@@ -96,10 +96,10 @@ export function AddToPlaylistModal({
       }}
     >
       <div
-        className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl"
+        className="flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl sm:max-w-sm"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
           <h2
             id="azuri-add-playlist-title"
             className="text-base font-bold text-white"
@@ -112,16 +112,16 @@ export function AddToPlaylistModal({
               event.stopPropagation()
               onClose()
             }}
-            className="rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
+            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
             aria-label="Fechar"
           >
             <X className="h-4 w-4" strokeWidth={ICON_STROKE} />
           </button>
         </div>
 
-        <p className="mb-3 truncate text-xs text-gray-400">{track.name}</p>
+        <p className="mb-3 shrink-0 truncate text-xs text-gray-400">{track.name}</p>
 
-        <form onSubmit={handleCreate} className="mb-4 flex gap-2">
+        <form onSubmit={handleCreate} className="mb-4 flex shrink-0 gap-2">
           <input
             type="text"
             value={newName}
@@ -132,14 +132,14 @@ export function AddToPlaylistModal({
           <button
             type="submit"
             disabled={!newName.trim()}
-            className="inline-flex items-center gap-1 rounded-xl bg-cyan-400 px-3 py-2 text-xs font-bold text-black transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-cyan-400 px-3 py-2 text-xs font-bold text-black transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
             Criar
           </button>
         </form>
 
-        <ul className="max-h-64 space-y-1 overflow-y-auto pr-1">
+        <ul className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-1 sm:max-h-64">
           {playlists.map((playlist) => (
             <li key={playlist.id}>
               <button

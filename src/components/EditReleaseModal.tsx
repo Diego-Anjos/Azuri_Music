@@ -216,9 +216,9 @@ export function EditReleaseModal({
         aria-modal="true"
         aria-labelledby={titleId}
         onClick={(event) => event.stopPropagation()}
-        className="relative flex max-h-[min(92vh,860px)] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
+        className="relative flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
       >
-        <div className="flex shrink-0 items-start justify-between gap-3 px-6 pt-5 pb-3">
+        <div className="flex shrink-0 items-start justify-between gap-3 px-4 pt-5 pb-3 sm:px-6">
           <div className="flex min-w-0 items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-400">
               <Pencil className="h-5 w-5" strokeWidth={ICON_STROKE} />
@@ -238,14 +238,14 @@ export function EditReleaseModal({
             onClick={onClose}
             disabled={saving}
             aria-label="Fechar"
-            className="cursor-pointer rounded-full p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
+            className="shrink-0 cursor-pointer rounded-full p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
           >
             <X className="h-5 w-5" strokeWidth={ICON_STROKE} />
           </button>
         </div>
 
         <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 pb-4">
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 pb-4 sm:px-6">
             <div
               onDragOver={(event) => {
                 event.preventDefault()
@@ -370,7 +370,7 @@ export function EditReleaseModal({
                 {tracks.map((track, index) => (
                   <div
                     key={track.id}
-                    className="space-y-3 rounded-2xl border border-white/10 bg-[#0B0F19]/70 p-4"
+                    className="min-w-0 space-y-3 rounded-2xl border border-white/10 bg-[#0B0F19]/70 p-3 sm:p-4"
                   >
                     <p className="text-xs font-bold uppercase tracking-wide text-cyan-300">
                       Faixa {index + 1}
@@ -420,7 +420,7 @@ export function EditReleaseModal({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/10 px-6 py-4">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/10 px-4 py-3 sm:px-6 sm:py-4">
             <button
               type="button"
               onClick={onClose}
@@ -432,7 +432,7 @@ export function EditReleaseModal({
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-2 rounded-full bg-cyan-400 px-5 py-2 text-sm font-bold text-[#0B0F19] shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-transform hover:scale-[1.02] disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex shrink-0 items-center gap-2 rounded-full bg-cyan-400 px-5 py-2 text-sm font-bold text-[#0B0F19] shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-transform hover:scale-[1.02] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {saving && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={ICON_STROKE} />}
               {saving ? 'Salvando…' : 'Salvar alterações'}

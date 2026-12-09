@@ -26,14 +26,14 @@ export function VideoEmbed() {
 
   if (!videoId || !embedSrc) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-black text-sm text-slate-400">
+      <div className="flex h-dvh w-full items-center justify-center bg-black text-sm text-slate-400">
         Vídeo não informado
       </div>
     )
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-black">
+    <div className="h-dvh w-full overflow-hidden bg-black">
       <iframe
         title="Azuri video embed"
         src={embedSrc}

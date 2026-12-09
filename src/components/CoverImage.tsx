@@ -10,6 +10,11 @@ type CoverImageProps = {
   iconClassName?: string
 }
 
+function isRenderableSrc(src: string | null | undefined): src is string {
+  const trimmed = src?.trim() ?? ''
+  return isHttpUrl(trimmed) || /^(data:image\/|blob:|\/(?!\/))/i.test(trimmed)
+}
+
 export function CoverImage({
   src,
   alt = '',
@@ -22,7 +27,7 @@ export function CoverImage({
     setFailed(false)
   }, [src])
 
-  if (!isHttpUrl(src) || failed) {
+  if (!isRenderableSrc(src) || failed) {
     return (
       <div
         role="img"

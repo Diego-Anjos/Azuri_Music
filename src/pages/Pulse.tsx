@@ -237,7 +237,7 @@ export function Pulse() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[#070d14] pb-32">
+    <div className="min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#070d14] pb-36 md:pb-28">
       <div className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-[radial-gradient(ellipse_at_top,_rgba(34,211,238,0.12),_transparent_60%)]" />
 
       <div className="relative mx-auto max-w-[1600px] space-y-6 px-4 py-6 md:px-8 md:py-8">
@@ -396,7 +396,7 @@ export function Pulse() {
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           {/* DNA Musical */}
-          <section className="rounded-3xl border border-white/10 bg-white/[0.03] p-4 backdrop-blur-xl sm:p-5 xl:col-span-4">
+          <section className="min-w-0 rounded-3xl border border-white/10 bg-white/[0.03] p-4 backdrop-blur-xl sm:p-5 xl:col-span-4">
             <h2 className="text-base font-semibold text-slate-50">
               DNA Musical
             </h2>
@@ -430,7 +430,7 @@ export function Pulse() {
           </section>
 
           {/* Rankings */}
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:col-span-8">
+          <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2 xl:col-span-8">
             <RankingCard title="Top Artistas">
               {stats.topArtists.map((artist, index) => (
                 <li key={artist.artistId}>

@@ -101,8 +101,8 @@ export function TopNavControls() {
   }
 
   return (
-    <header className="sticky top-0 z-30 flex items-center justify-between gap-2 bg-[#0B0F19]/80 px-4 py-3 backdrop-blur-md md:px-8">
-      <div className="hidden items-center gap-2 sm:flex">
+    <header className="sticky top-0 z-50 flex min-w-0 items-center justify-between gap-2 bg-[#0B0F19]/80 px-3 py-3 backdrop-blur-md sm:px-4 md:px-8">
+      <div className="hidden shrink-0 items-center gap-2 sm:flex">
         <button
           type="button"
           title="Voltar"
@@ -126,39 +126,43 @@ export function TopNavControls() {
 
       <div className="sm:hidden" aria-hidden />
 
-      <div className="flex items-center gap-2.5">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
         <button
           type="button"
+          aria-label="Upload"
           aria-current={isUploadActive ? 'page' : undefined}
           onClick={() => navigate('/studio/upload')}
-          className={`flex items-center gap-2 rounded-full border border-cyan-300/40 bg-gradient-to-r from-[#00d4ff] to-[#0099ff] px-4 py-2 text-sm font-semibold text-[#041019] transition-all duration-200 hover:brightness-110 hover:shadow-[0_0_24px_rgba(0,212,255,0.55)] active:scale-95 ${
+          className={`flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-300/40 bg-gradient-to-r from-[#00d4ff] to-[#0099ff] px-3 py-1.5 text-xs font-semibold text-[#041019] transition-all duration-200 hover:brightness-110 hover:shadow-[0_0_24px_rgba(0,212,255,0.55)] active:scale-95 sm:gap-2 sm:px-4 sm:py-2 sm:text-sm ${
             isUploadActive
               ? 'shadow-[0_0_26px_rgba(0,212,255,0.65)] ring-2 ring-cyan-300/60'
               : 'shadow-[0_0_18px_rgba(0,212,255,0.35)]'
           }`}
         >
-          <UploadCloud className="h-4 w-4 text-[#041019]" strokeWidth={2.2} />
-          <span className="hidden text-[#041019] sm:inline">Upload</span>
+          <UploadCloud
+            className="h-4 w-4 shrink-0 text-[#041019]"
+            strokeWidth={2.2}
+          />
+          <span className="text-[#041019]">Upload</span>
         </button>
 
-        <div className="relative" ref={menuRef}>
+        <div className="relative min-w-0" ref={menuRef}>
         <button
           type="button"
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((open) => !open)}
-          className="flex cursor-pointer items-center gap-2.5 rounded-full border border-white/10 bg-white/5 py-1 pl-1.5 pr-3.5 transition-all hover:border-cyan-400/50 hover:bg-white/10"
+          className="flex min-w-0 cursor-pointer items-center gap-2 rounded-full border border-white/10 bg-white/5 py-1 pl-1.5 pr-2.5 transition-all hover:border-cyan-400/50 hover:bg-white/10 sm:gap-2.5 sm:pr-3.5"
         >
           <img
             src={profile.avatarUrl}
             alt=""
-            className="h-7 w-7 rounded-full object-cover ring-1 ring-cyan-400/60"
+            className="h-7 w-7 shrink-0 rounded-full bg-[#111827] object-cover ring-1 ring-cyan-400/60"
           />
-          <span className="hidden max-w-[11rem] truncate text-sm font-medium text-white sm:block">
+          <span className="min-w-0 max-w-[130px] truncate text-sm font-medium text-white sm:max-w-[200px]">
             {formatHandle(profile)}
           </span>
           <ChevronDown
-            className={`h-4 w-4 text-[#94A3B8] transition-transform ${
+            className={`h-4 w-4 shrink-0 text-[#94A3B8] transition-transform ${
               menuOpen ? 'rotate-180' : ''
             }`}
             strokeWidth={ICON_STROKE}
@@ -168,7 +172,7 @@ export function TopNavControls() {
         {menuOpen && (
           <div
             role="menu"
-            className="absolute right-0 z-50 mt-2 w-52 rounded-xl border border-white/10 bg-[#111827]/95 py-1.5 shadow-2xl backdrop-blur-xl"
+            className="absolute right-0 z-[60] mt-2 w-52 max-w-[calc(100vw-1.5rem)] rounded-xl border border-white/10 bg-[#111827]/95 py-1.5 shadow-2xl backdrop-blur-xl"
           >
             <button
               type="button"

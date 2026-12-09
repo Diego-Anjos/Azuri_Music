@@ -70,10 +70,10 @@ function SyncStatusBadge({
     <span
       role="status"
       aria-live="polite"
-      className={`inline-flex items-center gap-1.5 text-xs ${view.tone}`}
+      className={`inline-flex min-w-0 items-center gap-1.5 text-xs ${view.tone}`}
     >
       <view.Icon
-        className={`size-3.5 ${view.spin ? 'animate-spin' : ''}`}
+        className={`size-3.5 shrink-0 ${view.spin ? 'animate-spin' : ''}`}
         strokeWidth={ICON_STROKE}
       />
       {view.text}
@@ -98,7 +98,7 @@ function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className="flex w-full items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3.5 text-left transition-colors hover:border-cyan-400/30 hover:bg-white/[0.05]"
+      className="flex w-full min-w-0 items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-3.5 sm:gap-4 sm:px-4 text-left transition-colors hover:border-cyan-400/30 hover:bg-white/[0.05]"
     >
       <span className="min-w-0">
         <span className="block text-sm font-medium text-[#F8FAFC]">{label}</span>
@@ -137,15 +137,15 @@ function EqSlider({
   const percent = ((value + 12) / 24) * 100
 
   return (
-    <div className="rounded-xl border border-white/5 bg-white/[0.02] px-3 py-3">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <div>
+    <div className="min-w-0 touch-manipulation rounded-xl border border-white/5 bg-white/[0.02] px-3 py-3">
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <div className="min-w-0">
           <p className="text-xs font-medium text-[#F8FAFC]">
             {label}{' '}
             <span className="text-[#94A3B8]">· {hint}</span>
           </p>
         </div>
-        <span className="text-[11px] font-semibold tabular-nums text-cyan-300">
+        <span className="shrink-0 text-[11px] font-semibold tabular-nums text-cyan-300">
           {value > 0 ? `+${value}` : value} dB
         </span>
       </div>
@@ -160,7 +160,7 @@ function EqSlider({
         style={{
           background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${percent}%, rgba(255,255,255,0.12) ${percent}%, rgba(255,255,255,0.12) 100%)`,
         }}
-        className="h-1.5 w-full cursor-pointer appearance-none rounded-full outline-none [&::-moz-range-thumb]:size-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-3.5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_10px_rgba(34,211,238,0.65)]"
+        className="h-1.5 w-full cursor-pointer touch-manipulation appearance-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/40 [&::-moz-range-thumb]:size-5 sm:[&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_10px_rgba(34,211,238,0.65)] sm:[&::-webkit-slider-thumb]:size-4"
       />
     </div>
   )
@@ -321,11 +321,11 @@ export function Settings() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-b from-[#1E293B] via-[#0B0F19] to-[#0B0F19] pb-32">
-      <div className="mx-auto max-w-3xl px-4 pt-2 md:px-8 md:pt-4">
+    <div className="min-h-0 min-w-0 flex-1 bg-gradient-to-b from-[#1E293B] via-[#0B0F19] to-[#0B0F19] pb-36 md:pb-28">
+      <div className="mx-auto min-w-0 max-w-3xl px-4 pt-2 md:px-8 md:pt-4">
         <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h1 className="text-3xl font-bold text-[#F8FAFC]">Configurações</h1>
+            <h1 className="text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Configurações</h1>
             <p className="mt-2 text-sm text-[#94A3B8]">
               Qualidade, equalizador e experiência de reprodução.
             </p>
@@ -334,7 +334,7 @@ export function Settings() {
         </header>
 
         {/* Bloco 1 — Qualidade */}
-        <section className="mb-5 rounded-2xl border border-white/10 bg-[#111827]/70 p-6 backdrop-blur-md">
+        <section className="mb-5 min-w-0 rounded-2xl border border-white/10 bg-[#111827]/70 p-4 backdrop-blur-md sm:p-6">
           <h2 className="text-lg font-semibold text-[#F8FAFC]">
             Qualidade de Áudio
           </h2>
@@ -342,7 +342,7 @@ export function Settings() {
             Streaming e reprodução — escolhida ao solicitar streams no backend.
           </p>
 
-          <div className="mt-5 grid gap-3 sm:grid-cols-2">
+          <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
             {QUALITY_OPTIONS.map((option) => {
               const active = settings.quality === option.id
               return (
@@ -350,14 +350,14 @@ export function Settings() {
                   key={option.id}
                   type="button"
                   onClick={() => handleQuality(option.id)}
-                  className={`rounded-xl border p-4 text-left transition-all ${
+                  className={`min-w-0 rounded-xl border p-4 text-left transition-all ${
                     active
                       ? 'border-cyan-400 bg-cyan-500/10 shadow-[0_0_24px_rgba(34,211,238,0.12)]'
                       : 'border-white/10 bg-white/[0.02] hover:border-white/20 hover:bg-white/[0.04]'
                   }`}
                 >
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="font-semibold text-[#F8FAFC]">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                    <span className="min-w-0 font-semibold text-[#F8FAFC]">
                       {option.title}
                     </span>
                     <span className="text-xs font-medium text-cyan-300">
@@ -374,7 +374,7 @@ export function Settings() {
         </section>
 
         {/* Bloco 2 — Equalizador */}
-        <section className="mb-5 rounded-2xl border border-white/10 bg-[#111827]/70 p-6 backdrop-blur-md">
+        <section className="mb-5 min-w-0 rounded-2xl border border-white/10 bg-[#111827]/70 p-4 backdrop-blur-md sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-lg font-semibold text-[#F8FAFC]">
@@ -386,17 +386,17 @@ export function Settings() {
               </p>
             </div>
             {isEqActive ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300">
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300">
                 <span
-                  className="h-1.5 w-1.5 rounded-full bg-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.9)]"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.9)]"
                   aria-hidden
                 />
                 Processamento Ativo (Web Audio)
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200/90">
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200/90">
                 <span
-                  className="h-1.5 w-1.5 rounded-full bg-amber-400"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
                   aria-hidden
                 />
                 Modo Externo (Abra ou toque uma faixa via stream direto para
@@ -414,7 +414,7 @@ export function Settings() {
             />
           </div>
 
-          <div className="mt-5 flex flex-wrap gap-2">
+          <div className="no-scrollbar -mx-2 mt-5 flex snap-x gap-2 overflow-x-auto px-2 py-2 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0">
             {EQ_PRESET_OPTIONS.map((preset) => {
               const active = settings.eqPreset === preset.id
               return (
@@ -422,7 +422,7 @@ export function Settings() {
                   key={preset.id}
                   type="button"
                   onClick={() => handlePreset(preset.id)}
-                  className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all ${
+                  className={`shrink-0 snap-start rounded-full border px-3.5 py-2 text-xs font-medium transition-all sm:py-1.5 ${
                     active
                       ? 'border-cyan-400 bg-cyan-500/15 text-cyan-300'
                       : 'border-white/10 bg-white/[0.03] text-[#94A3B8] hover:border-white/20 hover:text-[#F8FAFC]'
@@ -434,7 +434,7 @@ export function Settings() {
             })}
           </div>
 
-          <div className="mt-6 grid gap-3 sm:grid-cols-2">
+          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
             {EQ_BAND_META.map((band) => (
               <EqSlider
                 key={band.key}
@@ -448,7 +448,7 @@ export function Settings() {
         </section>
 
         {/* Bloco 3 — Experiência */}
-        <section className="mb-5 rounded-2xl border border-white/10 bg-[#111827]/70 p-6 backdrop-blur-md">
+        <section className="mb-5 min-w-0 rounded-2xl border border-white/10 bg-[#111827]/70 p-4 backdrop-blur-md sm:p-6">
           <h2 className="text-lg font-semibold text-[#F8FAFC]">
             Experiência de Reprodução
           </h2>
@@ -471,9 +471,9 @@ export function Settings() {
             />
           </div>
 
-          <div className="mt-5 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-4">
+          <div className="mt-5 touch-manipulation rounded-xl border border-white/10 bg-white/[0.03] px-3 py-4 sm:px-4">
             <div className="mb-3 flex items-center justify-between gap-3">
-              <div>
+              <div className="min-w-0">
                 <p className="text-sm font-medium text-[#F8FAFC]">
                   Transição suave (Crossfade)
                 </p>
@@ -481,7 +481,7 @@ export function Settings() {
                   Fade entre faixas de 0s a 12s.
                 </p>
               </div>
-              <span className="text-sm font-semibold tabular-nums text-cyan-300">
+              <span className="shrink-0 text-sm font-semibold tabular-nums text-cyan-300">
                 {settings.crossfadeSeconds}s
               </span>
             </div>
@@ -498,7 +498,7 @@ export function Settings() {
               style={{
                 background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) 100%)`,
               }}
-              className="h-1.5 w-full cursor-pointer appearance-none rounded-full outline-none [&::-moz-range-thumb]:size-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-3.5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_8px_rgba(34,211,238,0.6)]"
+              className="h-1.5 w-full cursor-pointer touch-manipulation appearance-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/40 [&::-moz-range-thumb]:size-5 sm:[&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_8px_rgba(34,211,238,0.6)] sm:[&::-webkit-slider-thumb]:size-4"
             />
           </div>
         </section>

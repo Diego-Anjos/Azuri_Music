@@ -816,7 +816,7 @@ export function AuthModal({
       }}
     >
       <div
-        className={`max-h-[92vh] w-full overflow-y-auto rounded-2xl border border-white/10 bg-[#111827]/80 p-6 shadow-2xl backdrop-blur-xl ${
+        className={`max-h-[90dvh] w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain rounded-2xl border border-white/10 bg-[#111827]/80 p-4 shadow-2xl backdrop-blur-xl sm:p-6 ${
           isSignup ? 'max-w-xl' : 'max-w-md'
         }`}
         onMouseDown={(e) => e.stopPropagation()}

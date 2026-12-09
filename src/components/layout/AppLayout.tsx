@@ -19,7 +19,7 @@ function MobileBottomNav() {
 
   return (
     <nav
-      className="fixed inset-x-0 bottom-0 z-50 flex h-14 items-center justify-around border-t border-white/10 bg-[#0B0F19]/95 px-2 backdrop-blur-xl md:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 flex h-14 items-center justify-around border-t border-white/10 bg-[#0B0F19]/95 px-2 backdrop-blur-xl md:hidden"
       aria-label="Navegação principal"
     >
       {mobileNavItems.map(({ id, label, icon: Icon, to }) => {
@@ -32,7 +32,7 @@ function MobileBottomNav() {
           <Link
             key={id}
             to={to}
-            className={`flex flex-col items-center gap-0.5 px-2 py-1 transition-colors ${
+            className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 px-2 py-1 transition-colors ${
               isActive ? 'text-cyan-400' : 'text-[#94A3B8]'
             }`}
           >
@@ -55,19 +55,14 @@ export function AppLayout() {
       (videoDisplayMode === 'stage' || videoDisplayMode === 'split-lyrics'))
 
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-[#0B0F19]">
-      <div className="flex min-h-0 flex-1">
+    <div className="relative flex h-dvh w-full flex-col overflow-hidden overflow-x-hidden bg-[#0B0F19]">
+      <div className="flex min-h-0 min-w-0 flex-1">
         <Sidebar />
-        <main className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+        <main className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain">
           {!hideTopNav && <TopNavControls />}
-          <div className="min-w-0 flex-1 pb-36 md:pb-32">
+          <div className="min-w-0 flex-1">
             <Outlet />
           </div>
-          {/* Espaçador físico: garante scroll acima do player fixo */}
-          <div
-            className="h-32 w-full shrink-0 md:h-28"
-            aria-hidden="true"
-          />
         </main>
       </div>
       <MusicPlayer />

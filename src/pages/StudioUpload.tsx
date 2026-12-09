@@ -307,10 +307,10 @@ export function StudioUpload() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[#0B0F19] pb-32">
+    <div className="relative min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#0B0F19] pb-36 md:pb-28">
       <div className="pointer-events-none absolute inset-x-0 top-0 h-56 bg-gradient-to-b from-cyan-500/10 via-transparent to-transparent" />
 
-      <div className="relative mx-auto max-w-6xl space-y-6 px-4 py-6 md:px-8">
+      <div className="relative mx-auto min-w-0 max-w-6xl space-y-6 px-4 py-6 md:px-8">
         <header>
           <p className="text-xs font-semibold uppercase tracking-[0.18em] text-cyan-400/80">
             Azuri Studio
@@ -329,7 +329,7 @@ export function StudioUpload() {
           onSubmit={(event) => void handlePublish(event)}
           className="grid grid-cols-1 gap-6 lg:grid-cols-12"
         >
-          <section className="space-y-5 rounded-2xl border border-white/10 bg-[#111827]/70 p-5 backdrop-blur-xl md:p-6 lg:col-span-7">
+          <section className="min-w-0 space-y-5 rounded-2xl border border-white/10 bg-[#111827]/70 p-4 backdrop-blur-xl sm:p-5 md:p-6 lg:col-span-7">
             <div>
               <h2 className="mb-3 text-sm font-semibold text-white">Formato</h2>
               <div className="flex flex-wrap gap-2">
@@ -375,7 +375,7 @@ export function StudioUpload() {
                   <img
                     src={previewCover}
                     alt="Prévia da capa"
-                    className="h-28 w-28 rounded-xl object-cover shadow-lg"
+                    className="h-28 w-28 shrink-0 rounded-xl object-cover shadow-lg"
                   />
                 ) : (
                   <ImagePlus className="h-10 w-10 text-cyan-400/80" strokeWidth={ICON_STROKE} />
@@ -448,7 +448,7 @@ export function StudioUpload() {
                     value={description}
                     onChange={(event) => setDescription(event.target.value)}
                     rows={3}
-                    className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none transition-colors focus:border-cyan-400/50"
+                    className="w-full min-w-0 resize-none rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none transition-colors focus:border-cyan-400/50"
                     placeholder="Conte a história deste lançamento..."
                   />
                 </label>
@@ -544,13 +544,13 @@ export function StudioUpload() {
             </button>
           </section>
 
-          <aside className="lg:col-span-5 lg:sticky lg:top-24 lg:self-start">
-            <div className="rounded-2xl border border-white/10 bg-[#111827]/80 p-5 shadow-2xl backdrop-blur-xl">
+          <aside className="min-w-0 lg:col-span-5 lg:sticky lg:top-24 lg:self-start">
+            <div className="rounded-2xl border border-white/10 bg-[#111827]/80 p-4 shadow-2xl backdrop-blur-xl sm:p-5">
               <p className="mb-4 text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
                 Preview ao vivo
               </p>
               <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#0B0F19]">
-                <div className="relative aspect-square bg-gradient-to-br from-[#131C2E] to-[#0B0F19]">
+                <div className="relative mx-auto aspect-square w-full max-w-md bg-gradient-to-br from-[#131C2E] to-[#0B0F19] lg:max-w-none">
                   {previewCover ? (
                     <img
                       src={previewCover}
@@ -567,7 +567,7 @@ export function StudioUpload() {
                     {type}
                   </span>
                 </div>
-                <div className="space-y-2 p-4">
+                <div className="min-w-0 space-y-2 p-4">
                   <h3 className="truncate text-lg font-bold text-white">
                     {title.trim() || 'Título do lançamento'}
                   </h3>
@@ -584,7 +584,7 @@ export function StudioUpload() {
                       {tags.map((tag) => (
                         <span
                           key={tag}
-                          className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-[#94A3B8]"
+                          className="max-w-full truncate rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-[#94A3B8]"
                         >
                           #{tag}
                         </span>
@@ -592,7 +592,7 @@ export function StudioUpload() {
                     </div>
                   )}
                   {description.trim() && (
-                    <p className="line-clamp-3 pt-1 text-xs leading-relaxed text-[#94A3B8]">
+                    <p className="line-clamp-3 break-words pt-1 text-xs leading-relaxed text-[#94A3B8]">
                       {description}
                     </p>
                   )}
@@ -602,7 +602,7 @@ export function StudioUpload() {
                         key={track.key}
                         className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]"
                       >
-                        <span className="truncate text-white">
+                        <span className="min-w-0 truncate text-white">
                           {index + 1}. {track.title.trim() || `Faixa ${index + 1}`}
                           {track.featArtists.trim()
                             ? ` (feat. ${track.featArtists.trim()})`
@@ -642,7 +642,7 @@ function Field({
   hintTone?: 'muted' | 'error'
 }) {
   return (
-    <label className="block">
+    <label className="block min-w-0">
       <span className="mb-1.5 block text-xs font-medium uppercase tracking-wide text-[#94A3B8]">
         {label}
       </span>
@@ -652,7 +652,7 @@ function Field({
         required={required}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
-        className="w-full rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none transition-colors focus:border-cyan-400/50"
+        className="w-full min-w-0 rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none transition-colors focus:border-cyan-400/50"
       />
       {hint && (
         <span
@@ -689,7 +689,7 @@ function TrackEditor({
   }
 
   return (
-    <div className="rounded-2xl border border-white/10 bg-[#0B0F19]/70 p-4">
+    <div className="min-w-0 rounded-2xl border border-white/10 bg-[#0B0F19]/70 p-3 sm:p-4">
       <div className="mb-3 flex items-center justify-between gap-2">
         <p className="text-xs font-bold uppercase tracking-wide text-cyan-300">
           Faixa {index + 1}
@@ -699,7 +699,7 @@ function TrackEditor({
             type="button"
             onClick={onRemove}
             aria-label={`Remover faixa ${index + 1}`}
-            className="rounded-full p-1.5 text-[#94A3B8] transition-colors hover:bg-white/5 hover:text-red-300"
+            className="shrink-0 rounded-full p-1.5 text-[#94A3B8] transition-colors hover:bg-white/5 hover:text-red-300"
           >
             <Trash2 className="h-4 w-4" strokeWidth={ICON_STROKE} />
           </button>
@@ -720,18 +720,21 @@ function TrackEditor({
           placeholder="Artista 1, Artista 2"
         />
 
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div>
+        <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+          <div className="min-w-0">
             <span className="mb-1.5 block text-xs font-medium uppercase tracking-wide text-[#94A3B8]">
               Ficheiro de áudio
             </span>
             <button
               type="button"
               onClick={() => audioInputRef.current?.click()}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-gray-200 transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
+              className="flex w-full min-w-0 items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-gray-200 transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
+              title={track.audioFileName || undefined}
             >
-              <UploadCloud className="h-4 w-4" strokeWidth={ICON_STROKE} />
-              {track.audioFileName || 'mp3 / wav / ogg'}
+              <UploadCloud className="h-4 w-4 shrink-0" strokeWidth={ICON_STROKE} />
+              <span className="min-w-0 truncate">
+                {track.audioFileName || 'mp3 / wav / ogg'}
+              </span>
             </button>
             <input
               ref={audioInputRef}

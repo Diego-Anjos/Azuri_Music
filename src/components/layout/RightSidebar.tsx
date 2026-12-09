@@ -464,9 +464,9 @@ function DiscoverArtistsModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="discover-artists-title"
-        className="flex max-h-[min(85vh,720px)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-cyan-500/20 bg-[#0a131f]/95 shadow-[0_0_40px_rgba(0,212,255,0.08)] backdrop-blur-xl"
+        className="flex max-h-[min(90dvh,720px)] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-cyan-500/20 bg-[#0a131f]/95 shadow-[0_0_40px_rgba(0,212,255,0.08)] backdrop-blur-xl"
       >
-        <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-white/10 px-4 py-4 sm:px-5">
           <div className="min-w-0">
             <h2
               id="discover-artists-title"
@@ -487,10 +487,11 @@ function DiscoverArtistsModal({
                 className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-cyan-400/30 hover:text-cyan-300 disabled:opacity-50"
               >
                 <RefreshCw
-                  className={`size-3 ${refreshing ? 'animate-spin' : ''}`}
+                  className={`size-3 shrink-0 ${refreshing ? 'animate-spin' : ''}`}
                   strokeWidth={ICON_STROKE}
                 />
-                Atualizar sugestões
+                <span className="hidden sm:inline">Atualizar sugestões</span>
+                <span className="sm:hidden">Atualizar</span>
               </button>
             ) : null}
             <button
@@ -1385,15 +1386,10 @@ export function RightSidebar({
               return (
                 <li key={track.id}>
                   <div className="group flex items-center gap-3 rounded-lg px-1 py-1.5 transition-colors hover:bg-white/5">
-                    {cover ? (
-                      <img
-                        src={cover}
-                        alt=""
-                        className="h-10 w-10 shrink-0 rounded-md object-cover"
-                      />
-                    ) : (
-                      <div className="h-10 w-10 shrink-0 rounded-md bg-[#0B0F19]" />
-                    )}
+                    <CoverImage
+                      src={cover}
+                      className="h-10 w-10 shrink-0 rounded-md"
+                    />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-[#F8FAFC]">
                         {track.name}
@@ -1410,7 +1406,7 @@ export function RightSidebar({
                           toPlayerTrack(track),
                         ])
                       }
-                      className="flex size-8 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_12px_rgba(34,211,238,0.45)] transition-all group-hover:opacity-100"
+                      className="flex size-8 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_12px_rgba(34,211,238,0.45)] transition-all focus-visible:opacity-100 md:opacity-0 md:group-hover:opacity-100"
                     >
                       <Play
                         className="size-3.5 translate-x-px"
@@ -1452,7 +1448,7 @@ export function RightSidebar({
 
   return (
     <>
-      <aside className="hidden h-full w-72 shrink-0 flex-col gap-6 overflow-y-auto border-l border-white/10 bg-[#111827] px-5 py-6 xl:flex xl:w-80">
+      <aside className="hidden min-w-0 shrink-0 flex-col gap-6 border-l border-white/10 bg-[#111827] px-5 pt-6 pb-28 xl:flex xl:w-80">
         {content}
       </aside>
       {discoverModal}

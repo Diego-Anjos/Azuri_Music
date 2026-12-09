@@ -7,8 +7,9 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { useNavigate, type NavigateFunction } from 'react-router-dom'
+import { useLocation, useNavigate, type NavigateFunction } from 'react-router-dom'
 import type { Models } from 'appwrite'
+import type { AuthMode } from '../components/AuthModal'
 import {
   account,
   APPWRITE_DATABASE_ID,
@@ -67,12 +68,24 @@ let authNavigate: NavigateFunction | null = null
 
 export function AuthNavigateBinder() {
   const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const ctx = useContext(AuthContext)
+  const isSigningOut = ctx?.isSigningOut ?? false
+  const finishSignOut = ctx?.finishSignOut
+
   useEffect(() => {
     authNavigate = navigate
     return () => {
       if (authNavigate === navigate) authNavigate = null
     }
   }, [navigate])
+
+  // O flag só cai depois que a rota pública já foi commitada, para que
+  // RequireAuth nunca veja "deslogado + não saindo" durante o redirect.
+  useEffect(() => {
+    if (isSigningOut && pathname === '/') finishSignOut?.()
+  }, [isSigningOut, pathname, finishSignOut])
+
   return null
 }
 
@@ -158,6 +171,15 @@ type AuthContextValue = {
   register: (input: RegisterAccountInput) => Promise<void>
   updateProfile: (input: UpdateProfileInput) => Promise<UserProfile>
   refreshSession: () => Promise<void>
+  /** Modal Entrar / Criar conta — só abre por ação explícita do usuário. */
+  authModalOpen: boolean
+  authModalMode: AuthMode
+  openAuthModal: (mode?: AuthMode) => void
+  setAuthModalOpen: (open: boolean) => void
+  setAuthModalMode: (mode: AuthMode) => void
+  /** true entre o clique em Sair e a chegada em `/` — rotas privadas redirecionam sem modal. */
+  isSigningOut: boolean
+  finishSignOut: () => void
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -298,6 +320,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [hasRemoteProfile, setHasRemoteProfile] = useState(false)
   /** Apenas boot inicial / refreshSession explícito — nunca login/register. */
   const [isInitializing, setIsInitializing] = useState(true)
+  const [authModalOpen, setAuthModalOpen] = useState(false)
+  const [authModalMode, setAuthModalMode] = useState<AuthMode>('login')
+  const [isSigningOut, setIsSigningOut] = useState(false)
+
+  const openAuthModal = useCallback((mode: AuthMode = 'login') => {
+    setAuthModalMode(mode)
+    setAuthModalOpen(true)
+  }, [])
+
+  const finishSignOut = useCallback(() => {
+    setIsSigningOut(false)
+  }, [])
 
   const hydrateFromSession = useCallback(async () => {
     try {
@@ -429,10 +463,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     quietSync(syncFollowedArtistsFromRemote(current.$id))
     quietSync(loadUserSettings(current.$id))
     restoreLastPlayedForUser(current.$id)
+    setAuthModalOpen(false)
     navigateAuth('/home', { replace: true })
   }, [])
 
   const logout = useCallback(async () => {
+    setIsSigningOut(true)
+    setAuthModalOpen(false)
+
     // Preserva azuri_player_prefs_global (nunca localStorage.clear()).
     const state = usePlayerStore.getState()
     savePlayerPreferences({
@@ -442,7 +480,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       repeat: state.repeatMode,
     })
 
-    await clearCurrentSessionQuietly()
+    try {
+      await account.deleteSession('current')
+    } catch (error) {
+      console.warn('[Azuri] account.deleteSession falhou:', error)
+    }
+
+    setAuthModalOpen(false)
     setUser(null)
     setHasRemoteProfile(false)
     // clearAuthenticatedSession só reescreve o perfil guest — não apaga prefs do player.
@@ -461,6 +505,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { deleteAccountCompletely } = await import('../services/accountService')
     await deleteAccountCompletely(userId)
 
+    setIsSigningOut(true)
+    setAuthModalOpen(false)
     setUser(null)
     setHasRemoteProfile(false)
     setProfile(clearAuthenticatedSession())
@@ -639,6 +685,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     quietSync(syncLikedTracksFromRemote(created.$id))
     quietSync(syncFollowedArtistsFromRemote(created.$id))
     quietSync(loadUserSettings(created.$id))
+    setAuthModalOpen(false)
     navigateAuth('/home', { replace: true })
   }, [])
 
@@ -810,6 +857,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       register,
       updateProfile: updateProfileRemote,
       refreshSession,
+      authModalOpen,
+      authModalMode,
+      openAuthModal,
+      setAuthModalOpen,
+      setAuthModalMode,
+      isSigningOut,
+      finishSignOut,
     }),
     [
       user,
@@ -822,6 +876,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       register,
       updateProfileRemote,
       refreshSession,
+      authModalOpen,
+      authModalMode,
+      openAuthModal,
+      isSigningOut,
+      finishSignOut,
     ],
   )
 

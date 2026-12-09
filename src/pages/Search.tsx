@@ -1,6 +1,7 @@
-import { Music2, Play, Search as SearchIcon, User } from 'lucide-react'
+import { Play, Search as SearchIcon, User } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { CoverImage } from '../components/CoverImage'
 import { PlaylistCard } from '../components/PlaylistCard'
 import {
   getReleaseArtistNick,
@@ -19,8 +20,11 @@ import {
 } from '../services/libraryStorage'
 import { getListeningHistory } from '../services/recommendationService'
 import {
-  isSpotifyCoolingDown,
-  searchCatalog,
+  EMPTY_CATALOG_RESULTS,
+  mergeSearchResults,
+  searchGlobalCatalog,
+} from '../services/catalogSearch'
+import {
   type SpotifyArtist,
   type SpotifyCatalogSearchResult,
   type SpotifyPlaylist,
@@ -33,36 +37,7 @@ import {
 
 const ICON_STROKE = 1.5
 const DEBOUNCE_MS = 450
-const BACKEND_SEARCH_URL = 'http://localhost:3001/api/search'
-
-const emptyResults: SpotifyCatalogSearchResult = {
-  tracks: [],
-  artists: [],
-  playlists: [],
-}
-
-type BackendSearchPayload = {
-  tracks?: Array<{
-    id?: string
-    name?: string
-    artistName?: string
-    artists?: Array<{ id?: string; name?: string }>
-    albumCoverUrl?: string
-    albumName?: string
-    durationMs?: number
-  } | null>
-  artists?: Array<{
-    id?: string
-    name?: string
-    imageUrl?: string
-  } | null>
-  playlists?: Array<{
-    id?: string
-    name?: string
-    description?: string
-    imageUrl?: string
-  } | null>
-}
+const emptyResults = EMPTY_CATALOG_RESULTS
 
 function matchesQuery(haystack: string, query: string): boolean {
   const q = query.trim().toLowerCase()
@@ -323,121 +298,6 @@ function searchLocalCatalog(query: string): SpotifyCatalogSearchResult {
   }
 }
 
-function mapBackendSearch(
-  data: BackendSearchPayload,
-): SpotifyCatalogSearchResult {
-  const tracks: SpotifyTrack[] = (data.tracks ?? [])
-    .filter(
-      (item): item is NonNullable<typeof item> =>
-        item != null && Boolean(item.id) && Boolean(item.name),
-    )
-    .map((item) => {
-      const artists =
-        item.artists && item.artists.length > 0
-          ? item.artists
-              .filter((a) => Boolean(a.name))
-              .map((a, index) => ({
-                id: a.id || `be-artist-${item.id}-${index}`,
-                name: a.name!,
-              }))
-          : [
-              {
-                id: `be-artist-${item.id}`,
-                name: item.artistName || 'Artista desconhecido',
-              },
-            ]
-
-      return {
-        id: String(item.id),
-        name: item.name!,
-        artistName: artists[0]?.name ?? 'Artista desconhecido',
-        artists,
-        albumCoverUrl: item.albumCoverUrl ?? '',
-        albumName: item.albumName,
-        durationMs: item.durationMs ?? 0,
-      }
-    })
-
-  const artists: SpotifyArtist[] = (data.artists ?? [])
-    .filter(
-      (item): item is NonNullable<typeof item> =>
-        item != null && Boolean(item.id) && Boolean(item.name),
-    )
-    .map((item) => ({
-      id: String(item.id),
-      name: item.name!,
-      imageUrl: item.imageUrl ?? '',
-    }))
-
-  const playlists: SpotifyPlaylist[] = (data.playlists ?? [])
-    .filter(
-      (item): item is NonNullable<typeof item> =>
-        item != null && Boolean(item.id) && Boolean(item.name),
-    )
-    .map((item) => ({
-      id: String(item.id),
-      name: item.name!,
-      description: item.description ?? '',
-      imageUrl: item.imageUrl ?? '',
-    }))
-
-  return { tracks, artists, playlists }
-}
-
-async function fetchBackendSearch(
-  query: string,
-  signal: AbortSignal,
-): Promise<SpotifyCatalogSearchResult> {
-  try {
-    const response = await fetch(
-      `${BACKEND_SEARCH_URL}?q=${encodeURIComponent(query)}`,
-      { signal },
-    )
-    if (!response.ok) return emptyResults
-    const data = (await response.json()) as BackendSearchPayload
-    return mapBackendSearch(data)
-  } catch (error) {
-    if (signal.aborted) throw error
-    console.warn('Fallback /api/search indisponível:', error)
-    return emptyResults
-  }
-}
-
-function mergeSearchResults(
-  ...sources: SpotifyCatalogSearchResult[]
-): SpotifyCatalogSearchResult {
-  const tracks: SpotifyTrack[] = []
-  const artists: SpotifyArtist[] = []
-  const playlists: SpotifyPlaylist[] = []
-  const seenTracks = new Set<string>()
-  const seenArtists = new Set<string>()
-  const seenPlaylists = new Set<string>()
-
-  for (const source of sources) {
-    for (const track of source.tracks) {
-      if (!track.id || seenTracks.has(track.id)) continue
-      seenTracks.add(track.id)
-      tracks.push(track)
-    }
-    for (const artist of source.artists) {
-      if (!artist.id || seenArtists.has(artist.id)) continue
-      seenArtists.add(artist.id)
-      artists.push(artist)
-    }
-    for (const playlist of source.playlists) {
-      if (!playlist.id || seenPlaylists.has(playlist.id)) continue
-      seenPlaylists.add(playlist.id)
-      playlists.push(playlist)
-    }
-  }
-
-  return {
-    tracks: tracks.slice(0, 30),
-    artists: artists.slice(0, 16),
-    playlists: playlists.slice(0, 10),
-  }
-}
-
 export function Search() {
   const playTrack = usePlayerStore((state) => state.playTrack)
   const [searchParams] = useSearchParams()
@@ -497,26 +357,10 @@ export function Search() {
           setResults(local)
         }
 
-        const [spotifySettled, backendSettled] = await Promise.allSettled([
-          isSpotifyCoolingDown()
-            ? Promise.resolve(emptyResults)
-            : searchCatalog(debouncedQuery),
-          fetchBackendSearch(debouncedQuery, controller.signal),
-        ])
-
+        const global = await searchGlobalCatalog(debouncedQuery, controller.signal)
         if (controller.signal.aborted) return
 
-        const spotify =
-          spotifySettled.status === 'fulfilled'
-            ? spotifySettled.value
-            : emptyResults
-        const backend =
-          backendSettled.status === 'fulfilled'
-            ? backendSettled.value
-            : emptyResults
-
-        const merged = mergeSearchResults(local, spotify, backend)
-        setResults(merged)
+        setResults(mergeSearchResults(local, global))
       } catch (err) {
         if (controller.signal.aborted) return
         const local = searchLocalCatalog(debouncedQuery)
@@ -575,13 +419,13 @@ export function Search() {
     communityResults.length > 0
 
   return (
-    <main className="pointer-events-auto relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-32">
-      <header className="pointer-events-auto px-3 pb-2 pt-2 sm:px-6 md:px-8 md:pt-4">
-        <h2 className="mb-4 text-3xl font-bold text-[#F8FAFC]">Pesquisar</h2>
-        <label className="relative block max-w-xl">
+    <div className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-28">
+      <header className="px-3 pb-2 pt-2 sm:px-6 md:px-8 md:pt-4">
+        <h2 className="mb-4 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Pesquisar</h2>
+        <label className="relative block w-full max-w-xl">
           <span className="sr-only">Buscar músicas, artistas e playlists</span>
           <SearchIcon
-            className="pointer-events-none absolute left-4 top-1/2 size-5 -translate-y-1/2 text-[#94A3B8]"
+            className="pointer-events-none absolute left-4 top-1/2 z-10 size-5 -translate-y-1/2 text-[#94A3B8]"
             strokeWidth={ICON_STROKE}
           />
           <input
@@ -596,12 +440,12 @@ export function Search() {
               }
             }}
             placeholder="O que você quer ouvir?"
-            className="pointer-events-auto relative z-20 w-full rounded-full border border-white/10 bg-[#111827] py-3 pl-12 pr-4 text-sm text-[#F8FAFC] placeholder:text-[#94A3B8] outline-none transition-colors focus:border-[#00E5FF]/60 focus:ring-2 focus:ring-[#00E5FF]/30"
+            className="relative w-full min-w-0 appearance-none rounded-full border border-white/10 bg-[#111827] py-3 pl-12 pr-4 text-sm text-[#F8FAFC] placeholder:text-[#94A3B8] outline-none transition-colors focus:border-[#00E5FF]/60 focus:ring-2 focus:ring-[#00E5FF]/30"
           />
         </label>
       </header>
 
-      <div className="space-y-8 px-3 py-6 sm:px-6 md:px-8">
+      <div className="min-w-0 space-y-8 px-3 py-6 sm:px-6 md:px-8">
         {!debouncedQuery && (
           <p className="text-sm text-[#94A3B8]">
             Digite um artista, música ou playlist para começar.
@@ -653,7 +497,7 @@ export function Search() {
           </>
         )}
       </div>
-    </main>
+    </div>
   )
 }
 
@@ -695,11 +539,11 @@ function TracksSection({
       <ul className="space-y-1">
         {tracks.map((track, index) => (
           <li key={track.id}>
-            <div className="group flex w-full items-center gap-3 rounded-md px-2 py-2 transition-colors hover:bg-white/5">
+            <div className="group flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-2 transition-colors hover:bg-white/5 sm:gap-3 sm:px-2">
               <button
                 type="button"
                 onClick={() => void onPlay(toPlayerTrack(track))}
-                className="flex shrink-0 items-center gap-3 text-left"
+                className="flex shrink-0 items-center gap-2 text-left sm:gap-3"
                 aria-label={`Reproduzir ${track.name}`}
               >
                 <span className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
@@ -715,18 +559,15 @@ function TracksSection({
                   </span>
                 </span>
 
-                {track.albumCoverUrl ? (
-                  <img
-                    src={track.albumCoverUrl}
-                    alt={track.name}
-                    className="size-10 shrink-0 rounded object-cover"
-                  />
-                ) : (
-                  <div className="size-10 shrink-0 rounded bg-[#111827]" />
-                )}
+                <CoverImage
+                  src={track.albumCoverUrl}
+                  alt={track.name}
+                  className="size-10 shrink-0 rounded"
+                  iconClassName="size-4"
+                />
               </button>
 
-              <div className="min-w-0 flex-1 truncate">
+              <div className="min-w-0 flex-1">
                 <button
                   type="button"
                   onClick={() => void onPlay(toPlayerTrack(track))}
@@ -792,7 +633,7 @@ function CommunityReleasesSection({
       <p className="mb-3 text-xs uppercase tracking-wide text-[#00E5FF]">
         Azuri Studio
       </p>
-      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
         {results.map(({ track, release }, index) => {
           const nick = getReleaseArtistNick(release)
           return (
@@ -801,23 +642,15 @@ function CommunityReleasesSection({
                 type="button"
                 onClick={() => onPlay(index)}
                 aria-label={`Reproduzir ${track.title} de ${nick}`}
-                className="group flex w-full items-center gap-3 rounded-lg border border-white/5 bg-[#111827]/70 p-2 text-left transition-colors hover:border-[#00E5FF]/40 hover:bg-[#1E293B]/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+                className="group flex w-full min-w-0 items-center gap-3 rounded-lg border border-white/5 bg-[#111827]/70 p-2 text-left transition-colors hover:border-[#00E5FF]/40 hover:bg-[#1E293B]/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
               >
                 <span className="relative size-14 shrink-0 overflow-hidden rounded-md bg-[#0B0F19]">
-                  {release.coverUrl ? (
-                    <img
-                      src={release.coverUrl}
-                      alt={release.title}
-                      className="size-full object-cover"
-                    />
-                  ) : (
-                    <span className="flex size-full items-center justify-center">
-                      <Music2
-                        className="size-6 text-[#94A3B8]"
-                        strokeWidth={ICON_STROKE}
-                      />
-                    </span>
-                  )}
+                  <CoverImage
+                    src={release.coverUrl}
+                    alt={release.title}
+                    className="size-full"
+                    iconClassName="size-6"
+                  />
                   <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[#00E5FF] group-hover:flex">
                     <Play
                       className="size-5 translate-x-px"
@@ -854,7 +687,7 @@ function ArtistsSection({ artists }: { artists: SpotifyArtist[] }) {
   return (
     <section>
       <h3 className="mb-4 text-xl font-bold text-[#F8FAFC]">Artistas</h3>
-      <div className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 md:gap-4 lg:grid-cols-5">
+      <div className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 md:gap-4 xl:grid-cols-5">
         {artists.map((artist) => (
           <button
             key={artist.id}
@@ -864,16 +697,16 @@ function ArtistsSection({ artists }: { artists: SpotifyArtist[] }) {
                 state: { artistName: artist.name },
               })
             }
-            className="group flex cursor-pointer flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-4 text-center transition-all hover:border-cyan-400/40 hover:bg-[#1E293B]/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+            className="group flex min-w-0 cursor-pointer flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-3 text-center sm:p-4 transition-all hover:border-cyan-400/40 hover:bg-[#1E293B]/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
           >
             {artist.imageUrl ? (
               <img
                 src={artist.imageUrl}
                 alt={artist.name}
-                className="mb-3 h-28 w-28 rounded-full object-cover shadow-xl transition-transform group-hover:scale-105"
+                className="mb-3 aspect-square w-full max-w-28 shrink-0 rounded-full bg-[#0B0F19] object-cover shadow-xl transition-transform group-hover:scale-105"
               />
             ) : (
-              <div className="mb-3 flex h-28 w-28 items-center justify-center rounded-full bg-[#0B0F19] shadow-xl transition-transform group-hover:scale-105">
+              <div className="mb-3 flex aspect-square w-full max-w-28 shrink-0 items-center justify-center rounded-full bg-[#0B0F19] shadow-xl transition-transform group-hover:scale-105">
                 <User
                   className="size-10 text-[#94A3B8]"
                   strokeWidth={ICON_STROKE}
@@ -899,12 +732,12 @@ function PlaylistsSection({ playlists }: { playlists: SpotifyPlaylist[] }) {
   return (
     <section>
       <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">Playlists</h3>
-      <div className="-mx-1 flex gap-4 overflow-x-auto px-1 pb-2">
+      <div className="-mx-2 flex snap-x gap-3 overflow-x-auto px-2 py-3 sm:gap-4">
         {playlists.map((playlist) => (
           <Link
             key={playlist.id}
             to={`/playlist/${playlist.id}`}
-            className="w-40 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] sm:w-44"
+            className="w-36 shrink-0 snap-start rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF] sm:w-44"
           >
             <PlaylistCard
               name={playlist.name}

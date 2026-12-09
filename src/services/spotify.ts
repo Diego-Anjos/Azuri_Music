@@ -20,6 +20,8 @@ export interface SpotifyTrack {
   albumName?: string
   albumReleaseDate?: string
   durationMs: number
+  /** Trecho MP3 de 30s do Spotify (pode faltar para muitas faixas). */
+  previewUrl?: string
 }
 
 export interface SpotifyRawTrack {
@@ -101,6 +103,7 @@ interface SpotifyCatalogApiResponse {
       id: string
       name: string
       duration_ms: number
+      preview_url?: string | null
       artists: Array<{ id?: string; name: string }>
       album: {
         name?: string
@@ -1276,6 +1279,7 @@ export async function searchCatalog(
           albumName: item.album?.name,
           albumReleaseDate: item.album?.release_date,
           durationMs: item.duration_ms,
+          previewUrl: item.preview_url || undefined,
         }
       })
 

@@ -1,6 +1,8 @@
 import {
   APPWRITE_DATABASE_ID,
+  APPWRITE_ENDPOINT,
   APPWRITE_MEDIA_BUCKET_ID,
+  APPWRITE_PROJECT_ID,
   ID,
   Permission,
   Query,
@@ -167,7 +169,47 @@ function rowToUserTrack(row: ReleaseTrackRow): UserTrack | null {
   }
 }
 
-async function fetchTracksForRelease(releaseId: string): Promise<UserTrack[]> {
+type RowLister = <T>(tableId: string, queries: string[]) => Promise<T[]>
+
+const listRowsWithSession: RowLister = async <T>(tableId: string, queries: string[]) => {
+  const result = await tablesDB.listRows({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId,
+    queries,
+  })
+  return result.rows as unknown as T[]
+}
+
+/**
+ * Leitura anônima via REST: sem cookies de sessão (nem sessões antigas que o SDK
+ * ainda enviaria) e sem cache HTTP — só o que `Role.any()` pode ler no Appwrite.
+ */
+const listRowsAsGuest: RowLister = async <T>(tableId: string, queries: string[]) => {
+  const url = new URL(
+    `${APPWRITE_ENDPOINT.replace(/\/+$/, '')}/tablesdb/${encodeURIComponent(
+      APPWRITE_DATABASE_ID,
+    )}/tables/${encodeURIComponent(tableId)}/rows`,
+  )
+  for (const query of queries) url.searchParams.append('queries[]', query)
+
+  const response = await fetch(url, {
+    method: 'GET',
+    credentials: 'omit',
+    cache: 'no-store',
+    headers: { 'X-Appwrite-Project': APPWRITE_PROJECT_ID },
+  })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { message?: string } | null
+    throw new Error(body?.message || `Appwrite respondeu ${response.status}.`)
+  }
+  const body = (await response.json()) as { rows?: unknown[] }
+  return (body.rows ?? []) as T[]
+}
+
+async function fetchTracksForRelease(
+  releaseId: string,
+  listRows: RowLister = listRowsWithSession,
+): Promise<UserTrack[]> {
   const all: ReleaseTrackRow[] = []
   let cursor: string | undefined
   const pageSize = 100
@@ -180,13 +222,7 @@ async function fetchTracksForRelease(releaseId: string): Promise<UserTrack[]> {
     ]
     if (cursor) queries.push(Query.cursorAfter(cursor))
 
-    const result = await tablesDB.listRows({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: RELEASE_TRACKS_TABLE_ID,
-      queries,
-    })
-
-    const rows = result.rows as unknown as ReleaseTrackRow[]
+    const rows = await listRows<ReleaseTrackRow>(RELEASE_TRACKS_TABLE_ID, queries)
     if (rows.length === 0) break
     all.push(...rows)
     if (rows.length < pageSize) break
@@ -676,29 +712,37 @@ export async function getUserReleases(userId: string): Promise<UserRelease[]> {
   return releases
 }
 
-/** Lista lançamentos públicos recentes. */
-export async function getPublicReleases(limit = 20): Promise<UserRelease[]> {
+export type PublicReleasesOptions = {
+  /** Consulta anônima (visitante deslogado): ignora qualquer sessão salva no navegador. */
+  asGuest?: boolean
+}
+
+/**
+ * Lista lançamentos públicos recentes direto do Appwrite — nunca do espelho local.
+ * Só entram linhas com `visibility = 'public'` e ao menos uma faixa tocável.
+ */
+export async function getPublicReleases(
+  limit = 20,
+  { asGuest = false }: PublicReleasesOptions = {},
+): Promise<UserRelease[]> {
   const safeLimit = Math.min(100, Math.max(1, Math.round(limit)))
+  const listRows = asGuest ? listRowsAsGuest : listRowsWithSession
 
-  const result = await tablesDB.listRows({
-    databaseId: APPWRITE_DATABASE_ID,
-    tableId: RELEASES_TABLE_ID,
-    queries: [
-      Query.equal('visibility', 'public'),
-      Query.orderDesc('$createdAt'),
-      Query.limit(safeLimit),
-    ],
-  })
+  const rows = await listRows<ReleaseRow>(RELEASES_TABLE_ID, [
+    Query.equal('visibility', 'public'),
+    Query.orderDesc('$createdAt'),
+    Query.limit(safeLimit),
+  ])
 
-  const rows = result.rows as unknown as ReleaseRow[]
-  const releases: UserRelease[] = []
+  const releases = await Promise.all(
+    rows
+      .filter((row) => row.visibility === 'public')
+      .map(async (row) =>
+        rowToUserRelease(row, await fetchTracksForRelease(row.$id, listRows)),
+      ),
+  )
 
-  for (const row of rows) {
-    const tracks = await fetchTracksForRelease(row.$id)
-    releases.push(rowToUserRelease(row, tracks))
-  }
-
-  return releases
+  return releases.filter((release) => release.tracks.length > 0)
 }
 
 export type UpdateReleaseTrackInput = {

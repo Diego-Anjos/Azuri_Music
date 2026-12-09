@@ -21,6 +21,7 @@ import {
 import { useNavigate } from 'react-router-dom'
 import { AddToPlaylistModal } from './AddToPlaylistModal'
 import { showToast } from './AzuriToast'
+import { CoverImage } from './CoverImage'
 import { ShareModal } from './ShareModal'
 import { TrackWaveform } from './TrackWaveform'
 import {
@@ -324,15 +325,14 @@ export function TrackRow({
         </div>
 
         {!isCompact &&
-          (coverUrl ? (
-            <img
+          (
+            <CoverImage
               src={coverUrl}
               alt={track.name}
-              className="h-12 w-12 shrink-0 rounded-md object-cover shadow-md"
+              className="h-12 w-12 shrink-0 rounded-md shadow-md"
+              iconClassName="h-5 w-5"
             />
-          ) : (
-            <div className="h-12 w-12 shrink-0 rounded-md bg-[#0B0F19] shadow-md" />
-          ))}
+          )}
 
         <div className="flex min-w-0 flex-1 flex-col gap-0">
           <div
@@ -379,8 +379,10 @@ export function TrackRow({
 
               <button
                 type="button"
-                className={`${actionBtnClass} hidden items-center opacity-0 group-hover:opacity-100 sm:flex ${
-                  commentsOpen ? 'text-cyan-400 opacity-100' : ''
+                className={`${actionBtnClass} hidden items-center sm:flex ${
+                  commentsOpen
+                    ? 'text-cyan-400 opacity-100'
+                    : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
                 }`}
                 onClick={toggleComments}
                 aria-label="Comentários"
@@ -394,8 +396,10 @@ export function TrackRow({
 
               <button
                 type="button"
-                className={`${actionBtnClass} hidden opacity-0 group-hover:opacity-100 sm:flex ${
-                  shareOpen ? 'text-cyan-400 opacity-100' : ''
+                className={`${actionBtnClass} hidden sm:flex ${
+                  shareOpen
+                    ? 'text-cyan-400 opacity-100'
+                    : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
                 }`}
                 onClick={handleShare}
                 aria-label="Compartilhar"
@@ -425,7 +429,7 @@ export function TrackRow({
                   <div
                     id={menuId}
                     role="menu"
-                    className="absolute right-0 top-full z-50 mt-1 w-48 rounded-xl border border-white/10 bg-[#0F172A]/95 py-1.5 shadow-2xl backdrop-blur-xl"
+                    className="absolute right-0 top-full z-50 mt-1 w-48 max-w-[calc(100vw-2rem)] rounded-xl border border-white/10 bg-[#0F172A]/95 py-1.5 shadow-2xl backdrop-blur-xl"
                     onClick={(event) => event.stopPropagation()}
                   >
                     <button

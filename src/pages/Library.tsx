@@ -12,6 +12,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { showToast } from '../components/AzuriToast'
+import { CoverImage } from '../components/CoverImage'
 import { CreatePlaylistModal } from '../components/CreatePlaylistModal'
 import { Pagination, getPageSlice } from '../components/Pagination'
 import { PlaylistCover } from '../components/PlaylistCover'
@@ -335,11 +336,11 @@ export function Library() {
     SORT_OPTIONS.find((opt) => opt.id === sortBy)?.label ?? 'Mais recentes'
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-32">
+    <div className="min-h-0 min-w-0 flex-1 bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-28">
       <header className="px-3 pb-2 pt-2 sm:px-6 md:px-8 md:pt-4">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center justify-between gap-3 sm:gap-4">
           <div className="min-w-0">
-            <h1 className="text-3xl font-bold text-[#F8FAFC]">Sua Biblioteca</h1>
+            <h1 className="text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Sua Biblioteca</h1>
             <p className="mt-2 text-sm text-[#94A3B8]">
               Playlists, curtidas e artistas que você segue.
             </p>
@@ -347,9 +348,9 @@ export function Library() {
           <button
             type="button"
             onClick={() => setIsCreating(true)}
-            className="flex shrink-0 cursor-pointer items-center gap-2 rounded-full bg-cyan-400 px-4 py-2 text-sm font-bold text-[#080B12] shadow-[0_0_20px_rgba(34,211,238,0.3)] transition-all hover:bg-cyan-300"
+            className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-cyan-400 px-3 py-2 text-xs font-bold sm:gap-2 sm:px-4 sm:text-sm text-[#080B12] shadow-[0_0_20px_rgba(34,211,238,0.3)] transition-all hover:bg-cyan-300"
           >
-            <Plus className="h-4 w-4" strokeWidth={ICON_STROKE} />
+            <Plus className="h-4 w-4 shrink-0" strokeWidth={ICON_STROKE} />
             Nova Playlist
           </button>
         </div>
@@ -392,13 +393,13 @@ export function Library() {
                 aria-haspopup="listbox"
                 aria-expanded={sortOpen}
               >
-                <span className="flex items-center gap-2">
+                <span className="flex min-w-0 items-center gap-2">
                   <ArrowUpDown
-                    className="h-4 w-4 text-[#00d4ff]"
+                    className="h-4 w-4 shrink-0 text-[#00d4ff]"
                     strokeWidth={ICON_STROKE}
                   />
-                  <span className="text-[#94A3B8]">Ordenar por:</span>
-                  <span className="font-medium text-white">
+                  <span className="shrink-0 text-[#94A3B8]">Ordenar por:</span>
+                  <span className="truncate font-medium text-white">
                     {activeSortLabel}
                   </span>
                 </span>
@@ -407,7 +408,7 @@ export function Library() {
               {sortOpen ? (
                 <ul
                   role="listbox"
-                  className="absolute right-0 z-30 mt-2 w-56 overflow-hidden rounded-xl border border-white/10 bg-[#0b1326]/95 py-1 shadow-2xl backdrop-blur-xl"
+                  className="absolute right-0 z-50 mt-2 w-56 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-white/10 bg-[#0b1326]/95 py-1 shadow-2xl backdrop-blur-xl"
                 >
                   {SORT_OPTIONS.map((option) => {
                     const active = option.id === sortBy
@@ -474,7 +475,7 @@ export function Library() {
         </div>
       </div>
 
-      <div className="space-y-10 px-3 py-6 sm:px-6 md:px-8">
+      <div className="min-w-0 space-y-10 px-3 py-6 sm:px-6 md:px-8">
         {noSearchResults ? (
           <div className="rounded-2xl border border-white/10 bg-white/[0.03] px-5 py-10 text-center backdrop-blur-md">
             <Search
@@ -536,7 +537,7 @@ export function Library() {
                               onClick={() =>
                                 void playTrack(track, filteredLiked)
                               }
-                              className="group flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-white/5"
+                              className="group flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-2 text-left transition-colors hover:bg-white/5 sm:gap-3 sm:px-2"
                             >
                               <span className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
                                 <span className="text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
@@ -550,16 +551,12 @@ export function Library() {
                                   />
                                 </span>
                               </span>
-                              {cover ? (
-                                <img
-                                  src={cover}
-                                  alt=""
-                                  className="h-10 w-10 shrink-0 rounded-md object-cover"
-                                />
-                              ) : (
-                                <div className="h-10 w-10 shrink-0 rounded-md bg-[#111827]" />
-                              )}
-                              <div className="min-w-0 flex-1 truncate">
+                              <CoverImage
+                                src={cover}
+                                className="h-10 w-10 shrink-0 rounded-md"
+                                iconClassName="h-4 w-4"
+                              />
+                              <div className="min-w-0 flex-1">
                                 <p className="truncate text-sm font-medium text-white">
                                   {track.name}
                                 </p>
@@ -613,7 +610,7 @@ export function Library() {
                   </p>
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 xl:grid-cols-6">
                       {artistsSlice.pageItems.map((artist) => (
                         <button
                           key={artist.id}
@@ -623,17 +620,17 @@ export function Library() {
                               state: { artistName: artist.name },
                             })
                           }
-                          className="group flex flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-4 text-center transition-all hover:border-[#00d4ff]/40"
+                          className="group flex min-w-0 flex-col items-center rounded-2xl border border-white/5 bg-[#111827]/70 p-3 text-center transition-all hover:border-[#00d4ff]/40 sm:p-4"
                           aria-label={`Abrir perfil de ${artist.name}`}
                         >
                           {artist.imageUrl ? (
                             <img
                               src={artist.imageUrl}
                               alt=""
-                              className="mb-3 h-24 w-24 rounded-full object-cover ring-2 ring-transparent transition group-hover:ring-[#00d4ff]/50"
+                              className="mb-3 aspect-square w-full max-w-24 shrink-0 rounded-full bg-[#0B0F19] object-cover ring-2 ring-transparent transition group-hover:ring-[#00d4ff]/50"
                             />
                           ) : (
-                            <div className="mb-3 flex h-24 w-24 items-center justify-center rounded-full bg-[#0B0F19] ring-2 ring-transparent transition group-hover:ring-[#00d4ff]/50">
+                            <div className="mb-3 flex aspect-square w-full max-w-24 shrink-0 items-center justify-center rounded-full bg-[#0B0F19] ring-2 ring-transparent transition group-hover:ring-[#00d4ff]/50">
                               <User
                                 className="h-8 w-8 text-[#94A3B8]"
                                 strokeWidth={ICON_STROKE}
@@ -701,12 +698,12 @@ export function Library() {
                   </p>
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 xl:grid-cols-5">
                       {playlistsSlice.pageItems.map((playlist) => (
                         <Link
                           key={playlist.id}
                           to={`/playlist/${playlist.id}`}
-                          className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-[#00d4ff]/30 hover:bg-white/10"
+                          className="group min-w-0 rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-[#00d4ff]/30 hover:bg-white/10"
                         >
                           <PlaylistCover
                             coverUrl={playlist.coverUrl}

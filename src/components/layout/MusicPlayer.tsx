@@ -1902,7 +1902,7 @@ function MusicPlayerInner({
           if (event.key === 'ArrowRight') seekTo(Math.min(1, progress + 0.02))
           if (event.key === 'ArrowLeft') seekTo(Math.max(0, progress - 0.02))
         }}
-        className="absolute top-0 right-0 left-0 z-10 h-1 cursor-pointer bg-white/10 md:hidden"
+        className="absolute top-0 right-0 left-0 z-10 h-1 cursor-pointer touch-none bg-white/10 before:absolute before:inset-x-0 before:-top-2 before:h-4 before:content-['] md:hidden"
       >
         <div
           className="h-full bg-cyan-400 transition-[width] duration-150"
@@ -1911,8 +1911,8 @@ function MusicPlayerInner({
       </div>
 
       {/* ——— Mobile layout ——— */}
-      <div className="relative z-10 flex h-full items-center justify-between gap-3 md:hidden">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="relative z-10 flex h-full min-w-0 items-center justify-between gap-2 md:hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {coverUrl ? (
             <img
               src={coverUrl}
@@ -1922,7 +1922,7 @@ function MusicPlayerInner({
           ) : (
             <div className="h-10 w-10 shrink-0 rounded-lg bg-white/10" />
           )}
-          <div className="min-w-0 max-w-[140px] sm:max-w-[220px]">
+          <div className="min-w-0 flex-1 sm:max-w-[260px]">
             <p className="truncate text-sm font-medium text-[#F8FAFC]">{title}</p>
             <p className="truncate text-xs text-[#94A3B8]">
               {renderArtistLinks({
@@ -1932,7 +1932,7 @@ function MusicPlayerInner({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-0.5 min-[380px]:gap-1.5">
           <button
             type="button"
             title="Modo Vídeo"
@@ -2004,7 +2004,7 @@ function MusicPlayerInner({
             onClick={handleTogglePlay}
             aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
             disabled={!canPlay}
-            className="flex h-10 w-10 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
           >
             {isPlaying ? (
               <Pause
@@ -2032,7 +2032,7 @@ function MusicPlayerInner({
                 ref={trackInfoRef}
                 role="dialog"
                 aria-label="Detalhes da faixa"
-                className="fixed bottom-24 left-4 z-[80] w-[320px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-8rem)] overflow-x-hidden overflow-y-auto rounded-2xl border border-cyan-400/75 bg-[#0b1326]/95 p-4 backdrop-blur-2xl"
+                className="fixed bottom-24 left-4 z-[80] w-[320px] max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-8rem)] overflow-x-hidden overflow-y-auto rounded-2xl border border-cyan-400/75 bg-[#0b1326]/95 p-4 backdrop-blur-2xl"
                 style={{
                   boxShadow:
                     '0 0 30px rgba(0, 212, 255, calc(0.22 + var(--led-kick, 0) * 0.55)), inset 0 0 22px rgba(0, 180, 255, calc(0.12 + var(--led-volume, 0) * 0.30)), 0 20px 50px rgba(0, 0, 0, 0.75)',

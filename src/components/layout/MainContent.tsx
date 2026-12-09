@@ -431,20 +431,20 @@ export function MainContent({
   }
 
   return (
-    <main className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-[#0B0F19]">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0B0F19] pb-36 md:pb-28">
       <div
         className="pointer-events-none absolute inset-x-0 top-0 h-64 bg-gradient-to-b from-cyan-500/10 via-transparent to-transparent"
         aria-hidden
       />
 
       <header className="relative z-10 px-4 pb-2 pt-2 md:px-8 md:pt-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center justify-between gap-3">
           <h1 className="min-w-0 text-2xl sm:text-3xl font-bold text-white flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
             <span>{getGreeting()}</span>
             {userHandle ? (
               <Link
                 to="/profile"
-                className="text-cyan-400 hover:text-cyan-300 font-semibold text-xl sm:text-2xl tracking-tight drop-shadow-[0_0_12px_rgba(34,211,238,0.35)] transition-colors truncate max-w-[220px] sm:max-w-none"
+                className="min-w-0 text-cyan-400 hover:text-cyan-300 font-semibold text-xl sm:text-2xl tracking-tight drop-shadow-[0_0_12px_rgba(34,211,238,0.35)] transition-colors truncate max-w-full"
               >
                 {userHandle}
               </Link>
@@ -656,7 +656,7 @@ export function MainContent({
                       : 'Recomendados para você'}
                   </h3>
                 </div>
-                <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
+                <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
                   {filteredMixes.slice(0, 5).map((mix, index) => {
                     const badge = MIX_BADGES[index] ?? MIX_BADGES[0]
                     return (
@@ -708,7 +708,7 @@ export function MainContent({
                   <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
                     {shelf.title}
                   </h3>
-                  <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
+                  <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
                     {shelf.tracks.slice(0, 8).map((track) => {
                       const playerTrack = toPlayerTrack(track)
                       const queue = shelf.tracks.map(toPlayerTrack)
@@ -760,7 +760,7 @@ export function MainContent({
                     {shelf.title ??
                       `Porque você ouviu ${shelf.seedArtistName}`}
                   </h3>
-                  <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
+                  <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
                     {shelf.tracks.slice(0, 8).map((track) => {
                       const playerTrack = toPlayerTrack(track)
                       const queue = shelf.tracks.map(toPlayerTrack)
@@ -809,7 +809,7 @@ export function MainContent({
                 <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
                   Recém reproduzido
                 </h3>
-                <div className="no-scrollbar flex snap-x gap-3.5 overflow-x-auto pb-2 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:pb-0 lg:grid-cols-5">
+                <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
                   {hybridRecent
                     .filter((item) => {
                       if (activeFilter === 'musicas') return item.kind === 'track'
@@ -905,7 +905,7 @@ export function MainContent({
           onRefreshArtists={onRefreshArtists}
         />
       </div>
-    </main>
+    </div>
   )
 }
 

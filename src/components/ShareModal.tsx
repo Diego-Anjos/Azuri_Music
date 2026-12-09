@@ -214,10 +214,10 @@ export function ShareModal({
       }}
     >
       <div
-        className="relative w-full max-w-md rounded-2xl border border-white/10 bg-[#111827] p-6 shadow-2xl"
+        className="relative flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] shadow-2xl"
         onClick={stopCardClick}
       >
-        <div className="mb-5 flex items-center justify-between">
+        <div className="flex shrink-0 items-center justify-between gap-3 px-5 pt-5 pb-4 sm:px-6 sm:pt-6">
           <h2 id="azuri-share-title" className="text-lg font-bold text-white">
             Compartilhar
           </h2>
@@ -227,72 +227,73 @@ export function ShareModal({
               event.stopPropagation()
               onClose()
             }}
-            className="rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
+            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
             aria-label="Fechar"
           >
             <X className="h-4 w-4" strokeWidth={ICON_STROKE} />
           </button>
         </div>
 
-        <div className="mb-5 flex items-center gap-3 rounded-xl bg-white/5 p-3">
-          {coverUrl ? (
-            <img
-              src={coverUrl}
-              alt=""
-              className="h-12 w-12 shrink-0 rounded-lg object-cover"
-            />
-          ) : (
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-[#0B0F19] text-xs text-gray-500">
-              —
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5 sm:px-6 sm:pb-6">
+          <div className="mb-5 flex items-center gap-3 rounded-xl bg-white/5 p-3">
+            {coverUrl ? (
+              <img
+                src={coverUrl}
+                alt=""
+                className="h-12 w-12 shrink-0 rounded-lg object-cover"
+              />
+            ) : (
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-[#0B0F19] text-xs text-gray-500">
+                —
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium text-white">{title}</p>
+              <p className="truncate text-sm text-gray-400">{artist}</p>
             </div>
-          )}
-          <div className="min-w-0 flex-1">
-            <p className="truncate font-medium text-white">{title}</p>
-            <p className="truncate text-sm text-gray-400">{artist}</p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-4 sm:grid-cols-6">
+            {platforms.map((platform) => (
+              <button
+                key={platform.id}
+                type="button"
+                onClick={platform.onClick}
+                className="flex min-w-0 flex-col items-center gap-2 text-center transition-transform hover:scale-105"
+              >
+                <span
+                  className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full shadow-lg ${platform.className}`}
+                >
+                  {platform.icon}
+                </span>
+                <span className="max-w-full truncate text-[11px] font-medium text-gray-300">
+                  {platform.label}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-5 flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/50 p-2">
+            <input
+              type="text"
+              readOnly
+              value={shareUrl}
+              className="min-w-0 flex-1 truncate bg-transparent px-2 text-sm text-gray-300 outline-none"
+              onClick={(event) => {
+                event.stopPropagation()
+                ;(event.target as HTMLInputElement).select()
+              }}
+              aria-label="Link para compartilhar"
+            />
+            <button
+              type="button"
+              onClick={handleCopyLink}
+              className="shrink-0 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-bold text-black transition-colors hover:bg-cyan-300"
+            >
+              {linkCopied ? 'Copiado!' : 'Copiar'}
+            </button>
           </div>
         </div>
-
-        <div className="grid grid-cols-3 gap-4 sm:grid-cols-6">
-          {platforms.map((platform) => (
-            <button
-              key={platform.id}
-              type="button"
-              onClick={platform.onClick}
-              className="flex flex-col items-center gap-2 text-center transition-transform hover:scale-105"
-            >
-              <span
-                className={`flex h-12 w-12 items-center justify-center rounded-full shadow-lg ${platform.className}`}
-              >
-                {platform.icon}
-              </span>
-              <span className="text-[11px] font-medium text-gray-300">
-                {platform.label}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        <div className="mt-5 flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/50 p-2">
-          <input
-            type="text"
-            readOnly
-            value={shareUrl}
-            className="min-w-0 flex-1 truncate bg-transparent px-2 text-sm text-gray-300 outline-none"
-            onClick={(event) => {
-              event.stopPropagation()
-              ;(event.target as HTMLInputElement).select()
-            }}
-            aria-label="Link para compartilhar"
-          />
-          <button
-            type="button"
-            onClick={handleCopyLink}
-            className="shrink-0 rounded-lg bg-cyan-400 px-4 py-2 text-xs font-bold text-black transition-colors hover:bg-cyan-300"
-          >
-            {linkCopied ? 'Copiado!' : 'Copiar'}
-          </button>
-        </div>
-
       </div>
     </div>,
     document.body,

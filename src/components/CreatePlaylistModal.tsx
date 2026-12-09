@@ -115,10 +115,10 @@ export function CreatePlaylistModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl"
+        className="flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="mb-4 flex items-center justify-between">
+        <div className="flex shrink-0 items-center justify-between gap-3 px-5 pt-5 pb-4">
           <h2
             id="azuri-create-playlist-title"
             className="text-base font-bold text-white"
@@ -128,138 +128,142 @@ export function CreatePlaylistModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
+            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
             aria-label="Fechar"
           >
             <X className="h-4 w-4" strokeWidth={ICON_STROKE} />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <div className="flex items-center gap-4">
-            <div className="relative size-20 shrink-0">
-              <PlaylistCover
-                coverUrl={previewCoverUrl}
-                alt={selectedLabel}
-                className="size-20 rounded-xl ring-1 ring-white/10"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 rounded-b-xl bg-black/65 py-1 text-[10px] font-medium text-cyan-300 backdrop-blur-sm transition-colors hover:bg-black/80 hover:text-cyan-200"
-                aria-label="Enviar foto de capa"
-              >
-                <ImagePlus className="h-3 w-3" strokeWidth={ICON_STROKE} />
-                Foto
-              </button>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 pb-4">
+            <div className="flex min-w-0 items-center gap-4">
+              <div className="relative size-20 shrink-0">
+                <PlaylistCover
+                  coverUrl={previewCoverUrl}
+                  alt={selectedLabel}
+                  className="size-20 rounded-xl ring-1 ring-white/10"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 rounded-b-xl bg-black/65 py-1 text-[10px] font-medium text-cyan-300 backdrop-blur-sm transition-colors hover:bg-black/80 hover:text-cyan-200"
+                  aria-label="Enviar foto de capa"
+                >
+                  <ImagePlus className="h-3 w-3" strokeWidth={ICON_STROKE} />
+                  Foto
+                </button>
+              </div>
+              <div className="min-w-0 flex-1">
+                <label
+                  htmlFor="azuri-playlist-name"
+                  className="mb-1.5 block text-xs font-medium text-gray-400"
+                >
+                  Nome
+                </label>
+                <input
+                  id="azuri-playlist-name"
+                  autoFocus
+                  type="text"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="Ex: Treino, Sexta à noite..."
+                  className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2.5 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
+                />
+              </div>
             </div>
-            <div className="min-w-0 flex-1">
-              <label
-                htmlFor="azuri-playlist-name"
-                className="mb-1.5 block text-xs font-medium text-gray-400"
-              >
-                Nome
-              </label>
-              <input
-                id="azuri-playlist-name"
-                autoFocus
-                type="text"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="Ex: Treino, Sexta à noite..."
-                className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2.5 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
-              />
-            </div>
-          </div>
 
-          <div>
-            <p className="mb-2 text-xs font-medium text-gray-400">
-              Capa / tema
-            </p>
-            <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
-              {PLAYLIST_COVER_THEMES.map((theme) => {
-                const isSelected =
-                  !isCustomSelected && theme.id === selectedThemeId
-                return (
-                  <button
-                    key={theme.id}
-                    type="button"
-                    onClick={() => selectTheme(theme.id)}
-                    aria-pressed={isSelected}
-                    aria-label={theme.label}
-                    title={theme.label}
-                    className={`overflow-hidden rounded-xl border transition-all ${
-                      isSelected
-                        ? 'border-cyan-400 ring-2 ring-cyan-400/30'
-                        : 'border-transparent hover:border-white/20'
-                    }`}
-                  >
+            <div>
+              <p className="mb-2 text-xs font-medium text-gray-400">
+                Capa / tema
+              </p>
+              <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
+                {PLAYLIST_COVER_THEMES.map((theme) => {
+                  const isSelected =
+                    !isCustomSelected && theme.id === selectedThemeId
+                  return (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      onClick={() => selectTheme(theme.id)}
+                      aria-pressed={isSelected}
+                      aria-label={theme.label}
+                      title={theme.label}
+                      className={`overflow-hidden rounded-xl border transition-all ${
+                        isSelected
+                          ? 'border-cyan-400 ring-2 ring-cyan-400/30'
+                          : 'border-transparent hover:border-white/20'
+                      }`}
+                    >
+                      <PlaylistCover
+                        coverUrl={theme.coverUrl}
+                        alt={theme.label}
+                        className="aspect-square w-full"
+                      />
+                    </button>
+                  )
+                })}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (customCoverUrl) {
+                      setSelectedThemeId(CUSTOM_COVER_ID)
+                      return
+                    }
+                    fileInputRef.current?.click()
+                  }}
+                  aria-pressed={isCustomSelected}
+                  aria-label="Enviar foto personalizada"
+                  title="Foto personalizada"
+                  className={`flex aspect-square flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border transition-all ${
+                    isCustomSelected
+                      ? 'border-cyan-400 ring-2 ring-cyan-400/30'
+                      : 'border-dashed border-white/20 hover:border-cyan-400/50 hover:bg-white/5'
+                  }`}
+                >
+                  {customCoverUrl ? (
                     <PlaylistCover
-                      coverUrl={theme.coverUrl}
-                      alt={theme.label}
-                      className="aspect-square w-full"
+                      coverUrl={customCoverUrl}
+                      alt="Foto personalizada"
+                      className={`aspect-square w-full ${isCustomSelected ? '' : 'opacity-70'}`}
                     />
-                  </button>
-                )
-              })}
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (customCoverUrl) {
-                    setSelectedThemeId(CUSTOM_COVER_ID)
-                    return
-                  }
-                  fileInputRef.current?.click()
-                }}
-                aria-pressed={isCustomSelected}
-                aria-label="Enviar foto personalizada"
-                title="Foto personalizada"
-                className={`flex aspect-square flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border transition-all ${
-                  isCustomSelected
-                    ? 'border-cyan-400 ring-2 ring-cyan-400/30'
-                    : 'border-dashed border-white/20 hover:border-cyan-400/50 hover:bg-white/5'
-                }`}
-              >
-                {customCoverUrl ? (
-                  <PlaylistCover
-                    coverUrl={customCoverUrl}
-                    alt="Foto personalizada"
-                    className={`aspect-square w-full ${isCustomSelected ? '' : 'opacity-70'}`}
-                  />
-                ) : (
-                  <>
-                    <ImagePlus
-                      className="h-4 w-4 text-cyan-400"
-                      strokeWidth={ICON_STROKE}
-                    />
-                    <span className="text-[10px] font-medium text-gray-400">
-                      + Foto
-                    </span>
-                  </>
-                )}
-              </button>
+                  ) : (
+                    <>
+                      <ImagePlus
+                        className="h-4 w-4 text-cyan-400"
+                        strokeWidth={ICON_STROKE}
+                      />
+                      <span className="text-[10px] font-medium text-gray-400">
+                        + Foto
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handleCustomCoverChange}
+              />
+              <p className="mt-2 truncate text-xs text-gray-500">
+                {selectedLabel}
+              </p>
             </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={handleCustomCoverChange}
-            />
-            <p className="mt-2 truncate text-xs text-gray-500">
-              {selectedLabel}
-            </p>
           </div>
 
-          <button
-            type="submit"
-            disabled={!name.trim()}
-            className="flex w-full items-center justify-center gap-2 rounded-full bg-cyan-400 px-4 py-2.5 text-sm font-bold text-[#080B12] transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Plus className="h-4 w-4" strokeWidth={ICON_STROKE} />
-            Criar playlist
-          </button>
+          <div className="shrink-0 border-t border-white/10 px-5 py-4">
+            <button
+              type="submit"
+              disabled={!name.trim()}
+              className="flex w-full items-center justify-center gap-2 rounded-full bg-cyan-400 px-4 py-2.5 text-sm font-bold text-[#080B12] transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Plus className="h-4 w-4" strokeWidth={ICON_STROKE} />
+              Criar playlist
+            </button>
+          </div>
         </form>
       </div>
     </div>,

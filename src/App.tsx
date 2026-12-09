@@ -19,6 +19,7 @@ import {
 } from './contexts/AuthContext'
 import { Album } from './pages/Album'
 import { Artist } from './pages/Artist'
+import { Explore } from './pages/Explore'
 import { Home } from './pages/Home'
 import { Landing } from './pages/Landing'
 import { Library } from './pages/Library'
@@ -175,10 +176,21 @@ function PublicLanding() {
   return <Landing />
 }
 
-/** Rotas internas: sem sessão → / com AuthModal (login). */
-function RequireAuth() {
+/** Explorar público (prévias de 30s); com sessão → busca completa. */
+function PublicExplore() {
   const { isAuthenticated } = useAuth()
+  if (isAuthenticated) return <Navigate to="/search" replace />
+  return <Explore />
+}
+
+/**
+ * Rotas internas: sem sessão → /. Só pede login (openAuth) quando o visitante
+ * tentou abrir uma rota privada; no logout o redirect é silencioso.
+ */
+function RequireAuth() {
+  const { isAuthenticated, isSigningOut } = useAuth()
   if (!isAuthenticated) {
+    if (isSigningOut) return <Navigate to="/" replace />
     return (
       <Navigate to="/" replace state={{ openAuth: 'login' as const }} />
     )
@@ -230,6 +242,7 @@ function AppRoutes() {
         <Routes>
           <Route path="/" element={<PublicLanding />} />
           <Route path="/welcome" element={<PublicLanding />} />
+          <Route path="/explore" element={<PublicExplore />} />
           {/* Same-origin bridge para YouTube embed (Document PiP / Erro 153) */}
           <Route path="/video-embed" element={<VideoEmbed />} />
 

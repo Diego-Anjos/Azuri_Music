@@ -314,52 +314,54 @@ export function Profile() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[#060d15] pb-28">
-      <div className="relative h-72 w-full overflow-hidden bg-[#060d15] pt-2 md:h-80 md:pt-4">
-        {!bannerBroken ? (
-          <img
-            src={bannerSrc}
-            alt=""
-            onError={() => setBannerBroken(true)}
-            className="absolute inset-0 h-full w-full scale-105 object-cover object-center"
-          />
-        ) : (
-          <div className="absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
-        )}
-        <div className="absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
+    <div className="min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#060d15] pb-36 md:pb-28">
+      <div className="relative flex w-full flex-col justify-end overflow-hidden bg-[#060d15] pt-28 sm:min-h-72 sm:pt-2 md:min-h-80 md:pt-4">
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-44 overflow-hidden sm:inset-0 sm:h-auto">
+          {!bannerBroken ? (
+            <img
+              src={bannerSrc}
+              alt=""
+              onError={() => setBannerBroken(true)}
+              className="absolute inset-0 h-full w-full scale-105 object-cover object-center"
+            />
+          ) : (
+            <div className="absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
+        </div>
 
-        <div className="absolute bottom-0 z-10 flex w-full flex-col items-center gap-4 px-4 pb-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-6">
+        <div className="relative z-10 flex w-full min-w-0 flex-col items-start gap-3 px-4 pb-4 text-left sm:flex-row sm:items-end sm:gap-6 md:px-8 md:pb-6">
           <img
             src={profile.avatarUrl}
             alt={publicHandle}
-            className="h-32 w-32 shrink-0 rounded-full object-cover shadow-2xl ring-4 ring-[#0B0F19]"
+            className="h-24 w-24 shrink-0 rounded-full bg-[#111827] object-cover shadow-2xl ring-4 ring-[#0B0F19] sm:h-32 sm:w-32"
           />
 
-          <div className="min-w-0 flex-1">
-            <div className="mb-2 flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+          <div className="w-full min-w-0 flex-1">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
               <span className="rounded-full border border-cyan-500/30 bg-[#111827]/80 px-3 py-1 text-xs font-bold uppercase tracking-wider text-cyan-400 backdrop-blur-sm">
                 {getAccountIntentLabel(profile.accountIntent)}
               </span>
             </div>
 
-            <h1 className="mb-1 break-all text-3xl font-bold tracking-tight text-white md:text-4xl">
+            <h1 className="mb-1 break-words text-2xl font-bold tracking-tight text-white [overflow-wrap:anywhere] sm:text-3xl md:text-4xl">
               {publicHandle}
             </h1>
             {isOwnProfile && privateName && privateName !== getPublicNick(profile) && (
-              <p className="mb-2 text-xs text-[#94A3B8]">
+              <p className="mb-2 break-words text-xs text-[#94A3B8]">
                 {privateName}
                 <span className="text-[#94A3B8]/70"> · visível só para você</span>
               </p>
             )}
-            <p className="mb-4 flex items-center justify-center gap-1.5 text-sm text-[#94A3B8] sm:justify-start">
-              <MapPin className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
-              {profile.location}
+            <p className="mb-4 flex min-w-0 items-center gap-1.5 text-sm text-[#94A3B8]">
+              <MapPin className="h-3.5 w-3.5 shrink-0" strokeWidth={ICON_STROKE} />
+              <span className="truncate">{profile.location}</span>
             </p>
 
             <button
               type="button"
               onClick={openEdit}
-              className="rounded-full border border-white/15 px-5 py-2 text-sm font-semibold text-white transition-colors hover:border-cyan-400 hover:text-cyan-300"
+              className="shrink-0 rounded-full border border-white/15 px-5 py-2 text-sm font-semibold text-white transition-colors hover:border-cyan-400 hover:text-cyan-300"
             >
               Editar Perfil
             </button>
@@ -367,9 +369,9 @@ export function Profile() {
         </div>
       </div>
 
-      <div className="mx-auto max-w-[1600px] space-y-8 px-4 py-6 md:px-8 md:py-8">
+      <div className="mx-auto min-w-0 max-w-[1600px] space-y-8 px-4 py-6 md:px-8 md:py-8">
         {profile.bio && (
-          <p className="max-w-3xl text-sm leading-relaxed text-[#94A3B8]">
+          <p className="max-w-3xl break-words text-sm leading-relaxed text-[#94A3B8]">
             {profile.bio}
           </p>
         )}
@@ -396,7 +398,7 @@ export function Profile() {
 
         <div
           ref={tabsBarRef}
-          className="no-scrollbar flex flex-nowrap gap-2 overflow-x-auto border-b border-white/10 pb-1 scroll-mt-4"
+          className="no-scrollbar -mx-2 flex flex-nowrap gap-2 overflow-x-auto border-b border-white/10 px-2 py-3 scroll-mt-20"
         >
           {TABS.map((tab) => {
             const isActive = activeTab === tab.id
@@ -765,22 +767,22 @@ function ReleaseCard({
   deleting?: boolean
 }) {
   return (
-    <article className="rounded-2xl border border-white/10 bg-gradient-to-r from-[#111827] via-[#131C2E] to-cyan-950/20 p-4">
-      <div className="flex flex-col gap-4 sm:flex-row">
+    <article className="min-w-0 rounded-2xl border border-white/10 bg-gradient-to-r from-[#111827] via-[#131C2E] to-cyan-950/20 p-3 sm:p-4">
+      <div className="flex min-w-0 flex-col gap-4 sm:flex-row">
         <CoverImage
           src={release.coverUrl}
           alt={release.title}
-          className="h-28 w-28 shrink-0 rounded-xl shadow-lg"
+          className="aspect-square w-full max-w-[9rem] shrink-0 rounded-xl shadow-lg sm:h-28 sm:w-28"
           iconClassName="h-10 w-10"
         />
         <div className="min-w-0 flex-1">
           <div className="mb-1 flex flex-wrap items-center gap-2">
-            <span className="rounded-full bg-cyan-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-cyan-300">
+            <span className="shrink-0 rounded-full bg-cyan-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-cyan-300">
               {release.type}
             </span>
-            <span className="text-xs text-[#94A3B8]">{release.releaseDate}</span>
+            <span className="shrink-0 text-xs text-[#94A3B8]">{release.releaseDate}</span>
             {(onEdit || onDelete) && (
-              <div className="ml-auto flex items-center gap-2">
+              <div className="ml-auto flex shrink-0 items-center gap-2">
                 {onEdit && (
                   <button
                     type="button"
@@ -788,7 +790,7 @@ function ReleaseCard({
                     onClick={() => onEdit(release)}
                     title="Editar lançamento"
                     aria-label="Editar lançamento"
-                    className="inline-flex items-center justify-center rounded-full border border-white/10 bg-white/5 p-2 text-slate-300 transition hover:border-cyan-400/40 hover:bg-cyan-500/15 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="inline-flex shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 p-2 text-slate-300 transition hover:border-cyan-400/40 hover:bg-cyan-500/15 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <Pencil className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
                   </button>
@@ -798,7 +800,7 @@ function ReleaseCard({
                     type="button"
                     disabled={deleting}
                     onClick={() => onDelete(release.id)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1 text-[11px] font-semibold text-red-300 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-red-300 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {deleting ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={ICON_STROKE} />
@@ -827,10 +829,10 @@ function ReleaseCard({
                   onClick={() => onPlayTrack(release, track.id)}
                   className="group flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/5"
                 >
-                  <span className="w-5 text-center text-xs text-[#94A3B8] group-hover:hidden">
+                  <span className="w-5 shrink-0 text-center text-xs text-[#94A3B8] group-hover:hidden">
                     {track.trackNumber}
                   </span>
-                  <span className="hidden w-5 items-center justify-center text-cyan-400 group-hover:flex">
+                  <span className="hidden w-5 shrink-0 items-center justify-center text-cyan-400 group-hover:flex">
                     <Play
                       className="h-3.5 w-3.5 translate-x-px"
                       strokeWidth={ICON_STROKE}
@@ -903,25 +905,21 @@ function LikedTrackRow({
         onClick={onPlay}
         className="group flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-white/5"
       >
-        <span className="w-6 text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
+        <span className="w-6 shrink-0 text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
           {index + 1}
         </span>
-        <span className="hidden w-6 items-center justify-center text-cyan-400 group-hover:flex">
+        <span className="hidden w-6 shrink-0 items-center justify-center text-cyan-400 group-hover:flex">
           <Play
             className="h-4 w-4 translate-x-px"
             strokeWidth={ICON_STROKE}
             fill="currentColor"
           />
         </span>
-        {cover ? (
-          <img
-            src={cover}
-            alt=""
-            className="h-10 w-10 rounded-md object-cover"
-          />
-        ) : (
-          <div className="h-10 w-10 rounded-md bg-[#111827]" />
-        )}
+        <CoverImage
+          src={cover}
+          className="h-10 w-10 shrink-0 rounded-md"
+          iconClassName="h-4 w-4"
+        />
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-medium text-white">{track.name}</p>
           <p className="truncate text-xs text-[#94A3B8]">{artistLabel}</p>
@@ -948,10 +946,10 @@ function FollowingArtistCard({
         <img
           src={artist.imageUrl}
           alt={artist.name}
-          className="mb-3 h-24 w-24 rounded-full object-cover shadow-xl transition-transform group-hover:scale-105"
+          className="mb-3 aspect-square w-full max-w-24 shrink-0 rounded-full bg-[#0B0F19] object-cover shadow-xl transition-transform group-hover:scale-105"
         />
       ) : (
-        <div className="mb-3 flex h-24 w-24 items-center justify-center rounded-full bg-[#0B0F19] shadow-xl">
+        <div className="mb-3 flex aspect-square w-full max-w-24 shrink-0 items-center justify-center rounded-full bg-[#0B0F19] shadow-xl">
           <User className="h-8 w-8 text-[#94A3B8]" strokeWidth={ICON_STROKE} />
         </div>
       )}
@@ -1387,7 +1385,7 @@ function EditProfileModal({
         aria-modal="true"
         aria-labelledby={confirmDelete ? confirmTitleId : titleId}
         onClick={(event) => event.stopPropagation()}
-        className="relative flex max-h-[min(92vh,780px)] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
+        className="relative flex max-h-[min(90dvh,780px)] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
       >
         <input
           ref={avatarFileRef}
@@ -1405,7 +1403,7 @@ function EditProfileModal({
         />
 
         {/* Cabeçalho */}
-        <div className="flex shrink-0 items-start justify-between gap-3 px-6 pt-5 pb-3">
+        <div className="flex shrink-0 items-start justify-between gap-3 px-4 pt-5 pb-3 sm:px-6">
           <div className="flex min-w-0 items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-400">
               <UserCog className="h-5 w-5" strokeWidth={ICON_STROKE} />
@@ -1434,100 +1432,99 @@ function EditProfileModal({
             }}
             aria-label="Fechar"
             disabled={deleting}
-            className="cursor-pointer rounded-full p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
+            className="shrink-0 cursor-pointer rounded-full p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white disabled:opacity-50"
           >
             <X className="h-5 w-5" strokeWidth={ICON_STROKE} />
           </button>
-        </div>
-
-        {/* Mini-banner ao vivo */}
-        <div className="shrink-0 px-6 pb-4">
-          <div className="relative overflow-hidden rounded-2xl border border-white/10">
-            {showBannerImage ? (
-              <img
-                src={bannerUrl.trim()}
-                alt=""
-                onError={() => setBannerBroken(true)}
-                className="absolute inset-0 h-full w-full object-cover"
-              />
-            ) : (
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
-            )}
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#0a111a]/90 via-[#0a111a]/55 to-transparent" />
-
-            <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={pickRandomBanner}
-                disabled={saving}
-                title="Sortear capa musical"
-                aria-label="Sortear capa musical"
-                className="relative z-20 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
-              >
-                <Shuffle className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
-                Sortear
-              </button>
-              <button
-                type="button"
-                onClick={() => bannerInputRef.current?.click()}
-                disabled={saving}
-                className="relative z-20 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
-              >
-                <Camera className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
-                Alterar capa
-              </button>
-            </div>
-
-            <div className="relative z-10 flex items-center gap-4 p-3.5">
-              <button
-                type="button"
-                onClick={openAvatarPicker}
-                disabled={busy}
-                aria-label="Alterar foto de perfil"
-                className="group relative h-16 w-16 shrink-0 cursor-pointer overflow-hidden rounded-full shadow-[0_0_20px_rgba(34,211,238,0.25)] ring-2 ring-cyan-400/50 disabled:cursor-wait"
-              >
-                {showAvatarImage ? (
-                  <img
-                    src={avatarUrl.trim()}
-                    alt=""
-                    onError={() => setAvatarBroken(true)}
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center bg-cyan-400/15 text-lg font-bold text-cyan-300">
-                    {getProfileInitials(getPublicNick({ handle, name }))}
-                  </div>
-                )}
-                <span className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/60 opacity-0 transition-opacity group-hover:opacity-100">
-                  <Camera
-                    className="h-4 w-4 text-cyan-300"
-                    strokeWidth={ICON_STROKE}
-                  />
-                  <span className="text-[10px] font-medium text-cyan-100">
-                    {compressingAvatar ? '…' : 'Alterar'}
-                  </span>
-                </span>
-              </button>
-              <div className="min-w-0">
-                <p className="truncate text-base font-semibold text-slate-50">
-                  {previewHandle}
-                </p>
-                {name.trim() && (
-                  <p className="truncate text-xs text-slate-400">
-                    {name.trim()} · visível só para você
-                  </p>
-                )}
-              </div>
-            </div>
-          </div>
         </div>
 
         <form
           onSubmit={(event) => void handleSubmit(event)}
           className="flex min-h-0 flex-1 flex-col"
         >
-          <div className="max-h-[75vh] min-h-0 flex-1 space-y-3.5 overflow-y-auto px-6 pb-4">
+          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 pb-4 sm:px-6">
+            {/* Mini-banner ao vivo */}
+            <div className="pb-1">
+              <div className="relative overflow-hidden rounded-2xl border border-white/10">
+                {showBannerImage ? (
+                  <img
+                    src={bannerUrl.trim()}
+                    alt=""
+                    onError={() => setBannerBroken(true)}
+                    className="absolute inset-0 h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
+                )}
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#0a111a]/90 via-[#0a111a]/55 to-transparent" />
+
+                <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={pickRandomBanner}
+                    disabled={saving}
+                    title="Sortear capa musical"
+                    aria-label="Sortear capa musical"
+                    className="relative z-20 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
+                  >
+                    <Shuffle className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
+                    Sortear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => bannerInputRef.current?.click()}
+                    disabled={saving}
+                    className="relative z-20 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
+                  >
+                    <Camera className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
+                    Alterar capa
+                  </button>
+                </div>
+
+                <div className="relative z-10 flex min-w-0 items-center gap-4 p-3.5 pt-11">
+                  <button
+                    type="button"
+                    onClick={openAvatarPicker}
+                    disabled={busy}
+                    aria-label="Alterar foto de perfil"
+                    className="group relative h-16 w-16 shrink-0 cursor-pointer overflow-hidden rounded-full shadow-[0_0_20px_rgba(34,211,238,0.25)] ring-2 ring-cyan-400/50 disabled:cursor-wait"
+                  >
+                    {showAvatarImage ? (
+                      <img
+                        src={avatarUrl.trim()}
+                        alt=""
+                        onError={() => setAvatarBroken(true)}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-cyan-400/15 text-lg font-bold text-cyan-300">
+                        {getProfileInitials(getPublicNick({ handle, name }))}
+                      </div>
+                    )}
+                    <span className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/60 opacity-0 transition-opacity group-hover:opacity-100">
+                      <Camera
+                        className="h-4 w-4 text-cyan-300"
+                        strokeWidth={ICON_STROKE}
+                      />
+                      <span className="text-[10px] font-medium text-cyan-100">
+                        {compressingAvatar ? '…' : 'Alterar'}
+                      </span>
+                    </span>
+                  </button>
+                  <div className="min-w-0">
+                    <p className="truncate text-base font-semibold text-slate-50">
+                      {previewHandle}
+                    </p>
+                    {name.trim() && (
+                      <p className="truncate text-xs text-slate-400">
+                        {name.trim()} · visível só para você
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
             <div className="grid grid-cols-1 gap-3.5">
               <div>
                 <IconField
@@ -1781,7 +1778,7 @@ function EditProfileModal({
           </div>
 
           {/* Rodapé */}
-          <div className="mt-2 flex shrink-0 items-center justify-end gap-3 border-t border-white/10 bg-white/[0.02] px-6 py-4">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/10 bg-white/[0.02] px-4 py-3 sm:gap-3 sm:px-6 sm:py-4">
             <button
               type="button"
               onClick={onClose}
@@ -1793,7 +1790,7 @@ function EditProfileModal({
             <button
               type="submit"
               disabled={busy || !hasChanges}
-              className="flex cursor-pointer items-center gap-2 rounded-xl bg-cyan-400 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-all hover:bg-cyan-300 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex shrink-0 cursor-pointer items-center gap-2 rounded-xl bg-cyan-400 px-4 py-2.5 text-sm font-semibold text-slate-950 sm:px-5 shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-all hover:bg-cyan-300 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving ? (
                 <Loader2 className="h-4 w-4 animate-spin" strokeWidth={ICON_STROKE} />

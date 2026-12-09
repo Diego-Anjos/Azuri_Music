@@ -376,7 +376,7 @@ export function Artist() {
   const atmosphereUrl = avatarUrl || bannerSrc
 
   return (
-    <div className="relative w-full overflow-hidden bg-gradient-to-b from-[#080f16] via-[#0B0F19] to-[#0d1d28]">
+    <div className="relative w-full min-w-0 overflow-hidden bg-gradient-to-b from-[#080f16] via-[#0B0F19] to-[#0d1d28] pb-36 md:pb-28">
       {artist.isFallback && (
         <div
           role="status"
@@ -388,7 +388,7 @@ export function Artist() {
       )}
 
       {/* 1. HERO — aura da foto + banner + avatar subwoofer */}
-      <div className="relative h-72 w-full overflow-hidden pt-2 md:h-80 md:pt-4">
+      <div className="relative flex min-h-72 w-full flex-col justify-end overflow-hidden pt-16 sm:pt-2 md:min-h-80 md:pt-4">
         {/* Aura dinâmica (foto ampliada + blur) */}
         {atmosphereUrl ? (
           <img
@@ -438,7 +438,7 @@ export function Artist() {
           ♬
         </span>
 
-        <div className="absolute bottom-0 z-10 flex w-full flex-col items-center gap-4 px-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-6">
+        <div className="relative z-10 flex w-full min-w-0 flex-col items-center gap-4 px-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-6">
           <div className="relative shrink-0">
             <div
               className="pointer-events-none absolute inset-[-18%] rounded-full"
@@ -454,7 +454,7 @@ export function Artist() {
               <img
                 src={avatarUrl}
                 alt={artist.name}
-                className="relative z-10 h-36 w-36 rounded-full border-4 border-[#080f16] object-cover md:h-44 md:w-44"
+                className="relative z-10 h-28 w-28 rounded-full border-4 border-[#080f16] bg-[#111827] object-cover sm:h-36 sm:w-36 md:h-44 md:w-44"
                 style={{
                   transform: 'scale(calc(1 + var(--led-kick, 0) * 0.03))',
                   boxShadow:
@@ -464,7 +464,7 @@ export function Artist() {
               />
             ) : (
               <div
-                className="relative z-10 flex h-36 w-36 items-center justify-center rounded-full border-4 border-[#080f16] bg-[#111827] md:h-44 md:w-44"
+                className="relative z-10 flex h-28 w-28 items-center justify-center rounded-full border-4 border-[#080f16] bg-[#111827] sm:h-36 sm:w-36 md:h-44 md:w-44"
                 style={{
                   transform: 'scale(calc(1 + var(--led-kick, 0) * 0.03))',
                   boxShadow:
@@ -484,7 +484,7 @@ export function Artist() {
               </span>
             </div>
 
-            <h1 className="mb-5 line-clamp-2 text-2xl font-bold tracking-tight text-[#F8FAFC] sm:text-4xl md:text-5xl">
+            <h1 className="mb-5 line-clamp-2 break-words text-2xl font-bold tracking-tight text-[#F8FAFC] sm:text-4xl md:text-5xl">
               {artist.name}
             </h1>
 
@@ -494,7 +494,7 @@ export function Artist() {
                 onClick={handlePlayAll}
                 disabled={allTracks.length === 0}
                 aria-label="Tocar faixas em destaque"
-                className="flex h-14 w-14 items-center justify-center rounded-full bg-[#00d4ff] text-black transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+                className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-[#00d4ff] text-black transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
                 style={{
                   boxShadow:
                     '0 0 22px rgba(0, 212, 255, calc(0.35 + var(--led-kick, 0) * 0.55)), 0 0 40px rgba(0, 212, 255, calc(0.12 + var(--led-mid, 0) * 0.35))',
@@ -509,7 +509,7 @@ export function Artist() {
               <button
                 type="button"
                 onClick={handleToggleFollow}
-                className={`rounded-full border px-8 py-3 font-bold backdrop-blur-md transition-colors ${
+                className={`shrink-0 rounded-full border px-6 py-3 font-bold backdrop-blur-md transition-colors sm:px-8 ${
                   isFollowing
                     ? 'border-[#00d4ff] bg-[#00d4ff]/10 text-[#00d4ff]'
                     : 'border-white/25 bg-white/[0.03] text-white hover:border-white hover:bg-white/10'
@@ -535,13 +535,13 @@ export function Artist() {
       />
 
       {/* 2. GRID PRINCIPAL DE CONTEÚDO */}
-      <div className="mx-auto max-w-[1600px] px-3 py-6 sm:px-6 md:px-8 md:py-8">
+      <div className="mx-auto min-w-0 max-w-[1600px] px-3 py-6 sm:px-6 md:px-8 md:py-8">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-          <div className="lg:col-span-2">
+          <div className="min-w-0 lg:col-span-2">
             {/* 1. FAIXAS EM DESTAQUE */}
             <div
               ref={tracksSectionRef}
-              className="mb-6 flex flex-wrap items-end justify-between gap-3 scroll-mt-4"
+              className="mb-6 flex flex-wrap items-end justify-between gap-3 scroll-mt-20"
             >
               <h2 className="text-2xl font-bold text-[#F8FAFC]">
                 Faixas em Destaque
@@ -676,12 +676,12 @@ export function Artist() {
               Discografia
             </h2>
             {artist.albums?.length > 0 ? (
-              <div className="grid grid-cols-2 gap-6 sm:grid-cols-3 md:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-6 md:grid-cols-4">
                 {artist.albums.map((album) => (
                   <div
                     key={album.id}
                     onClick={() => navigate(`/album/${album.id}`)}
-                    className="group cursor-pointer rounded-xl border border-white/5 bg-white/[0.025] p-4 transition-all duration-300 hover:border-cyan-400/30 hover:bg-cyan-500/[0.08]"
+                    className="group min-w-0 cursor-pointer rounded-xl border border-white/5 bg-white/[0.025] p-3 transition-all sm:p-4 duration-300 hover:border-cyan-400/30 hover:bg-cyan-500/[0.08]"
                   >
                     <div className="relative mb-4 overflow-hidden rounded-md shadow-lg">
                       {album.imageUrl ? (
@@ -697,7 +697,7 @@ export function Artist() {
                       )}
                       <button
                         type="button"
-                        className="absolute bottom-2 right-2 flex h-10 w-10 translate-y-4 items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-0 shadow-[0_0_18px_rgba(0,212,255,0.55)] transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                        className="pointer-events-none absolute bottom-2 right-2 flex h-10 w-10 translate-y-4 items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-0 shadow-[0_0_18px_rgba(0,212,255,0.55)] transition-all group-hover:translate-y-0 group-hover:opacity-100"
                         aria-label={`Tocar ${album.name}`}
                       >
                         <Play
@@ -721,15 +721,15 @@ export function Artist() {
             )}
           </div>
 
-          <div className="space-y-8 lg:col-span-1">
-            <div className="rounded-2xl border border-white/5 bg-white/[0.025] p-6 backdrop-blur-md">
+          <div className="min-w-0 space-y-8 lg:col-span-1">
+            <div className="rounded-2xl border border-white/5 bg-white/[0.025] p-4 backdrop-blur-md sm:p-6">
               <h3 className="mb-5 text-xs font-bold uppercase tracking-wider text-gray-400">
                 Resumo do Artista
               </h3>
 
               <div className="grid grid-cols-3 gap-3">
                 <div className="min-w-0">
-                  <p className="text-xl font-bold text-white">
+                  <p className="truncate text-xl font-bold text-white">
                     {new Intl.NumberFormat('pt-BR', {
                       notation: 'compact',
                       compactDisplay: 'short',
@@ -737,23 +737,23 @@ export function Artist() {
                       Math.max(0, (artist.followers ?? 0) + followersDelta),
                     )}
                   </p>
-                  <p className="mt-0.5 text-xs uppercase text-gray-400">
+                  <p className="mt-0.5 truncate text-[10px] uppercase text-gray-400 sm:text-xs">
                     Seguidores
                   </p>
                 </div>
                 <div className="min-w-0">
-                  <p className="text-xl font-bold text-white">
+                  <p className="truncate text-xl font-bold text-white">
                     {displayTrackCount}
                   </p>
-                  <p className="mt-0.5 text-xs uppercase text-gray-400">
+                  <p className="mt-0.5 truncate text-[10px] uppercase text-gray-400 sm:text-xs">
                     Músicas
                   </p>
                 </div>
                 <div className="min-w-0">
-                  <p className="text-xl font-bold text-white">
+                  <p className="truncate text-xl font-bold text-white">
                     {artist.albums?.length || 0}
                   </p>
-                  <p className="mt-0.5 text-xs uppercase text-gray-400">
+                  <p className="mt-0.5 truncate text-[10px] uppercase text-gray-400 sm:text-xs">
                     Lançamentos
                   </p>
                 </div>
@@ -822,7 +822,7 @@ export function Artist() {
               ) : null}
             </div>
 
-            <div className="rounded-xl border border-white/5 bg-white/[0.025] p-6 backdrop-blur-md">
+            <div className="rounded-xl border border-white/5 bg-white/[0.025] p-4 backdrop-blur-md sm:p-6">
               <h3 className="mb-4 text-xs font-bold uppercase tracking-wider text-gray-400">
                 Lançamentos Recentes
               </h3>
