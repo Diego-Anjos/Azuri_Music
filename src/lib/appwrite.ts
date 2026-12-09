@@ -217,6 +217,10 @@ export type UserSettingsRow = {
   normalizeVolume?: boolean | null
   autoplay?: boolean | null
   crossfadeSeconds?: number | null
+  /** JSON string: number[] na ordem 60Hz, 230Hz, 910Hz, 3.6kHz, 14kHz. */
+  eqBands?: string | null
+  /** JSON string: { normalizeVolume, crossfadeSeconds, autoplaySimilar }. */
+  playbackPrefs?: string | null
 }
 
 export type UserLastPlayedRow = {

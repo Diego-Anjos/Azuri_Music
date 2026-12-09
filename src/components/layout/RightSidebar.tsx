@@ -286,6 +286,21 @@ async function enrichSuggestedArtistsWithAvatars(
 /** Largura de 4 colunas: 3× gap-3 (12px) = 36px entre os itens. */
 const NOVAS_FAIXAS_ITEM_WIDTH = 'w-[calc((100%-36px)/4)]'
 
+const NOVAS_FAIXAS_CARD_CLASS = `group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center pt-1 pb-1 disabled:opacity-70`
+
+/** Wrapper do avatar sem overflow-hidden: o scale e o brilho do anel não são recortados. */
+const NOVAS_FAIXAS_AVATAR_CLASS =
+  'relative aspect-square w-[85%] rounded-full transition-transform duration-200 group-hover:scale-105'
+
+const NOVAS_FAIXAS_RING_CLASS =
+  'h-full w-full overflow-hidden rounded-full object-cover ring-2 ring-[#00E5FF]/70 ring-offset-2 ring-offset-[#0B0F19] transition-shadow duration-200 group-hover:shadow-[0_0_14px_rgba(0,229,255,0.45)]'
+
+function novasFaixasTextClass(expanded: boolean, base: string): string {
+  return `w-full text-center ${base} ${
+    expanded ? 'whitespace-normal break-words leading-snug' : 'truncate'
+  }`
+}
+
 /**
  * Carrossel paginado de Novas Faixas: exatamente 4 itens visíveis,
  * setas no cabeçalho e roda do mouse → scroll horizontal.
@@ -342,7 +357,12 @@ function NovasFaixasCarousel({
   const scrollByPage = (direction: -1 | 1) => {
     const el = scrollerRef.current
     if (!el) return
-    el.scrollBy({ left: direction * el.clientWidth, behavior: 'smooth' })
+    const style = window.getComputedStyle(el)
+    const padding =
+      (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+    const gap = parseFloat(style.columnGap) || 0
+    const page = el.clientWidth - padding + gap
+    el.scrollBy({ left: direction * page, behavior: 'smooth' })
   }
 
   return (
@@ -376,7 +396,7 @@ function NovasFaixasCarousel({
       <div
         ref={scrollerRef}
         onScroll={updateScrollState}
-        className="no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto px-0.5 py-1"
+        className="no-scrollbar -mx-2 flex snap-x snap-mandatory scroll-px-2 items-start gap-3 overflow-x-auto px-2 py-3"
       >
         {children}
       </div>
@@ -1183,26 +1203,32 @@ export function RightSidebar({
                   ? handlePlayStudioRelease(item.release)
                   : handlePlayRelease(item.release))
               }
-              className={`group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center transition-transform hover:scale-105 disabled:opacity-70`}
+              className={NOVAS_FAIXAS_CARD_CLASS}
               aria-label={`Reproduzir ${item.name} de ${item.artistName}`}
             >
-              <div className="relative aspect-square w-[85%]">
+              <div className={NOVAS_FAIXAS_AVATAR_CLASS}>
                 <CoverImage
                   src={item.coverUrl}
-                  className="h-full w-full rounded-full ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
+                  className={NOVAS_FAIXAS_RING_CLASS}
                 />
-                <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
+                <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
                   {item.kind === 'studio' ? 'Studio' : 'Novo'}
                 </span>
               </div>
               <span
-                className="mt-2 w-full truncate text-center text-xs font-medium text-white"
+                className={novasFaixasTextClass(
+                  isStack,
+                  'mt-2 text-xs font-medium text-white',
+                )}
                 title={item.name}
               >
                 {item.name}
               </span>
               <span
-                className="w-full truncate text-center text-[11px] text-slate-400"
+                className={novasFaixasTextClass(
+                  isStack,
+                  'text-[11px] text-slate-400',
+                )}
                 title={item.artistName}
               >
                 {item.artistName}
@@ -1220,27 +1246,33 @@ export function RightSidebar({
               onClick={() =>
                 void playTrack(toPlayerTrack(track), [toPlayerTrack(track)])
               }
-              className={`group ${NOVAS_FAIXAS_ITEM_WIDTH} flex min-w-0 shrink-0 snap-start flex-col items-center transition-transform hover:scale-105`}
+              className={NOVAS_FAIXAS_CARD_CLASS}
               aria-label={`Reproduzir ${track.name}`}
             >
-              <div className="aspect-square w-[85%]">
+              <div className={NOVAS_FAIXAS_AVATAR_CLASS}>
                 <img
                   src={
                     track.albumCoverUrl ||
                     'https://picsum.photos/seed/azuri-fallback/80/80'
                   }
                   alt=""
-                  className="h-full w-full rounded-full object-cover ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
+                  className={NOVAS_FAIXAS_RING_CLASS}
                 />
               </div>
               <span
-                className="mt-2 w-full truncate text-center text-xs font-medium text-white"
+                className={novasFaixasTextClass(
+                  isStack,
+                  'mt-2 text-xs font-medium text-white',
+                )}
                 title={track.name}
               >
                 {track.name}
               </span>
               <span
-                className="w-full truncate text-center text-[11px] text-slate-400"
+                className={novasFaixasTextClass(
+                  isStack,
+                  'text-[11px] text-slate-400',
+                )}
                 title={track.artistName}
               >
                 {track.artistName}

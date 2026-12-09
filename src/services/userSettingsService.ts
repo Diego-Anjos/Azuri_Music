@@ -2,14 +2,15 @@
  * Persistência das configurações de áudio por usuário (Appwrite TablesDB + localStorage).
  *
  * ## Tabela Appwrite: user_settings
- * - Database: azuri_db
- * - Table ID: 6b12d8e30036f5c935df
- * - Env: VITE_APPWRITE_USER_SETTINGS_TABLE_ID
+ * - Database: azuri_db (VITE_APPWRITE_DATABASE_ID)
+ * - Table ID: VITE_APPWRITE_USER_SETTINGS_TABLE_ID
  *
- * ### Atributos (camelCase estrito)
+ * ### Colunas (camelCase estrito)
  * userId, audioQuality, bassBoost, eqPreset,
- * eq60Hz, eq230Hz, eq910Hz, eq3600Hz, eq14000Hz,
- * normalizeVolume, autoplay, crossfadeSeconds
+ * eqBands (JSON number[]), playbackPrefs (JSON { normalizeVolume, crossfadeSeconds, autoplaySimilar })
+ *
+ * Colunas legadas ainda gravadas para linhas antigas / leitura de fallback:
+ * eq60Hz, eq230Hz, eq910Hz, eq3600Hz, eq14000Hz, normalizeVolume, autoplay, crossfadeSeconds
  */
 
 import {
@@ -24,17 +25,34 @@ import {
 } from '../lib/appwrite'
 import {
   DEFAULT_AUDIO_SETTINGS,
+  EQ_BAND_META,
   getAudioSettings,
   saveAudioSettings,
   type AudioQuality,
   type AudioSettings,
+  type EqBands,
   type EqPreset,
 } from './audioSettingsService'
-import { resolveListeningUserId } from './listeningHistory'
 import { getUserProfile } from './userProfileService'
 
 export const USER_SETTINGS_STORAGE_PREFIX = 'azuri_user_settings_'
 export const USER_SETTINGS_GLOBAL_KEY = 'azuri_user_settings_global'
+
+export type PlaybackPrefs = {
+  normalizeVolume: boolean
+  crossfadeSeconds: number
+  autoplaySimilar: boolean
+}
+
+/** Formato persistido em user_settings (um registro por userId). */
+export type UserSettings = {
+  audioQuality: AudioQuality
+  bassBoost: boolean
+  eqPreset: EqPreset
+  /** Ganhos em dB na ordem de EQ_BAND_META (60Hz → 14kHz). */
+  eqBands: number[]
+  playbackPrefs: PlaybackPrefs
+}
 
 const upsertInFlight = new Map<string, Promise<boolean>>()
 let remoteMissingSilenced = false
@@ -79,6 +97,17 @@ function isMissingTableError(error: unknown): boolean {
   return /not found|could not be found|collection|table/.test(message)
 }
 
+function isUnknownJsonColumnError(error: unknown): boolean {
+  const message =
+    error && typeof error === 'object' && 'message' in error
+      ? String((error as { message: unknown }).message ?? '')
+      : ''
+  return (
+    /unknown attribute|invalid document structure/i.test(message) &&
+    /eqBands|playbackPrefs/.test(message)
+  )
+}
+
 function warnRemoteUnavailable(error: unknown, action: string): void {
   if (isUnauthorizedError(error)) {
     if (!authFailureSilenced) {
@@ -101,13 +130,18 @@ function warnRemoteUnavailable(error: unknown, action: string): void {
   console.warn(`[user_settings] falha ao ${action}:`, error)
 }
 
-function isAudioQuality(value: unknown): value is AudioQuality {
-  return (
+/** Aceita também 'economy' (rótulo da UI) como alias de 'low'. */
+function parseAudioQuality(value: unknown): AudioQuality | null {
+  if (value === 'economy') return 'low'
+  if (
     value === 'low' ||
     value === 'medium' ||
     value === 'high' ||
     value === 'ultra'
-  )
+  ) {
+    return value
+  }
+  return null
 }
 
 function isEqPreset(value: unknown): value is EqPreset {
@@ -131,86 +165,178 @@ function clampCrossfade(value: number): number {
   return Math.min(12, Math.max(0, Math.round(value)))
 }
 
-/** Converte AudioSettings (runtime) → colunas Appwrite. */
-export function audioSettingsToRemotePayload(settings: AudioSettings) {
+function parseJson(value: unknown): unknown {
+  if (typeof value !== 'string' || !value.trim()) return null
+  try {
+    return JSON.parse(value) as unknown
+  } catch {
+    return null
+  }
+}
+
+function bandsToArray(bands: EqBands): number[] {
+  return EQ_BAND_META.map((meta) => clampDb(bands[meta.key]))
+}
+
+function arrayToBands(values: unknown, fallback: EqBands): EqBands {
+  const list = Array.isArray(values) ? values : []
+  const bands = { ...fallback }
+  EQ_BAND_META.forEach((meta, index) => {
+    const raw = Number(list[index])
+    if (Number.isFinite(raw)) bands[meta.key] = clampDb(raw)
+  })
+  return bands
+}
+
+export function audioSettingsToUserSettings(
+  settings: AudioSettings,
+): UserSettings {
   return {
     audioQuality: settings.quality,
     bassBoost: Boolean(settings.bassBoost),
     eqPreset: settings.eqPreset,
+    eqBands: bandsToArray(settings.eqBands),
+    playbackPrefs: {
+      normalizeVolume: Boolean(settings.normalizeVolume),
+      crossfadeSeconds: clampCrossfade(settings.crossfadeSeconds),
+      autoplaySimilar: Boolean(settings.autoplaySimilar),
+    },
+  }
+}
+
+export function userSettingsToAudioSettings(
+  settings: UserSettings,
+  fallback: AudioSettings = DEFAULT_AUDIO_SETTINGS,
+): AudioSettings {
+  const prefs: Partial<PlaybackPrefs> = settings.playbackPrefs ?? {}
+  return {
+    quality: parseAudioQuality(settings.audioQuality) ?? fallback.quality,
+    eqPreset: isEqPreset(settings.eqPreset)
+      ? settings.eqPreset
+      : fallback.eqPreset,
+    eqBands: arrayToBands(settings.eqBands, fallback.eqBands),
+    bassBoost:
+      typeof settings.bassBoost === 'boolean'
+        ? settings.bassBoost
+        : fallback.bassBoost,
+    normalizeVolume:
+      typeof prefs.normalizeVolume === 'boolean'
+        ? prefs.normalizeVolume
+        : fallback.normalizeVolume,
+    crossfadeSeconds: clampCrossfade(
+      Number(prefs.crossfadeSeconds ?? fallback.crossfadeSeconds),
+    ),
+    autoplaySimilar:
+      typeof prefs.autoplaySimilar === 'boolean'
+        ? prefs.autoplaySimilar
+        : fallback.autoplaySimilar,
+  }
+}
+
+/** high, sem Bass Boost, EQ flat (bandas zeradas), preferências padrão. */
+export const DEFAULT_USER_SETTINGS: UserSettings = audioSettingsToUserSettings(
+  DEFAULT_AUDIO_SETTINGS,
+)
+
+function isUserSettings(value: unknown): value is UserSettings {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    'audioQuality' in (value as object) &&
+    'playbackPrefs' in (value as object)
+  )
+}
+
+function toAudioSettings(input: UserSettings | AudioSettings): AudioSettings {
+  const settings = isUserSettings(input)
+    ? userSettingsToAudioSettings(input)
+    : input
+  // Normaliza (clamp / enums) passando pelo formato persistido.
+  return userSettingsToAudioSettings(audioSettingsToUserSettings(settings))
+}
+
+/** Converte AudioSettings (runtime) → colunas Appwrite (JSON + legadas). */
+export function audioSettingsToRemotePayload(settings: AudioSettings) {
+  const user = audioSettingsToUserSettings(settings)
+  return {
+    audioQuality: user.audioQuality,
+    bassBoost: user.bassBoost,
+    eqPreset: user.eqPreset,
+    eqBands: JSON.stringify(user.eqBands),
+    playbackPrefs: JSON.stringify(user.playbackPrefs),
     eq60Hz: clampDb(settings.eqBands.subBass),
     eq230Hz: clampDb(settings.eqBands.bass),
     eq910Hz: clampDb(settings.eqBands.mid),
     eq3600Hz: clampDb(settings.eqBands.presence),
     eq14000Hz: clampDb(settings.eqBands.treble),
-    normalizeVolume: Boolean(settings.normalizeVolume),
-    autoplay: Boolean(settings.autoplaySimilar),
-    crossfadeSeconds: clampCrossfade(settings.crossfadeSeconds),
+    normalizeVolume: user.playbackPrefs.normalizeVolume,
+    autoplay: user.playbackPrefs.autoplaySimilar,
+    crossfadeSeconds: user.playbackPrefs.crossfadeSeconds,
   }
 }
 
-/** Converte linha/payload Appwrite → AudioSettings. */
+/** Converte linha Appwrite → AudioSettings (JSON primeiro, colunas legadas como fallback). */
 export function remotePayloadToAudioSettings(
   raw: Partial<UserSettingsRow> | Record<string, unknown> | null | undefined,
   fallback: AudioSettings = DEFAULT_AUDIO_SETTINGS,
 ): AudioSettings {
   if (!raw || typeof raw !== 'object') {
-    return {
-      ...fallback,
-      eqBands: { ...fallback.eqBands },
-    }
+    return { ...fallback, eqBands: { ...fallback.eqBands } }
+  }
+  const row = raw as Partial<UserSettingsRow> & {
+    quality?: unknown
+    autoplaySimilar?: unknown
   }
 
-  const qualityRaw =
-    (raw as UserSettingsRow).audioQuality ??
-    (raw as { quality?: unknown }).quality
-  const eqPresetRaw = (raw as UserSettingsRow).eqPreset
+  const legacyBands: EqBands = {
+    subBass: clampDb(Number(row.eq60Hz ?? fallback.eqBands.subBass)),
+    bass: clampDb(Number(row.eq230Hz ?? fallback.eqBands.bass)),
+    mid: clampDb(Number(row.eq910Hz ?? fallback.eqBands.mid)),
+    presence: clampDb(Number(row.eq3600Hz ?? fallback.eqBands.presence)),
+    treble: clampDb(Number(row.eq14000Hz ?? fallback.eqBands.treble)),
+  }
+  const jsonBands = parseJson(row.eqBands)
+  const eqBands = Array.isArray(jsonBands)
+    ? arrayToBands(jsonBands, legacyBands)
+    : legacyBands
+
+  const jsonPrefs = parseJson(row.playbackPrefs)
+  const prefs =
+    jsonPrefs && typeof jsonPrefs === 'object'
+      ? (jsonPrefs as Partial<PlaybackPrefs>)
+      : {}
+
+  const legacyAutoplay =
+    typeof row.autoplay === 'boolean'
+      ? row.autoplay
+      : typeof row.autoplaySimilar === 'boolean'
+        ? row.autoplaySimilar
+        : fallback.autoplaySimilar
 
   return {
-    quality: isAudioQuality(qualityRaw) ? qualityRaw : fallback.quality,
-    eqPreset: isEqPreset(eqPresetRaw) ? eqPresetRaw : fallback.eqPreset,
-    eqBands: {
-      subBass: clampDb(
-        Number(
-          (raw as UserSettingsRow).eq60Hz ?? fallback.eqBands.subBass,
-        ),
-      ),
-      bass: clampDb(
-        Number((raw as UserSettingsRow).eq230Hz ?? fallback.eqBands.bass),
-      ),
-      mid: clampDb(
-        Number((raw as UserSettingsRow).eq910Hz ?? fallback.eqBands.mid),
-      ),
-      presence: clampDb(
-        Number(
-          (raw as UserSettingsRow).eq3600Hz ?? fallback.eqBands.presence,
-        ),
-      ),
-      treble: clampDb(
-        Number(
-          (raw as UserSettingsRow).eq14000Hz ?? fallback.eqBands.treble,
-        ),
-      ),
-    },
+    quality:
+      parseAudioQuality(row.audioQuality ?? row.quality) ?? fallback.quality,
+    eqPreset: isEqPreset(row.eqPreset) ? row.eqPreset : fallback.eqPreset,
+    eqBands,
     bassBoost:
-      typeof (raw as UserSettingsRow).bassBoost === 'boolean'
-        ? Boolean((raw as UserSettingsRow).bassBoost)
-        : fallback.bassBoost,
+      typeof row.bassBoost === 'boolean' ? row.bassBoost : fallback.bassBoost,
     normalizeVolume:
-      typeof (raw as UserSettingsRow).normalizeVolume === 'boolean'
-        ? Boolean((raw as UserSettingsRow).normalizeVolume)
-        : fallback.normalizeVolume,
+      typeof prefs.normalizeVolume === 'boolean'
+        ? prefs.normalizeVolume
+        : typeof row.normalizeVolume === 'boolean'
+          ? row.normalizeVolume
+          : fallback.normalizeVolume,
     crossfadeSeconds: clampCrossfade(
       Number(
-        (raw as UserSettingsRow).crossfadeSeconds ?? fallback.crossfadeSeconds,
+        prefs.crossfadeSeconds ??
+          row.crossfadeSeconds ??
+          fallback.crossfadeSeconds,
       ),
     ),
     autoplaySimilar:
-      typeof (raw as UserSettingsRow).autoplay === 'boolean'
-        ? Boolean((raw as UserSettingsRow).autoplay)
-        : typeof (raw as { autoplaySimilar?: unknown }).autoplaySimilar ===
-            'boolean'
-          ? Boolean((raw as { autoplaySimilar: boolean }).autoplaySimilar)
-          : fallback.autoplaySimilar,
+      typeof prefs.autoplaySimilar === 'boolean'
+        ? prefs.autoplaySimilar
+        : legacyAutoplay,
   }
 }
 
@@ -223,24 +349,22 @@ function sanitizeLocalRaw(raw: unknown): AudioSettings {
   }
 
   const data = raw as Record<string, unknown>
-  // Aceita tanto o formato AudioSettings quanto o payload Appwrite.
-  if ('eqBands' in data || 'quality' in data || 'autoplaySimilar' in data) {
-    return remotePayloadToAudioSettings(
-      {
-        audioQuality: data.quality as string | undefined,
-        bassBoost: data.bassBoost as boolean | undefined,
-        eqPreset: data.eqPreset as string | undefined,
-        eq60Hz: (data.eqBands as { subBass?: number } | undefined)?.subBass,
-        eq230Hz: (data.eqBands as { bass?: number } | undefined)?.bass,
-        eq910Hz: (data.eqBands as { mid?: number } | undefined)?.mid,
-        eq3600Hz: (data.eqBands as { presence?: number } | undefined)?.presence,
-        eq14000Hz: (data.eqBands as { treble?: number } | undefined)?.treble,
-        normalizeVolume: data.normalizeVolume as boolean | undefined,
-        autoplay: data.autoplaySimilar as boolean | undefined,
-        crossfadeSeconds: data.crossfadeSeconds as number | undefined,
-      },
-      DEFAULT_AUDIO_SETTINGS,
-    )
+  // Espelho no formato AudioSettings (eqBands objeto) tem prioridade.
+  if (data.eqBands && typeof data.eqBands === 'object' && !Array.isArray(data.eqBands)) {
+    const bands = data.eqBands as Partial<EqBands>
+    return remotePayloadToAudioSettings({
+      audioQuality: data.quality as string | undefined,
+      bassBoost: data.bassBoost as boolean | undefined,
+      eqPreset: data.eqPreset as string | undefined,
+      eq60Hz: bands.subBass,
+      eq230Hz: bands.bass,
+      eq910Hz: bands.mid,
+      eq3600Hz: bands.presence,
+      eq14000Hz: bands.treble,
+      normalizeVolume: data.normalizeVolume as boolean | undefined,
+      autoplay: data.autoplaySimilar as boolean | undefined,
+      crossfadeSeconds: data.crossfadeSeconds as number | undefined,
+    })
   }
 
   return remotePayloadToAudioSettings(data as Partial<UserSettingsRow>)
@@ -263,8 +387,6 @@ function writeLocalKey(key: string, settings: AudioSettings): void {
       JSON.stringify({
         ...settings,
         eqBands: { ...settings.eqBands },
-        // Espelho também no formato de colunas (útil para debug / migração).
-        ...audioSettingsToRemotePayload(settings),
       }),
     )
   } catch {
@@ -296,12 +418,16 @@ export function getUserSettingsLocal(
   return getAudioSettings()
 }
 
-/** Aplica no runtime (audioEngine / UI via evento) e nos espelhos locais. */
+/**
+ * Aplica no runtime e nos espelhos locais. saveAudioSettings grava
+ * azuri_audio_settings (qualidade do stream) e dispara o evento que o
+ * PlayerContext usa para atualizar EQ / Bass Boost no audioEngine.
+ */
 export function applyUserSettingsLocally(
-  settings: AudioSettings,
+  settings: UserSettings | AudioSettings,
   userId?: string | null,
 ): AudioSettings {
-  const applied = saveAudioSettings(settings)
+  const applied = saveAudioSettings(toAudioSettings(settings))
   writeUserSettingsLocal(applied, userId)
   return applied
 }
@@ -337,23 +463,38 @@ export async function getUserSettings(
   }
 }
 
-function sanitizeAudioSettings(settings: AudioSettings): AudioSettings {
-  return remotePayloadToAudioSettings(
-    audioSettingsToRemotePayload(settings),
-    DEFAULT_AUDIO_SETTINGS,
-  )
+/**
+ * Boot / login: aplica o espelho local na hora, depois a linha de user_settings
+ * (Query.equal('userId', userId)) no cache local, audioEngine e qualidade do stream.
+ * Sem linha remota, cria o registro a partir do estado local.
+ */
+export async function loadUserSettings(userId: string): Promise<AudioSettings> {
+  const id = userId?.trim()
+  if (!id) return getAudioSettings()
+
+  const localInstant = getUserSettingsLocal(id)
+  applyUserSettingsLocally(localInstant, id)
+
+  const remote = await getUserSettings(id)
+  if (remote) {
+    return applyUserSettingsLocally(remote, id)
+  }
+
+  await saveUserSettings(id, localInstant)
+  return getAudioSettings()
 }
 
 /**
- * Upsert imediato pelo userId (Query.equal('userId', userId) camelCase).
- * Espelha localmente; não reemite o runtime (caller já aplicou via audioSettings).
+ * Upsert por userId: updateRow se já existir linha, senão createRow com
+ * permissões de leitura/edição/remoção só para o dono. Espelha localmente;
+ * não reemite o runtime (o caller aplica via applyUserSettingsLocally).
  */
 export async function saveUserSettings(
   userId: string,
-  settings: AudioSettings,
+  settings: UserSettings | AudioSettings,
 ): Promise<SaveUserSettingsResult> {
   const id = userId?.trim()
-  const sanitized = sanitizeAudioSettings(settings)
+  const sanitized = toAudioSettings(settings)
   writeUserSettingsLocal(sanitized, id || null)
 
   if (!id) {
@@ -369,7 +510,7 @@ export async function saveUserSettings(
     return { ok: true, localOnly: true }
   }
 
-  const data = {
+  const data: Record<string, unknown> = {
     userId: id,
     ...audioSettingsToRemotePayload(sanitized),
   }
@@ -390,24 +531,34 @@ export async function saveUserSettings(
       Permission.delete(Role.user(id)),
     ]
 
-    const existing = await findRowByUserId(id)
-    if (existing?.$id) {
-      await tablesDB.updateRow({
+    const write = async (payload: Record<string, unknown>) => {
+      const existing = await findRowByUserId(id)
+      if (existing?.$id) {
+        await tablesDB.updateRow({
+          databaseId: APPWRITE_DATABASE_ID,
+          tableId: USER_SETTINGS_TABLE_ID,
+          rowId: existing.$id,
+          data: payload,
+        })
+        return
+      }
+      await tablesDB.createRow({
         databaseId: APPWRITE_DATABASE_ID,
         tableId: USER_SETTINGS_TABLE_ID,
-        rowId: existing.$id,
-        data,
+        rowId: ID.unique(),
+        data: payload,
+        permissions,
       })
-      return true
     }
 
-    await tablesDB.createRow({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: USER_SETTINGS_TABLE_ID,
-      rowId: ID.unique(),
-      data,
-      permissions,
-    })
+    try {
+      await write(data)
+    } catch (error) {
+      if (!isUnknownJsonColumnError(error)) throw error
+      // Tabela sem as colunas JSON: grava só as colunas legadas.
+      const { eqBands: _bands, playbackPrefs: _prefs, ...legacy } = data
+      await write(legacy)
+    }
     return true
   })()
 
@@ -423,54 +574,4 @@ export async function saveUserSettings(
   } finally {
     if (upsertInFlight.get(id) === run) upsertInFlight.delete(id)
   }
-}
-
-/**
- * Persiste alteração da UI imediatamente (local + Appwrite) e devolve o resultado
- * para feedback de toast.
- */
-export async function persistUserSettingsNow(
-  settings: AudioSettings,
-  userId?: string | null,
-): Promise<SaveUserSettingsResult> {
-  const id = userId?.trim() || resolveListeningUserId()
-  return saveUserSettings(id ?? '', settings)
-}
-
-/**
- * Boot / login: aplica espelho local na hora e sincroniza com Appwrite.
- * Se não houver linha remota, cria a partir do estado local atual.
- */
-export async function syncUserSettingsFromRemote(
-  userId: string,
-): Promise<AudioSettings> {
-  const id = userId?.trim()
-  if (!id) {
-    return getAudioSettings()
-  }
-
-  const localInstant = getUserSettingsLocal(id)
-  applyUserSettingsLocally(localInstant, id)
-
-  const remote = await getUserSettings(id)
-  if (remote) {
-    return applyUserSettingsLocally(remote, id)
-  }
-
-  // Sem linha remota — sobe o estado local (cria registro).
-  await saveUserSettings(id, localInstant)
-  return getAudioSettings()
-}
-
-/**
- * Persiste alteração da UI: runtime + espelho local, e dispara upsert remoto.
- * Sem usuário autenticado, só espelha global + runtime.
- */
-export function persistUserSettingsChange(
-  settings: AudioSettings,
-): AudioSettings {
-  const userId = resolveListeningUserId()
-  const applied = applyUserSettingsLocally(settings, userId)
-  void saveUserSettings(userId ?? '', applied)
-  return applied
 }

@@ -42,7 +42,7 @@ import {
   savePlayerPreferences,
   type UserLastPlayedState,
 } from '../services/playbackStateService'
-import { syncUserSettingsFromRemote } from '../services/userSettingsService'
+import { loadUserSettings } from '../services/userSettingsService'
 import {
   accountIntentToType,
   applyRemoteProfile,
@@ -334,7 +334,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setHasRemoteProfile(true)
         setProfile(fallback)
         restorePlayerPreferencesForUser(current.$id, current.prefs)
-        quietSync(syncUserSettingsFromRemote(current.$id))
+        quietSync(loadUserSettings(current.$id))
         restoreLastPlayedForUser(current.$id)
         return
       }
@@ -351,7 +351,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       quietSync(syncListeningHistoryFromRemote(current.$id))
       quietSync(syncLikedTracksFromRemote(current.$id))
       quietSync(syncFollowedArtistsFromRemote(current.$id))
-      quietSync(syncUserSettingsFromRemote(current.$id))
+      quietSync(loadUserSettings(current.$id))
       restoreLastPlayedForUser(current.$id)
     } catch {
       setUser(null)
@@ -427,7 +427,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     quietSync(syncListeningHistoryFromRemote(current.$id))
     quietSync(syncLikedTracksFromRemote(current.$id))
     quietSync(syncFollowedArtistsFromRemote(current.$id))
-    quietSync(syncUserSettingsFromRemote(current.$id))
+    quietSync(loadUserSettings(current.$id))
     restoreLastPlayedForUser(current.$id)
     navigateAuth('/home', { replace: true })
   }, [])
@@ -638,7 +638,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     quietSync(syncListeningHistoryFromRemote(created.$id))
     quietSync(syncLikedTracksFromRemote(created.$id))
     quietSync(syncFollowedArtistsFromRemote(created.$id))
-    quietSync(syncUserSettingsFromRemote(created.$id))
+    quietSync(loadUserSettings(created.$id))
     navigateAuth('/home', { replace: true })
   }, [])
 

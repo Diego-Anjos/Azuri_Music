@@ -1,13 +1,13 @@
-import { RotateCcw } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { Cloud, CloudOff, HardDrive, Loader2, RotateCcw } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { showToast } from '../components/AzuriToast'
+import { useAuth } from '../contexts/AuthContext'
 import { unlockAudioContext } from '../services/audioEngine'
 import {
   EQ_BAND_META,
   EQ_PRESET_OPTIONS,
   QUALITY_OPTIONS,
   getAudioSettings,
-  resetAudioSettings,
   setAutoplaySimilar,
   setBassBoost,
   setCrossfadeSeconds,
@@ -21,65 +21,64 @@ import {
   type EqBands,
   type EqPreset,
 } from '../services/audioSettingsService'
-import { resolveListeningUserId } from '../services/listeningHistory'
 import {
-  persistUserSettingsNow,
+  DEFAULT_USER_SETTINGS,
+  applyUserSettingsLocally,
+  saveUserSettings,
   type SaveUserSettingsResult,
+  type UserSettings,
 } from '../services/userSettingsService'
 import { dismissAllToasts } from '../store/useToastStore'
 import { usePlayerStore } from '../store/usePlayerStore'
 
 const ICON_STROKE = 1.5
 const SETTINGS_TOAST_MS = 2500
+const SLIDER_SAVE_DEBOUNCE_MS = 400
 
-function qualityToastLabel(quality: AudioQuality): string {
-  const option = QUALITY_OPTIONS.find((item) => item.id === quality)
-  if (!option) return 'Qualidade atualizada'
-  return `Qualidade alterada para ${option.title} (${option.bitrate})`
+type SyncStatus = 'idle' | 'saving' | 'saved' | 'local' | 'error'
+
+function statusFromResult(result: SaveUserSettingsResult): SyncStatus {
+  if (!result.ok) return 'error'
+  return result.localOnly ? 'local' : 'saved'
 }
 
-function notifySettingsSaved(
-  result: SaveUserSettingsResult,
-  detail?: string,
-): void {
-  dismissAllToasts()
-  if (result.ok && !result.localOnly) {
-    showToast({
-      title: detail?.trim() || 'Configurações salvas',
-      subtitle: detail ? 'Salvo na sua conta Azuri' : undefined,
-      variant: 'success',
-      durationMs: SETTINGS_TOAST_MS,
-    })
-    return
-  }
+function SyncStatusBadge({
+  status,
+  isSignedIn,
+}: {
+  status: SyncStatus
+  isSignedIn: boolean
+}) {
+  const view = (() => {
+    switch (status) {
+      case 'saving':
+        return { Icon: Loader2, text: 'Salvando...', tone: 'text-[#94A3B8]', spin: true }
+      case 'saved':
+        return { Icon: Cloud, text: 'Salvo na nuvem', tone: 'text-cyan-300', spin: false }
+      case 'local':
+        return { Icon: HardDrive, text: 'Salvo neste dispositivo', tone: 'text-[#94A3B8]', spin: false }
+      case 'error':
+        return { Icon: CloudOff, text: 'Falha ao sincronizar — salvo localmente', tone: 'text-amber-300', spin: false }
+      default:
+        return isSignedIn
+          ? { Icon: Cloud, text: 'Sincronizado com sua conta', tone: 'text-[#94A3B8]', spin: false }
+          : { Icon: HardDrive, text: 'Entre para salvar na nuvem', tone: 'text-[#94A3B8]', spin: false }
+    }
+  })()
 
-  if (result.ok && result.localOnly) {
-    showToast({
-      title: detail?.trim() || 'Configurações salvas',
-      subtitle: 'Salvo neste dispositivo',
-      variant: 'success',
-      durationMs: SETTINGS_TOAST_MS,
-    })
-    return
-  }
-
-  showToast({
-    title: 'Salvo apenas localmente',
-    subtitle: 'Não foi possível sincronizar com o Appwrite agora.',
-    variant: 'error',
-    durationMs: SETTINGS_TOAST_MS,
-  })
-}
-
-async function persistAndNotify(
-  settings: AudioSettings,
-  detail?: string,
-): Promise<void> {
-  const result = await persistUserSettingsNow(
-    settings,
-    resolveListeningUserId(),
+  return (
+    <span
+      role="status"
+      aria-live="polite"
+      className={`inline-flex items-center gap-1.5 text-xs ${view.tone}`}
+    >
+      <view.Icon
+        className={`size-3.5 ${view.spin ? 'animate-spin' : ''}`}
+        strokeWidth={ICON_STROKE}
+      />
+      {view.text}
+    </span>
   )
-  notifySettingsSaved(result, detail)
 }
 
 function ToggleSwitch({
@@ -129,13 +128,11 @@ function EqSlider({
   hint,
   value,
   onChange,
-  onCommit,
 }: {
   label: string
   hint: string
   value: number
   onChange: (value: number) => void
-  onCommit: () => void
 }) {
   const percent = ((value + 12) / 24) * 100
 
@@ -160,8 +157,6 @@ function EqSlider({
         value={value}
         aria-label={`${hint} (${label})`}
         onChange={(event) => onChange(Number(event.target.value))}
-        onPointerUp={onCommit}
-        onKeyUp={onCommit}
         style={{
           background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${percent}%, rgba(255,255,255,0.12) ${percent}%, rgba(255,255,255,0.12) 100%)`,
         }}
@@ -173,10 +168,21 @@ function EqSlider({
 
 export function Settings() {
   const isEqActive = usePlayerStore((s) => s.isEqActive)
+  const { user } = useAuth()
+  const userId = user?.$id ?? ''
+  const userIdRef = useRef(userId)
   const [settings, setSettings] = useState<AudioSettings>(() =>
     getAudioSettings(),
   )
   const settingsRef = useRef(settings)
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle')
+  const [isRestoring, setIsRestoring] = useState(false)
+  const saveSeqRef = useRef(0)
+  const debounceRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    userIdRef.current = userId
+  }, [userId])
 
   useEffect(() => {
     settingsRef.current = settings
@@ -190,95 +196,128 @@ export function Settings() {
     })
   }, [])
 
-  function handleQuality(quality: AudioQuality) {
-    const next = setAudioQuality(quality)
+  const commit = useCallback(
+    async (next: AudioSettings | UserSettings) => {
+      const seq = ++saveSeqRef.current
+      setSyncStatus('saving')
+      const result = await saveUserSettings(userIdRef.current, next)
+      // Só a gravação mais recente decide o indicador
+      if (seq === saveSeqRef.current) setSyncStatus(statusFromResult(result))
+      return result
+    },
+    [],
+  )
+
+  const cancelPendingSave = useCallback(() => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current)
+      debounceRef.current = null
+    }
+  }, [])
+
+  // Saindo da página com slider pendente: grava o último valor
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current === null) return
+      window.clearTimeout(debounceRef.current)
+      debounceRef.current = null
+      void saveUserSettings(userIdRef.current, settingsRef.current)
+    }
+  }, [])
+
+  function applyLocal(next: AudioSettings) {
     settingsRef.current = next
     setSettings(next)
-    void persistAndNotify(next, qualityToastLabel(quality))
+  }
+
+  function saveNow(next: AudioSettings) {
+    cancelPendingSave()
+    void commit(next)
+  }
+
+  function saveDebounced() {
+    cancelPendingSave()
+    setSyncStatus('saving')
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null
+      void commit(settingsRef.current)
+    }, SLIDER_SAVE_DEBOUNCE_MS)
+  }
+
+  function handleQuality(quality: AudioQuality) {
+    const next = setAudioQuality(quality)
+    applyLocal(next)
+    saveNow(next)
   }
 
   function handlePreset(preset: EqPreset) {
     unlockAudioContext()
     const next = setEqPreset(preset)
-    settingsRef.current = next
-    setSettings(next)
-    const label =
-      EQ_PRESET_OPTIONS.find((item) => item.id === preset)?.label ?? preset
-    void persistAndNotify(next, `Preset do EQ: ${label}`)
+    applyLocal(next)
+    saveNow(next)
   }
 
-  function handleBandLive(band: keyof EqBands, value: number) {
+  function handleBand(band: keyof EqBands, value: number) {
     unlockAudioContext()
-    const next = setEqBand(band, value)
-    settingsRef.current = next
-    setSettings(next)
-  }
-
-  function handleBandCommit(band: keyof EqBands) {
-    const meta = EQ_BAND_META.find((item) => item.key === band)
-    const value = settingsRef.current.eqBands[band]
-    const signed = value > 0 ? `+${value}` : `${value}`
-    void persistAndNotify(
-      settingsRef.current,
-      meta
-        ? `EQ ${meta.label} ajustado para ${signed} dB`
-        : 'Equalizador atualizado',
-    )
+    applyLocal(setEqBand(band, value))
+    saveDebounced()
   }
 
   function handleBassBoost(enabled: boolean) {
     unlockAudioContext()
     const next = setBassBoost(enabled)
-    settingsRef.current = next
-    setSettings(next)
-    void persistAndNotify(
-      next,
-      enabled ? 'Bass Boost ativado' : 'Bass Boost desativado',
-    )
+    applyLocal(next)
+    saveNow(next)
   }
 
   function handleNormalize(enabled: boolean) {
     const next = setNormalizeVolume(enabled)
-    settingsRef.current = next
-    setSettings(next)
-    void persistAndNotify(
-      next,
-      enabled ? 'Normalizar volume ativado' : 'Normalizar volume desativado',
-    )
+    applyLocal(next)
+    saveNow(next)
   }
 
   function handleAutoplay(enabled: boolean) {
     const next = setAutoplaySimilar(enabled)
-    settingsRef.current = next
-    setSettings(next)
-    void persistAndNotify(
-      next,
-      enabled
-        ? 'Reprodução automática ativada'
-        : 'Reprodução automática desativada',
-    )
+    applyLocal(next)
+    saveNow(next)
   }
 
-  function handleCrossfadeLive(seconds: number) {
-    const next = setCrossfadeSeconds(seconds)
-    settingsRef.current = next
-    setSettings(next)
+  function handleCrossfade(seconds: number) {
+    applyLocal(setCrossfadeSeconds(seconds))
+    saveDebounced()
   }
 
-  function handleCrossfadeCommit() {
-    const seconds = settingsRef.current.crossfadeSeconds
-    void persistAndNotify(
-      settingsRef.current,
-      `Crossfade definido para ${seconds}s`,
-    )
-  }
-
-  function handleReset() {
+  async function handleReset() {
+    if (isRestoring) return
     unlockAudioContext()
-    const next = resetAudioSettings()
-    settingsRef.current = next
-    setSettings(next)
-    void persistAndNotify(next, 'Configurações restauradas ao padrão')
+    cancelPendingSave()
+    // localStorage + evento → audioEngine zera bandas e desliga Bass Boost na hora
+    applyLocal(applyUserSettingsLocally(DEFAULT_USER_SETTINGS, userIdRef.current))
+
+    setIsRestoring(true)
+    try {
+      const result = await commit(DEFAULT_USER_SETTINGS)
+      dismissAllToasts()
+      if (!result.ok) {
+        showToast({
+          title: 'Padrões restaurados neste dispositivo',
+          subtitle: 'Não foi possível sincronizar com a nuvem agora.',
+          variant: 'error',
+          durationMs: SETTINGS_TOAST_MS,
+        })
+      } else {
+        showToast({
+          title: 'Configurações restauradas ao padrão',
+          subtitle: result.localOnly
+            ? 'Salvo neste dispositivo'
+            : 'Salvo na sua conta Azuri',
+          variant: 'success',
+          durationMs: SETTINGS_TOAST_MS,
+        })
+      }
+    } finally {
+      setIsRestoring(false)
+    }
   }
 
   return (
@@ -291,6 +330,7 @@ export function Settings() {
               Qualidade, equalizador e experiência de reprodução.
             </p>
           </div>
+          <SyncStatusBadge status={syncStatus} isSignedIn={Boolean(userId)} />
         </header>
 
         {/* Bloco 1 — Qualidade */}
@@ -401,8 +441,7 @@ export function Settings() {
                 label={band.label}
                 hint={band.hint}
                 value={settings.eqBands[band.key]}
-                onChange={(value) => handleBandLive(band.key, value)}
-                onCommit={() => handleBandCommit(band.key)}
+                onChange={(value) => handleBand(band.key, value)}
               />
             ))}
           </div>
@@ -454,10 +493,8 @@ export function Settings() {
               value={settings.crossfadeSeconds}
               aria-label="Crossfade em segundos"
               onChange={(event) =>
-                handleCrossfadeLive(Number(event.target.value))
+                handleCrossfade(Number(event.target.value))
               }
-              onPointerUp={handleCrossfadeCommit}
-              onKeyUp={handleCrossfadeCommit}
               style={{
                 background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) 100%)`,
               }}
@@ -469,11 +506,20 @@ export function Settings() {
         <footer className="flex justify-end pb-8">
           <button
             type="button"
-            onClick={handleReset}
-            className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-[#F8FAFC] transition-colors hover:border-cyan-400/40 hover:bg-cyan-500/10 hover:text-cyan-300"
+            onClick={() => void handleReset()}
+            disabled={isRestoring}
+            aria-busy={isRestoring}
+            className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-[#F8FAFC] transition-colors hover:border-cyan-400/40 hover:bg-cyan-500/10 hover:text-cyan-300 disabled:cursor-wait disabled:opacity-60"
           >
-            <RotateCcw className="h-4 w-4" strokeWidth={ICON_STROKE} />
-            Restaurar padrão
+            {isRestoring ? (
+              <Loader2
+                className="h-4 w-4 animate-spin"
+                strokeWidth={ICON_STROKE}
+              />
+            ) : (
+              <RotateCcw className="h-4 w-4" strokeWidth={ICON_STROKE} />
+            )}
+            {isRestoring ? 'Restaurando...' : 'Restaurar padrão'}
           </button>
         </footer>
       </div>
