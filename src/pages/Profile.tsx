@@ -8,6 +8,7 @@ import {
   ImagePlus,
   Loader2,
   MapPin,
+  Pencil,
   Play,
   Shuffle,
   Trash2,
@@ -28,6 +29,8 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { CoverImage } from '../components/CoverImage'
+import { EditReleaseModal } from '../components/EditReleaseModal'
 import { Pagination, getPageSlice } from '../components/Pagination'
 import { PlaylistCover } from '../components/PlaylistCover'
 import {
@@ -70,6 +73,7 @@ import {
 } from '../constants/defaultCovers'
 import { usePlayerStore, type PlayerTrack } from '../store/usePlayerStore'
 import { showToast } from '../components/AzuriToast'
+import { formatHandle, getPublicNick } from '../utils/userIdentity'
 
 const ICON_STROKE = 1.5
 
@@ -115,6 +119,7 @@ export function Profile() {
   )
   const [releasesLoading, setReleasesLoading] = useState(false)
   const [deletingReleaseId, setDeletingReleaseId] = useState<string | null>(null)
+  const [editingRelease, setEditingRelease] = useState<UserRelease | null>(null)
   const [activeTab, setActiveTab] = useState<ProfileTab>('overview')
   const [currentPage, setCurrentPage] = useState(1)
   const [editOpen, setEditOpen] = useState(false)
@@ -124,6 +129,11 @@ export function Profile() {
     () => resolveProfileBannerUrl(profile.bannerUrl, profile.userId),
     [profile.bannerUrl, profile.userId],
   )
+  const viewerId = user?.$id?.trim() ?? ''
+  const isOwnProfile =
+    Boolean(viewerId) && (!profile.userId || profile.userId === viewerId)
+  const publicHandle = formatHandle(profile)
+  const privateName = profile.name.trim()
 
   useEffect(() => {
     setBannerBroken(false)
@@ -321,7 +331,7 @@ export function Profile() {
         <div className="absolute bottom-0 z-10 flex w-full flex-col items-center gap-4 px-4 pb-4 text-center sm:flex-row sm:items-end sm:gap-6 sm:text-left md:gap-6 md:px-8 md:pb-6">
           <img
             src={profile.avatarUrl}
-            alt={profile.name}
+            alt={publicHandle}
             className="h-32 w-32 shrink-0 rounded-full object-cover shadow-2xl ring-4 ring-[#0B0F19]"
           />
 
@@ -332,12 +342,15 @@ export function Profile() {
               </span>
             </div>
 
-            <h1 className="mb-1 text-2xl font-bold tracking-tight text-white sm:text-4xl md:text-5xl">
-              {profile.name}
+            <h1 className="mb-1 break-all text-3xl font-bold tracking-tight text-white md:text-4xl">
+              {publicHandle}
             </h1>
-            <p className="mb-2 text-sm font-medium text-cyan-300/90">
-              {profile.handle}
-            </p>
+            {isOwnProfile && privateName && privateName !== getPublicNick(profile) && (
+              <p className="mb-2 text-xs text-[#94A3B8]">
+                {privateName}
+                <span className="text-[#94A3B8]/70"> · visível só para você</span>
+              </p>
+            )}
             <p className="mb-4 flex items-center justify-center gap-1.5 text-sm text-[#94A3B8] sm:justify-start">
               <MapPin className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
               {profile.location}
@@ -433,6 +446,7 @@ export function Profile() {
                       key={release.id}
                       release={release}
                       onPlayTrack={playReleaseTrack}
+                      onEdit={isOwnProfile ? setEditingRelease : undefined}
                       onDelete={handleDeleteRelease}
                       deleting={deletingReleaseId === release.id}
                     />
@@ -564,6 +578,7 @@ export function Profile() {
                       key={release.id}
                       release={release}
                       onPlayTrack={playReleaseTrack}
+                      onEdit={isOwnProfile ? setEditingRelease : undefined}
                       onDelete={handleDeleteRelease}
                       deleting={deletingReleaseId === release.id}
                     />
@@ -701,6 +716,18 @@ export function Profile() {
           })
         }}
       />
+
+      <EditReleaseModal
+        open={editingRelease != null}
+        release={editingRelease}
+        artistHandle={profile.handle}
+        onClose={() => setEditingRelease(null)}
+        onSaved={(updated) => {
+          setReleases((prev) =>
+            prev.map((item) => (item.id === updated.id ? updated : item)),
+          )
+        }}
+      />
     </div>
   )
 }
@@ -727,21 +754,24 @@ function EmptyState({ message }: { message: string }) {
 function ReleaseCard({
   release,
   onPlayTrack,
+  onEdit,
   onDelete,
   deleting,
 }: {
   release: UserRelease
   onPlayTrack: (release: UserRelease, trackId: string) => void
+  onEdit?: (release: UserRelease) => void
   onDelete?: (releaseId: string) => void
   deleting?: boolean
 }) {
   return (
     <article className="rounded-2xl border border-white/10 bg-gradient-to-r from-[#111827] via-[#131C2E] to-cyan-950/20 p-4">
       <div className="flex flex-col gap-4 sm:flex-row">
-        <img
+        <CoverImage
           src={release.coverUrl}
           alt={release.title}
-          className="h-28 w-28 shrink-0 rounded-xl object-cover shadow-lg"
+          className="h-28 w-28 shrink-0 rounded-xl shadow-lg"
+          iconClassName="h-10 w-10"
         />
         <div className="min-w-0 flex-1">
           <div className="mb-1 flex flex-wrap items-center gap-2">
@@ -749,20 +779,36 @@ function ReleaseCard({
               {release.type}
             </span>
             <span className="text-xs text-[#94A3B8]">{release.releaseDate}</span>
-            {onDelete && (
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => onDelete(release.id)}
-                className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1 text-[11px] font-semibold text-red-300 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {deleting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={ICON_STROKE} />
-                ) : (
-                  <Trash2 className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
+            {(onEdit || onDelete) && (
+              <div className="ml-auto flex items-center gap-2">
+                {onEdit && (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => onEdit(release)}
+                    title="Editar lançamento"
+                    aria-label="Editar lançamento"
+                    className="inline-flex items-center justify-center rounded-full border border-white/10 bg-white/5 p-2 text-slate-300 transition hover:border-cyan-400/40 hover:bg-cyan-500/15 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <Pencil className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
+                  </button>
                 )}
-                Excluir
-              </button>
+                {onDelete && (
+                  <button
+                    type="button"
+                    disabled={deleting}
+                    onClick={() => onDelete(release.id)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1 text-[11px] font-semibold text-red-300 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {deleting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={ICON_STROKE} />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
+                    )}
+                    Excluir
+                  </button>
+                )}
+              </div>
             )}
           </div>
           <h3 className="truncate text-lg font-bold text-white">
@@ -996,47 +1042,6 @@ async function dataUrlToFile(dataUrl: string, filename: string): Promise<File> {
   })
 }
 
-/** Recorte panorâmico 3:1 (1200×400) + compressão WebP/JPEG. */
-async function compressBannerImage(file: File): Promise<string> {
-  const objectUrl = URL.createObjectURL(file)
-  try {
-    const img = await loadImageElement(objectUrl)
-    const outW = 1200
-    const outH = 400
-    const srcW = img.naturalWidth || img.width
-    const srcH = img.naturalHeight || img.height
-    if (!(srcW > 0 && srcH > 0)) throw new Error('Imagem inválida')
-
-    const targetRatio = outW / outH
-    const srcRatio = srcW / srcH
-    let sx = 0
-    let sy = 0
-    let sw = srcW
-    let sh = srcH
-
-    if (srcRatio > targetRatio) {
-      sw = srcH * targetRatio
-      sx = (srcW - sw) / 2
-    } else {
-      sh = srcW / targetRatio
-      sy = (srcH - sh) / 2
-    }
-
-    const canvas = document.createElement('canvas')
-    canvas.width = outW
-    canvas.height = outH
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('Canvas não suportado')
-    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH)
-
-    const webp = canvas.toDataURL('image/webp', 0.82)
-    if (webp.startsWith('data:image/webp')) return webp
-    return canvas.toDataURL('image/jpeg', 0.82)
-  } finally {
-    URL.revokeObjectURL(objectUrl)
-  }
-}
-
 function EditProfileModal({
   open,
   profile,
@@ -1054,7 +1059,7 @@ function EditProfileModal({
   const confirmTitleId = useId()
   const { updateProfile, deleteAccount } = useAuth()
   const avatarFileRef = useRef<HTMLInputElement | null>(null)
-  const bannerFileRef = useRef<HTMLInputElement | null>(null)
+  const bannerInputRef = useRef<HTMLInputElement>(null)
   const [name, setName] = useState(profile.name)
   const [handle, setHandle] = useState(profile.handle)
   const [bio, setBio] = useState(profile.bio)
@@ -1064,9 +1069,8 @@ function EditProfileModal({
   const [avatarBroken, setAvatarBroken] = useState(false)
   const [bannerBroken, setBannerBroken] = useState(false)
   const [compressingAvatar, setCompressingAvatar] = useState(false)
-  const [compressingBanner, setCompressingBanner] = useState(false)
   const [avatarDirty, setAvatarDirty] = useState(false)
-  const [bannerDirty, setBannerDirty] = useState(false)
+  const [bannerFile, setBannerFile] = useState<File | null>(null)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [handleHint, setHandleHint] = useState<
@@ -1093,9 +1097,8 @@ function EditProfileModal({
     setAvatarBroken(false)
     setBannerBroken(false)
     setCompressingAvatar(false)
-    setCompressingBanner(false)
     setAvatarDirty(false)
-    setBannerDirty(false)
+    setBannerFile(null)
     setSaving(false)
     setSaveError('')
     setHandleHint('idle')
@@ -1118,6 +1121,9 @@ function EditProfileModal({
 
   useEffect(() => {
     setBannerBroken(false)
+    return () => {
+      if (bannerUrl.startsWith('blob:')) URL.revokeObjectURL(bannerUrl)
+    }
   }, [bannerUrl])
 
   useEffect(() => {
@@ -1150,7 +1156,7 @@ function EditProfileModal({
     const avatarChanged =
       avatarDirty || avatarUrl.trim() !== (profile.avatarUrl ?? '').trim()
     const bannerChanged =
-      bannerDirty || bannerUrl.trim() !== resolvedProfileBanner.trim()
+      bannerFile !== null || bannerUrl.trim() !== resolvedProfileBanner.trim()
     return (
       nameChanged ||
       handleChanged ||
@@ -1167,7 +1173,7 @@ function EditProfileModal({
     avatarUrl,
     bannerUrl,
     avatarDirty,
-    bannerDirty,
+    bannerFile,
     resolvedProfileBanner,
     profile,
   ])
@@ -1183,8 +1189,7 @@ function EditProfileModal({
   const showBannerImage = Boolean(bannerUrl.trim()) && !bannerBroken
   const bioLength = bio.length
   const dataAvatar = isDataImage(avatarUrl)
-  const dataBanner = isDataImage(bannerUrl)
-  const busy = compressingAvatar || compressingBanner || saving || deleting
+  const busy = compressingAvatar || saving || deleting
 
   function openAvatarPicker() {
     avatarFileRef.current?.click()
@@ -1224,10 +1229,6 @@ function EditProfileModal({
     }
   }
 
-  function openBannerPicker() {
-    bannerFileRef.current?.click()
-  }
-
   async function handleAvatarFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
@@ -1246,22 +1247,20 @@ function EditProfileModal({
     }
   }
 
-  async function handleBannerFileChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    event.target.value = ''
+  function handleBannerFileChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file || !file.type.startsWith('image/')) return
 
-    setCompressingBanner(true)
-    try {
-      const dataUrl = await compressBannerImage(file)
-      setBannerUrl(dataUrl)
-      setBannerDirty(true)
-      setBannerBroken(false)
-    } catch (error) {
-      console.error('Falha ao comprimir capa:', error)
-    } finally {
-      setCompressingBanner(false)
-    }
+    setBannerFile(file)
+    setBannerUrl(URL.createObjectURL(file))
+    setBannerBroken(false)
+  }
+
+  function pickRandomBanner() {
+    setBannerFile(null)
+    setBannerUrl(getRandomMusicCover(bannerUrl.trim() || undefined))
+    setBannerBroken(false)
   }
 
   function scheduleHandleAvailabilityCheck(raw: string) {
@@ -1348,18 +1347,13 @@ function EditProfileModal({
         avatarDirty && isDataImage(avatarUrl)
           ? await dataUrlToFile(avatarUrl, `avatar-${Date.now()}.webp`)
           : null
-      const bannerFile =
-        bannerDirty && isDataImage(bannerUrl)
-          ? await dataUrlToFile(bannerUrl, `banner-${Date.now()}.webp`)
-          : null
-
       await updateProfile({
         name: name.trim(),
         handle: cleanedHandle,
         bio: bio.slice(0, BIO_MAX),
         location: location.trim().slice(0, 100),
         avatarUrl: avatarDirty ? undefined : avatarUrl.trim(),
-        bannerUrl: bannerDirty ? undefined : bannerUrl.trim(),
+        bannerUrl: bannerFile ? undefined : bannerUrl.trim(),
         avatarFile,
         bannerFile,
       })
@@ -1403,11 +1397,11 @@ function EditProfileModal({
           onChange={(event) => void handleAvatarFileChange(event)}
         />
         <input
-          ref={bannerFileRef}
+          ref={bannerInputRef}
           type="file"
           accept="image/png,image/jpeg,image/webp"
           className="hidden"
-          onChange={(event) => void handleBannerFileChange(event)}
+          onChange={handleBannerFileChange}
         />
 
         {/* Cabeçalho */}
@@ -1457,32 +1451,28 @@ function EditProfileModal({
                 className="absolute inset-0 h-full w-full object-cover"
               />
             ) : (
-              <div className="absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
+              <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-cyan-950 via-slate-900 to-[#060d15]" />
             )}
-            <div className="absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
-            <div className="absolute inset-0 bg-gradient-to-r from-[#0a111a]/90 via-[#0a111a]/55 to-transparent" />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#060d15] via-[#060d15]/60 to-transparent" />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#0a111a]/90 via-[#0a111a]/55 to-transparent" />
 
-            <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5">
+            <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  setBannerUrl(getRandomMusicCover(bannerUrl.trim() || undefined))
-                  setBannerDirty(false)
-                  setBannerBroken(false)
-                }}
-                disabled={busy}
+                onClick={pickRandomBanner}
+                disabled={saving}
                 title="Sortear capa musical"
                 aria-label="Sortear capa musical"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
+                className="relative z-20 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
               >
                 <Shuffle className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
                 Sortear
               </button>
               <button
                 type="button"
-                onClick={openBannerPicker}
-                disabled={busy}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
+                onClick={() => bannerInputRef.current?.click()}
+                disabled={saving}
+                className="relative z-20 inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-black/40 px-2.5 py-1 text-[10px] font-medium text-slate-100 backdrop-blur-md transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-60"
               >
                 <Camera className="h-3 w-3 text-cyan-300" strokeWidth={ICON_STROKE} />
                 Alterar capa
@@ -1506,7 +1496,7 @@ function EditProfileModal({
                   />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center bg-cyan-400/15 text-lg font-bold text-cyan-300">
-                    {getProfileInitials(name || profile.name)}
+                    {getProfileInitials(getPublicNick({ handle, name }))}
                   </div>
                 )}
                 <span className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/60 opacity-0 transition-opacity group-hover:opacity-100">
@@ -1521,9 +1511,13 @@ function EditProfileModal({
               </button>
               <div className="min-w-0">
                 <p className="truncate text-base font-semibold text-slate-50">
-                  {name.trim() || 'Seu nome'}
+                  {previewHandle}
                 </p>
-                <p className="truncate text-xs text-cyan-400">{previewHandle}</p>
+                {name.trim() && (
+                  <p className="truncate text-xs text-slate-400">
+                    {name.trim()} · visível só para você
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -1534,14 +1528,7 @@ function EditProfileModal({
           className="flex min-h-0 flex-1 flex-col"
         >
           <div className="max-h-[75vh] min-h-0 flex-1 space-y-3.5 overflow-y-auto px-6 pb-4">
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <IconField
-                label="Nome"
-                icon={User}
-                value={name}
-                onChange={setName}
-                placeholder="Seu nome"
-              />
+            <div className="grid grid-cols-1 gap-3.5">
               <div>
                 <IconField
                   label="@Handle"
@@ -1570,7 +1557,17 @@ function EditProfileModal({
                     ✕ Este nome de usuário já está em uso
                   </p>
                 ) : null}
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Sua identidade pública no Azuri Music.
+                </p>
               </div>
+              <IconField
+                label="Nome pessoal (privado — visível apenas para você)"
+                icon={User}
+                value={name}
+                onChange={setName}
+                placeholder="Seu nome"
+              />
             </div>
 
             <label className="block">
@@ -1689,7 +1686,7 @@ function EditProfileModal({
                 Foto de Capa
               </span>
               <div className="flex flex-col gap-2">
-                {dataBanner ? (
+                {bannerFile ? (
                   <div className="flex items-center gap-2 rounded-xl border border-cyan-400/20 bg-cyan-400/5 px-3.5 py-2.5">
                     <ImagePlus
                       className="h-4 w-4 shrink-0 text-cyan-400"
@@ -1701,8 +1698,8 @@ function EditProfileModal({
                     <button
                       type="button"
                       onClick={() => {
+                        setBannerFile(null)
                         setBannerUrl('')
-                        setBannerDirty(false)
                       }}
                       aria-label="Remover capa local"
                       title="Limpar e usar URL"
@@ -1722,7 +1719,6 @@ function EditProfileModal({
                       value={bannerUrl}
                       onChange={(event) => {
                         setBannerUrl(event.target.value)
-                        setBannerDirty(false)
                       }}
                       placeholder="https://..."
                       className={INPUT_FIELD_CLASS}
@@ -1733,23 +1729,17 @@ function EditProfileModal({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={openBannerPicker}
-                    disabled={busy}
+                    onClick={() => bannerInputRef.current?.click()}
+                    disabled={saving}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-400/25 bg-cyan-400/10 px-3 py-2.5 text-xs font-medium text-cyan-300 transition-colors hover:border-cyan-400/50 hover:bg-cyan-400/20 hover:text-cyan-200 disabled:cursor-wait disabled:opacity-60"
                   >
                     <Upload className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
-                    {compressingBanner ? 'Processando…' : 'Enviar capa'}
+                    Enviar capa
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setBannerUrl(
-                        getRandomMusicCover(bannerUrl.trim() || undefined),
-                      )
-                      setBannerDirty(false)
-                      setBannerBroken(false)
-                    }}
-                    disabled={busy}
+                    onClick={pickRandomBanner}
+                    disabled={saving}
                     title="Sortear capa musical"
                     aria-label="Sortear capa musical"
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs font-medium text-slate-300 transition-colors hover:border-cyan-400/35 hover:bg-cyan-400/10 hover:text-cyan-200 disabled:opacity-60"

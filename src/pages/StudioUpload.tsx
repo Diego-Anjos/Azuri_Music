@@ -28,6 +28,12 @@ import {
 import { saveCustomLyrics } from '../services/lyricsService'
 import { publishRelease } from '../services/releasesService'
 import { getUserProfile } from '../services/userProfileService'
+import { sanitizeHttpUrl } from '../utils/mediaUrl'
+import {
+  formatHandle,
+  getPublicNick,
+  getRegisteredNick,
+} from '../utils/userIdentity'
 
 const ICON_STROKE = 1.5
 
@@ -80,6 +86,8 @@ export function StudioUpload() {
     () => authProfile ?? getUserProfile(),
     [authProfile],
   )
+  const artistNick = getPublicNick({ ...profile, name: profile.name || user?.name })
+  const artistHandle = formatHandle({ ...profile, name: profile.name || user?.name })
   const coverInputRef = useRef<HTMLInputElement>(null)
 
   const [type, setType] = useState<ReleaseType>('single')
@@ -116,7 +124,9 @@ export function StudioUpload() {
     [tagsInput],
   )
 
-  const previewCover = coverPreview || coverUrl
+  const manualCoverUrl = sanitizeHttpUrl(coverUrl)
+  const coverUrlInvalid = !coverFile && coverUrl.trim() !== '' && !manualCoverUrl
+  const previewCover = coverPreview || manualCoverUrl
 
   async function handleCoverFile(file: File | null) {
     if (!file) return
@@ -133,7 +143,8 @@ export function StudioUpload() {
   function onCoverDrop(event: DragEvent) {
     event.preventDefault()
     setDragOver(false)
-    const file = event.dataTransfer.files?.[0]
+    const files = Array.from(event.dataTransfer.files ?? [])
+    const file = files.find((item) => item.type.startsWith('image/')) ?? files[0]
     void handleCoverFile(file ?? null)
   }
 
@@ -204,13 +215,18 @@ export function StudioUpload() {
       const draft = tracks[index]
       if (!draft) continue
 
-      const manualUrl =
+      const typedUrl =
         draft.pendingFile || draft.audioUrl.startsWith('blob:')
           ? ''
           : draft.audioUrl.trim()
+      const manualUrl = sanitizeHttpUrl(typedUrl)
 
       if (!draft.pendingFile && !manualUrl) {
-        setError(`Adicione áudio (ficheiro ou URL) na faixa ${index + 1}.`)
+        setError(
+          typedUrl
+            ? `A URL de áudio da faixa ${index + 1} precisa começar com http:// ou https://.`
+            : `Adicione áudio (ficheiro ou URL) na faixa ${index + 1}.`,
+        )
         return
       }
 
@@ -239,8 +255,8 @@ export function StudioUpload() {
     try {
       const published = await publishRelease({
         userId,
-        artistName: profile.name,
-        artistHandle: profile.handle,
+        artistName: artistNick,
+        artistHandle: getRegisteredNick(profile) ? artistHandle : '',
         format: type,
         title: releaseTitle,
         genre: genre.trim(),
@@ -248,7 +264,7 @@ export function StudioUpload() {
         description: description.trim(),
         visibility,
         coverFile,
-        coverUrlManual: coverFile ? undefined : coverUrl.trim() || undefined,
+        coverUrlManual: coverFile ? undefined : manualCoverUrl || undefined,
         tracks: publishTracks,
         onProgress: ({ percent, message }) => {
           setUploadPercent(percent)
@@ -380,9 +396,11 @@ export function StudioUpload() {
                   type="file"
                   accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
                   className="hidden"
-                  onChange={(event) =>
-                    void handleCoverFile(event.target.files?.[0] ?? null)
-                  }
+                  onChange={(event) => {
+                    const file = event.target.files?.[0] ?? null
+                    event.target.value = ''
+                    void handleCoverFile(file)
+                  }}
                 />
               </div>
 
@@ -390,14 +408,16 @@ export function StudioUpload() {
                 <Field
                   label="URL da capa (opcional)"
                   value={coverUrl}
-                  onChange={(value) => {
-                    setCoverUrl(value)
-                    if (value.trim()) {
-                      setCoverFile(null)
-                      setCoverPreview(value.trim())
-                    }
-                  }}
+                  onChange={setCoverUrl}
                   placeholder="https://..."
+                  hint={
+                    coverFile
+                      ? 'Imagem anexada tem prioridade; esta URL será ignorada.'
+                      : coverUrlInvalid
+                        ? 'URL inválida — use um link começando com http:// ou https://.'
+                        : undefined
+                  }
+                  hintTone={coverUrlInvalid ? 'error' : 'muted'}
                 />
                 <Field
                   label="Título do lançamento"
@@ -552,7 +572,7 @@ export function StudioUpload() {
                     {title.trim() || 'Título do lançamento'}
                   </h3>
                   <p className="truncate text-sm text-[#94A3B8]">
-                    {profile.name} · {profile.handle}
+                    {artistHandle}
                   </p>
                   {genre && (
                     <p className="text-xs uppercase tracking-wide text-cyan-300/80">
@@ -610,12 +630,16 @@ function Field({
   onChange,
   placeholder,
   required,
+  hint,
+  hintTone = 'muted',
 }: {
   label: string
   value: string
   onChange: (value: string) => void
   placeholder?: string
   required?: boolean
+  hint?: string
+  hintTone?: 'muted' | 'error'
 }) {
   return (
     <label className="block">
@@ -630,6 +654,15 @@ function Field({
         placeholder={placeholder}
         className="w-full rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none transition-colors focus:border-cyan-400/50"
       />
+      {hint && (
+        <span
+          className={`mt-1 block text-[11px] ${
+            hintTone === 'error' ? 'text-red-300' : 'text-[#94A3B8]'
+          }`}
+        >
+          {hint}
+        </span>
+      )}
     </label>
   )
 }

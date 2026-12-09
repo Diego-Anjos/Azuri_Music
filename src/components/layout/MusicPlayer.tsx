@@ -33,10 +33,10 @@ import {
   usePlayerAudio,
 } from '../../contexts/PlayerContext'
 import { useExternalPiP } from '../../hooks/useExternalPiP'
+import { formatHandle } from '../../utils/userIdentity'
 import {
   addTrackReaction,
   displayReactionUserLabel,
-  formatReactionHandle,
   getTrackReactions,
   loadLocalTrackReactions,
   resolveTrackReactionKey,
@@ -1658,13 +1658,10 @@ function MusicPlayerInner({
     const origin: 'waveform' | 'button' = fromStart ? 'button' : 'waveform'
 
     const userId = isAuthenticated ? (user?.$id ?? profile.userId ?? '') : ''
-    const handleLabel = formatReactionHandle(profile.handle)
-    const userName =
-      handleLabel ||
-      profile.name?.trim() ||
-      [profile.firstName, profile.lastName].filter(Boolean).join(' ').trim() ||
-      user?.name?.trim() ||
-      'Ouvinte'
+    const userName = formatHandle({
+      ...profile,
+      name: profile.name || user?.name,
+    })
 
     setPoppingEmoji(emoji)
     if (poppingTimerRef.current != null) {

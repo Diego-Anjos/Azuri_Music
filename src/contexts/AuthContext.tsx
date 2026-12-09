@@ -22,6 +22,7 @@ import {
   Permission,
   Role,
   tablesDB,
+  uploadProfileBanner,
   uploadProfileImage,
   validateMinimumAge,
   type AppwriteAccountType,
@@ -711,11 +712,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         )
       }
       if (input.bannerFile) {
-        bannerUrl = await uploadProfileImage(
-          input.bannerFile,
-          currentUser.$id,
-          'banner',
-        )
+        bannerUrl = await uploadProfileBanner(input.bannerFile, currentUser.$id)
       }
 
       const accountType: AppwriteAccountType =

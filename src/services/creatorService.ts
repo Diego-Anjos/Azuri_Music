@@ -1,3 +1,10 @@
+import { sanitizeCoverUrl } from '../utils/mediaUrl'
+import {
+  formatHandle,
+  getPublicNick,
+  getRegisteredNick,
+} from '../utils/userIdentity'
+
 export const USER_RELEASES_KEY = 'azuri_user_releases'
 export const RELEASES_UPDATED_EVENT = 'azuri-releases-updated'
 
@@ -95,14 +102,26 @@ function normalizeTrack(track: UserTrack, index: number): UserTrack {
   }
 }
 
+/** Nick público do artista do lançamento (artistHandle > artistName). */
+export function getReleaseArtistNick(
+  release: Pick<UserRelease, 'artistName' | 'artistHandle'>,
+): string {
+  return getPublicNick(
+    { handle: release.artistHandle, name: release.artistName },
+    'Artista',
+  )
+}
+
 function normalizeRelease(release: UserRelease): UserRelease {
   return {
     id: release.id || createId('release'),
     type: release.type,
     title: release.title.trim(),
-    artistName: release.artistName.trim(),
-    artistHandle: release.artistHandle.trim(),
-    coverUrl: release.coverUrl.trim(),
+    artistName: getReleaseArtistNick(release),
+    artistHandle: getRegisteredNick(release.artistHandle)
+      ? formatHandle(release.artistHandle)
+      : '',
+    coverUrl: sanitizeCoverUrl(release.coverUrl),
     coverFileId: release.coverFileId?.trim() || undefined,
     genre: release.genre.trim(),
     tags: (release.tags ?? [])
@@ -275,7 +294,7 @@ export function userTrackToPlayerTrack(
   audioUrl?: string
   videoUrl?: string
 } {
-  const artists = [{ name: release.artistName }]
+  const artists = [{ name: getReleaseArtistNick(release) }]
   if (track.featArtists.trim()) {
     for (const feat of track.featArtists.split(',').map((item) => item.trim()).filter(Boolean)) {
       artists.push({ name: feat })

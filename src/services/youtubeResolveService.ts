@@ -75,6 +75,38 @@ function normalizeMatchText(value: string): string {
     .trim()
 }
 
+/**
+ * Título base (mesma regra do backend :3001): corta sufixos longos após " - "
+ * e remove !, ?, ~ e blocos entre colchetes.
+ */
+function relaxTrackTitle(title: string): string {
+  let base = title.trim()
+  const dash = base.match(/\s[-–—]\s/)
+  if (dash?.index && dash.index > 0) {
+    const head = base.slice(0, dash.index).trim()
+    const tail = base.slice(dash.index + dash[0].length).trim()
+    if (head && (tail.split(/\s+/).length >= 2 || tail.length >= 10)) {
+      base = head
+    }
+  }
+  return base
+    .replace(/[[【][^\]】]*[\]】]/g, ' ')
+    .replace(/[!?！？~〜～[\]【】]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Candidato casa com o título original ou com o título base relaxado. */
+function titleMatchesExpected(expected: string, candidate: string): boolean {
+  if (titleKeywordsPresent(expected, candidate)) return true
+  const relaxed = relaxTrackTitle(expected)
+  return (
+    Boolean(relaxed) &&
+    relaxed.toLowerCase() !== expected.trim().toLowerCase() &&
+    titleKeywordsPresent(relaxed, candidate)
+  )
+}
+
 function titleKeywordsPresent(expected: string, candidate: string): boolean {
   const expectedTokens = normalizeMatchText(expected)
     .split(/\s+/)
@@ -129,7 +161,7 @@ function isHighConfidenceBackendMatch(
     return false
   }
   if (expectedTitle && data.title) {
-    if (!titleKeywordsPresent(expectedTitle, data.title)) return false
+    if (!titleMatchesExpected(expectedTitle, data.title)) return false
   } else if (expectedTitle && !data.title) {
     return false
   }
@@ -300,7 +332,7 @@ function isValidResolveMatch(
   }
 
   if (data.title && expectedTitle) {
-    if (!titleKeywordsPresent(expectedTitle, data.title)) return false
+    if (!titleMatchesExpected(expectedTitle, data.title)) return false
   }
 
   if (expectedArtist) {
@@ -456,24 +488,26 @@ export async function resolveAudioStream(
     if (response.ok) {
       data = (await response.json()) as ResolveResponse
     } else if (response.status === 404) {
-      console.warn('[audio-resolve] Stream 404 — nenhuma fonte para a faixa')
+      // Sem fonte é resultado esperado (ex.: pré-carga em segundo plano)
       return null
     } else {
       const legacy = await fetch(
         `${STREAM_BASE}?${params.toString()}&resolve=1`,
         { headers: { Accept: 'application/json' }, signal: options.signal },
       )
+      if (legacy.status === 404) return null
       if (!legacy.ok) {
-        console.error('Falha ao resolver áudio:', response.status, legacy.status)
+        console.warn(
+          '[audio-resolve] Falha ao resolver áudio:',
+          response.status,
+          legacy.status,
+        )
         return null
       }
       data = (await legacy.json()) as ResolveResponse
     }
 
-    if (!data?.videoId) {
-      console.error('Resposta sem videoId')
-      return null
-    }
+    if (!data?.videoId) return null
 
     if (!isValidResolveMatch(track, data)) {
       // Cypher/coletivo: score alto + título/duração → aceita sem todos os artistas
@@ -521,7 +555,7 @@ export async function resolveAudioStream(
     }
   } catch (error) {
     if ((error as { name?: string })?.name === 'AbortError') return null
-    console.error('Erro ao resolver áudio no YouTube:', error)
+    console.warn('[audio-resolve] Erro ao resolver áudio:', error)
     return null
   }
 }

@@ -18,6 +18,7 @@ import {
   subscribeProfileUpdates,
   type UserProfile,
 } from '../services/userProfileService'
+import { formatHandle } from '../utils/userIdentity'
 
 const ICON_STROKE = 1.5
 
@@ -153,8 +154,8 @@ export function TopNavControls() {
             alt=""
             className="h-7 w-7 rounded-full object-cover ring-1 ring-cyan-400/60"
           />
-          <span className="hidden text-sm font-medium text-white sm:block">
-            {profile.name}
+          <span className="hidden max-w-[11rem] truncate text-sm font-medium text-white sm:block">
+            {formatHandle(profile)}
           </span>
           <ChevronDown
             className={`h-4 w-4 text-[#94A3B8] transition-transform ${

@@ -1,8 +1,15 @@
-import { Play, Search as SearchIcon, User } from 'lucide-react'
+import { Music2, Play, Search as SearchIcon, User } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { PlaylistCard } from '../components/PlaylistCard'
-import { getUserReleases } from '../services/creatorService'
+import {
+  getReleaseArtistNick,
+  getUserReleases,
+  userTrackToPlayerTrack,
+  type UserRelease,
+  type UserTrack,
+} from '../services/creatorService'
+import { getPublicReleases } from '../services/releasesService'
 import {
   getLikedTracks,
   getPlaylists,
@@ -61,6 +68,70 @@ function matchesQuery(haystack: string, query: string): boolean {
   const q = query.trim().toLowerCase()
   if (!q) return false
   return haystack.toLowerCase().includes(q)
+}
+
+type CommunityTrackResult = {
+  track: UserTrack
+  release: UserRelease
+}
+
+const PUBLIC_RELEASES_TTL_MS = 1000 * 60 * 2
+const PUBLIC_RELEASES_LIMIT = 100
+let publicReleasesCache: { at: number; promise: Promise<UserRelease[]> } | null =
+  null
+
+/** getPublicReleases faz uma consulta por lançamento — reutiliza entre buscas. */
+function loadPublicReleases(): Promise<UserRelease[]> {
+  if (
+    publicReleasesCache &&
+    Date.now() - publicReleasesCache.at < PUBLIC_RELEASES_TTL_MS
+  ) {
+    return publicReleasesCache.promise
+  }
+  const promise = getPublicReleases(PUBLIC_RELEASES_LIMIT).catch((error) => {
+    publicReleasesCache = null
+    throw error
+  })
+  publicReleasesCache = { at: Date.now(), promise }
+  return promise
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .trim()
+}
+
+/** Faixas públicas do Azuri Studio por título, lançamento ou nick do artista. */
+async function searchCommunityReleases(
+  query: string,
+): Promise<CommunityTrackResult[]> {
+  const q = normalizeSearchText(query)
+  if (!q) return []
+  const releases = await loadPublicReleases()
+  const results: CommunityTrackResult[] = []
+
+  for (const release of releases) {
+    const releaseBlob = normalizeSearchText(
+      [
+        release.title,
+        release.artistName,
+        release.artistHandle,
+        getReleaseArtistNick(release),
+      ].join(' '),
+    )
+    const releaseMatches = releaseBlob.includes(q)
+    for (const track of release.tracks) {
+      if (!track.audioUrl) continue
+      if (releaseMatches || normalizeSearchText(track.title).includes(q)) {
+        results.push({ track, release })
+      }
+    }
+  }
+
+  return results.slice(0, 30)
 }
 
 /** Catálogo local: curtidas, histórico, recentes, playlists e artistas seguidos. */
@@ -189,11 +260,16 @@ function searchLocalCatalog(query: string): SpotifyCatalogSearchResult {
 
   try {
     for (const release of getUserReleases()) {
-      if (matchesQuery(release.title, query) || matchesQuery(release.artistName, query)) {
+      const artistNick = getReleaseArtistNick(release)
+      if (
+        matchesQuery(release.title, query) ||
+        matchesQuery(artistNick, query) ||
+        matchesQuery(release.artistHandle, query)
+      ) {
         playlists.push({
           id: release.id,
           name: release.title,
-          description: `Estúdio • ${release.artistName}`,
+          description: `Estúdio • ${artistNick}`,
           imageUrl: release.coverUrl || '',
         })
       }
@@ -205,9 +281,9 @@ function searchLocalCatalog(query: string): SpotifyCatalogSearchResult {
         pushTrack({
           id: track.id,
           name: track.title,
-          artistName: release.artistName,
+          artistName: artistNick,
           artists: [
-            { id: `studio-${release.artistName}`, name: release.artistName },
+            { id: `studio-${artistNick}`, name: artistNick },
             ...feats.map((name, index) => ({
               id: `studio-feat-${track.id}-${index}`,
               name,
@@ -372,6 +448,10 @@ export function Search() {
     useState<SpotifyCatalogSearchResult>(emptyResults)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [communityResults, setCommunityResults] = useState<
+    CommunityTrackResult[]
+  >([])
+  const [isCommunityLoading, setIsCommunityLoading] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -460,10 +540,39 @@ export function Search() {
     }
   }, [debouncedQuery])
 
+  useEffect(() => {
+    if (!debouncedQuery) {
+      setCommunityResults([])
+      setIsCommunityLoading(false)
+      return
+    }
+
+    let cancelled = false
+    setIsCommunityLoading(true)
+    searchCommunityReleases(debouncedQuery)
+      .then((found) => {
+        if (!cancelled) setCommunityResults(found)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        console.warn('[search] Lançamentos da comunidade indisponíveis:', err)
+        setCommunityResults([])
+      })
+      .finally(() => {
+        if (!cancelled) setIsCommunityLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [debouncedQuery])
+
+  const anyLoading = isLoading || isCommunityLoading
   const hasResults =
     results.tracks.length > 0 ||
     results.artists.length > 0 ||
-    results.playlists.length > 0
+    results.playlists.length > 0 ||
+    communityResults.length > 0
 
   return (
     <main className="pointer-events-auto relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-32">
@@ -499,15 +608,15 @@ export function Search() {
           </p>
         )}
 
-        {debouncedQuery && isLoading && !hasResults && (
+        {debouncedQuery && anyLoading && !hasResults && (
           <p className="text-sm text-[#94A3B8]">A pesquisar...</p>
         )}
 
-        {debouncedQuery && !isLoading && error && !hasResults && (
+        {debouncedQuery && !anyLoading && error && !hasResults && (
           <p className="text-sm text-red-400">{error}</p>
         )}
 
-        {debouncedQuery && !isLoading && !error && !hasResults && (
+        {debouncedQuery && !anyLoading && !error && !hasResults && (
           <p className="text-sm text-[#94A3B8]">
             Nenhum resultado para &ldquo;{debouncedQuery}&rdquo;.
           </p>
@@ -515,12 +624,22 @@ export function Search() {
 
         {debouncedQuery && hasResults && (
           <>
-            {isLoading && (
+            {anyLoading && (
               <p className="text-sm text-[#94A3B8]">
                 A complementar resultados...
               </p>
             )}
             <ArtistsSection artists={results.artists} />
+            <CommunityReleasesSection
+              results={communityResults}
+              onPlay={(index) => {
+                const queue = communityResults.map(({ track, release }) =>
+                  userTrackToPlayerTrack(track, release),
+                )
+                const selected = queue[index]
+                if (selected) void playTrack(selected, queue)
+              }}
+            />
             <TracksSection
               tracks={results.tracks}
               onPlay={(track) =>
@@ -651,6 +770,77 @@ function TracksSection({
             </div>
           </li>
         ))}
+      </ul>
+    </section>
+  )
+}
+
+function CommunityReleasesSection({
+  results,
+  onPlay,
+}: {
+  results: CommunityTrackResult[]
+  onPlay: (index: number) => void
+}) {
+  if (results.length === 0) return null
+
+  return (
+    <section>
+      <h3 className="mb-1 text-xl font-bold text-[#F8FAFC]">
+        Lançamentos da Comunidade
+      </h3>
+      <p className="mb-3 text-xs uppercase tracking-wide text-[#00E5FF]">
+        Azuri Studio
+      </p>
+      <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+        {results.map(({ track, release }, index) => {
+          const nick = getReleaseArtistNick(release)
+          return (
+            <li key={`${release.id}-${track.id}`}>
+              <button
+                type="button"
+                onClick={() => onPlay(index)}
+                aria-label={`Reproduzir ${track.title} de ${nick}`}
+                className="group flex w-full items-center gap-3 rounded-lg border border-white/5 bg-[#111827]/70 p-2 text-left transition-colors hover:border-[#00E5FF]/40 hover:bg-[#1E293B]/90 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00E5FF]"
+              >
+                <span className="relative size-14 shrink-0 overflow-hidden rounded-md bg-[#0B0F19]">
+                  {release.coverUrl ? (
+                    <img
+                      src={release.coverUrl}
+                      alt={release.title}
+                      className="size-full object-cover"
+                    />
+                  ) : (
+                    <span className="flex size-full items-center justify-center">
+                      <Music2
+                        className="size-6 text-[#94A3B8]"
+                        strokeWidth={ICON_STROKE}
+                      />
+                    </span>
+                  )}
+                  <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[#00E5FF] group-hover:flex">
+                    <Play
+                      className="size-5 translate-x-px"
+                      strokeWidth={ICON_STROKE}
+                      fill="currentColor"
+                    />
+                  </span>
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium text-[#F8FAFC] group-hover:text-[#00E5FF]">
+                    {track.title}
+                  </span>
+                  <span className="block truncate text-sm text-[#94A3B8]">
+                    {nick}
+                  </span>
+                  <span className="block truncate text-xs text-[#94A3B8]/70">
+                    {release.title}
+                  </span>
+                </span>
+              </button>
+            </li>
+          )
+        })}
       </ul>
     </section>
   )

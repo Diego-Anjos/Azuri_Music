@@ -15,6 +15,7 @@ import {
 } from 'react'
 import { Link } from 'react-router-dom'
 import { showToast } from '../AzuriToast'
+import { CoverImage } from '../CoverImage'
 import { useAuth } from '../../contexts/AuthContext'
 import {
   normalizeArtistKey,
@@ -22,6 +23,7 @@ import {
 } from '../../services/artistAffinity'
 import { syncFollowedArtistsFromRemote } from '../../services/followedArtistsService'
 import {
+  getReleaseArtistNick,
   subscribeReleasesUpdates,
   userTrackToPlayerTrack,
   type UserRelease,
@@ -698,7 +700,7 @@ function releaseTooltip(release: FollowedArtistRelease): string {
 }
 
 function studioReleaseTooltip(release: UserRelease): string {
-  return `${release.title} · ${release.artistName} · Azuri Studio`
+  return `${release.title} · ${getReleaseArtistNick(release)} · Azuri Studio`
 }
 
 type NovasFaixasCarouselItem =
@@ -725,7 +727,7 @@ function studioReleaseToCarouselItem(release: UserRelease): NovasFaixasCarouselI
     kind: 'studio',
     release,
     name: release.title,
-    artistName: release.artistName,
+    artistName: getReleaseArtistNick(release),
     coverUrl: release.coverUrl,
   }
 }
@@ -1185,13 +1187,9 @@ export function RightSidebar({
               aria-label={`Reproduzir ${item.name} de ${item.artistName}`}
             >
               <div className="relative aspect-square w-[85%]">
-                <img
-                  src={
-                    item.coverUrl ||
-                    'https://picsum.photos/seed/azuri-fallback/80/80'
-                  }
-                  alt=""
-                  className="h-full w-full rounded-full object-cover ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
+                <CoverImage
+                  src={item.coverUrl}
+                  className="h-full w-full rounded-full ring-2 ring-[#00d4ff]/70 ring-offset-2 ring-offset-[#0B0F19]"
                 />
                 <span className="pointer-events-none absolute -bottom-0.5 left-1/2 -translate-x-1/2 rounded-full bg-[#0B0F19]/90 px-1.5 py-px text-[8px] font-semibold uppercase tracking-wide text-cyan-300 ring-1 ring-cyan-400/40">
                   {item.kind === 'studio' ? 'Studio' : 'Novo'}

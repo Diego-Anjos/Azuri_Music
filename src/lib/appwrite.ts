@@ -106,13 +106,22 @@ export type ReleaseTrackRow = {
   $id: string
   releaseId: string
   userId?: string | null
+  artistName?: string | null
   trackNumber?: number | null
   title?: string | null
-  featArtists?: string | null
+  visibility?: string | null
+  featuring?: string | null
   audioUrl?: string | null
   audioFileId?: string | null
-  durationSec?: number | null
+  coverUrl?: string | null
+  coverFileId?: string | null
+  duration?: number | null
+  youtubeUrl?: string | null
   lyrics?: string | null
+  playsCount?: number | null
+  /** Nomes legados (linhas antigas). */
+  featArtists?: string | null
+  durationSec?: number | null
   videoUrl?: string | null
   plays?: number | null
 }
@@ -526,6 +535,30 @@ export async function uploadProfileImage(
     bucketId: APPWRITE_AVATARS_BUCKET_ID,
     fileId: uploaded.$id,
   })
+}
+
+/** Capa do perfil → bucket único de mídia; retorna URL pública via getFileView. */
+export async function uploadProfileBanner(
+  file: File,
+  userId: string,
+): Promise<string> {
+  const bucketId = APPWRITE_MEDIA_BUCKET_ID || '6b09a94a0025a34cf773'
+  const namedFile = new File([file], `banner-${userId}-${Date.now()}`, {
+    type: file.type || 'image/jpeg',
+  })
+
+  const uploadedFile = await storage.createFile({
+    bucketId,
+    fileId: ID.unique(),
+    file: namedFile,
+    permissions: [
+      Permission.read(Role.any()),
+      Permission.update(Role.user(userId)),
+      Permission.delete(Role.user(userId)),
+    ],
+  })
+
+  return storage.getFileView({ bucketId, fileId: uploadedFile.$id }).toString()
 }
 
 export async function findProfileByUserId(

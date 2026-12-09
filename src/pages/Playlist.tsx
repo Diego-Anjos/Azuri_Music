@@ -11,7 +11,9 @@ import {
   getPlaylistDetails,
   type SpotifyPlaylistDetails,
 } from '../services/spotify'
+import { getUserProfile } from '../services/userProfileService'
 import { usePlayerStore } from '../store/usePlayerStore'
+import { formatHandle } from '../utils/userIdentity'
 
 function toSpotifyPlaylistDetails(
   local: NonNullable<ReturnType<typeof getPlaylistById>>,
@@ -21,7 +23,7 @@ function toSpotifyPlaylistDetails(
     name: local.name,
     description: 'Playlist local Azuri Music',
     imageUrl: local.coverUrl,
-    ownerName: 'Você',
+    ownerName: formatHandle(getUserProfile(), 'Você'),
     tracks: {
       total: local.tracks.length,
       items: local.tracks.map((track) => ({

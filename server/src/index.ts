@@ -902,6 +902,27 @@ function sanitizeYtSearchText(value: string): string {
 }
 
 /**
+ * Título base para a query secundária: corta sufixos longos após " - "
+ * (ex.: "Song - kusozako Rish Remix") e remove !, ?, ~ e blocos entre colchetes.
+ */
+function relaxStreamTitle(title: string): string {
+  let base = title.trim()
+  const dash = base.match(/\s[-–—]\s/)
+  if (dash?.index && dash.index > 0) {
+    const head = base.slice(0, dash.index).trim()
+    const tail = base.slice(dash.index + dash[0].length).trim()
+    if (head && (tail.split(/\s+/).length >= 2 || tail.length >= 10)) {
+      base = head
+    }
+  }
+  return base
+    .replace(/[[【][^\]】]*[\]】]/g, ' ')
+    .replace(/[!?！？~〜～[\]【】]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
  * Divide colaboradores (vírgula, &, feat.) → artista principal + grupo/último
  * (ex.: "... FUWAMOCO, hololive -Advent-" → primary=Shiori Novella, group=hololive Advent).
  */
@@ -2209,15 +2230,49 @@ function pushUniqueCandidates(
   }
 }
 
-async function collectStreamCandidates(
-  input: StreamResolveInput,
-): Promise<{
+type CollectedStreamCandidates = {
   primaryQuery: string
   expectedDuration: number
   ranked: ResolvedStream[]
   rawCount: number
   discardReasons: StreamDiscardNote[]
-}> {
+}
+
+/** Primeira busca com o título original; se zerar, repete com o título base. */
+async function collectStreamCandidates(
+  input: StreamResolveInput,
+): Promise<CollectedStreamCandidates> {
+  const first = await collectStreamCandidatesOnce(input)
+  if (first.ranked.length > 0) return first
+
+  const originalTitle = (input.title ?? input.query).trim()
+  const relaxedTitle = relaxStreamTitle(originalTitle)
+  if (
+    !relaxedTitle ||
+    relaxedTitle.toLowerCase() === originalTitle.toLowerCase()
+  ) {
+    return first
+  }
+
+  const artist = (input.artist ?? '').trim()
+  console.log(
+    `[stream] Query secundária com título base "${relaxedTitle}" (original "${originalTitle}")`,
+  )
+  const second = await collectStreamCandidatesOnce({
+    ...input,
+    title: relaxedTitle,
+    query: artist ? `${relaxedTitle} ${artist}` : relaxedTitle,
+  })
+  return {
+    ...second,
+    rawCount: first.rawCount + second.rawCount,
+    discardReasons: [...first.discardReasons, ...second.discardReasons],
+  }
+}
+
+async function collectStreamCandidatesOnce(
+  input: StreamResolveInput,
+): Promise<CollectedStreamCandidates> {
   const discardReasons: StreamDiscardNote[] = []
   const expectedTitle = (input.title ?? input.query).trim()
   const expectedArtist = (input.artist ?? '').trim()
