@@ -8388,8 +8388,8 @@ process.on('unhandledRejection', (reason) => {
   )
 })
 
-app.listen(PORT, () => {
-  console.log(`Azuri resolve server em http://localhost:${PORT}`)
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Azuri resolve server em http://0.0.0.0:${PORT}`)
   if (isGeminiConfigured()) {
     console.log('✅ Gemini AI Sync configurado e ativo')
   } else {
