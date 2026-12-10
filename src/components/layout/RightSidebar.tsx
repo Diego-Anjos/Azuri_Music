@@ -17,6 +17,7 @@ import { Link } from 'react-router-dom'
 import { showToast } from '../AzuriToast'
 import { CoverImage } from '../CoverImage'
 import { useAuth } from '../../contexts/AuthContext'
+import { STREAM_API_URL } from '../../lib/apiConfig'
 import {
   normalizeArtistKey,
   sanitizeArtistDisplayName,
@@ -231,7 +232,7 @@ async function fetchSuggestedArtistAvatar(artist: {
   if (![...params.keys()].length) return null
 
   try {
-    const res = await fetch(`/api/artist/avatar?${params.toString()}`)
+    const res = await fetch(`${STREAM_API_URL}/api/artist/avatar?${params.toString()}`)
     if (!res.ok) return null
     const data = (await res.json()) as { imageUrl?: string | null }
     const url = data.imageUrl?.trim() || ''

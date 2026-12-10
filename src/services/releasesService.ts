@@ -10,6 +10,7 @@ import {
   RELEASES_TABLE_ID,
   Role,
   getAppwriteErrorMessage,
+  ownerPermissions,
   storage,
   tablesDB,
   type ReleaseRow,
@@ -22,6 +23,7 @@ import {
   getRegisteredNick,
 } from '../utils/userIdentity'
 import {
+  RELEASES_UPDATED_EVENT,
   prepareAudioFile,
   saveUserRelease,
   deleteUserRelease,
@@ -80,13 +82,7 @@ function fileExtension(file: File, fallback: string): string {
 }
 
 function releasePermissions(userId: string, visibility: ReleaseVisibility) {
-  return [
-    Permission.read(
-      visibility === 'public' ? Role.any() : Role.user(userId),
-    ),
-    Permission.update(Role.user(userId)),
-    Permission.delete(Role.user(userId)),
-  ]
+  return ownerPermissions(userId, { publicRead: visibility === 'public' })
 }
 
 function mediaFilePermissions(userId: string) {
@@ -743,6 +739,43 @@ export async function getPublicReleases(
   )
 
   return releases.filter((release) => release.tracks.length > 0)
+}
+
+const PUBLIC_RELEASES_CACHE_TTL_MS = 2 * 60 * 1000
+const publicReleasesCache = new Map<
+  string,
+  { at: number; promise: Promise<UserRelease[]> }
+>()
+
+export function invalidatePublicReleasesCache(): void {
+  publicReleasesCache.clear()
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(RELEASES_UPDATED_EVENT, invalidatePublicReleasesCache)
+}
+
+/**
+ * getPublicReleases faz uma consulta por lançamento — reutiliza o resultado
+ * por 2 min entre telas; publicar/editar/excluir invalida na hora.
+ */
+export function getPublicReleasesCached(
+  limit = 60,
+  options: PublicReleasesOptions = {},
+): Promise<UserRelease[]> {
+  const key = `${limit}|${options.asGuest ? 'guest' : 'session'}`
+  const hit = publicReleasesCache.get(key)
+  if (hit && Date.now() - hit.at < PUBLIC_RELEASES_CACHE_TTL_MS) {
+    return hit.promise
+  }
+  const promise = getPublicReleases(limit, options).catch((error) => {
+    if (publicReleasesCache.get(key)?.promise === promise) {
+      publicReleasesCache.delete(key)
+    }
+    throw error
+  })
+  publicReleasesCache.set(key, { at: Date.now(), promise })
+  return promise
 }
 
 export type UpdateReleaseTrackInput = {

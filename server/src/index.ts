@@ -36,6 +36,21 @@ import {
 } from './aiLyricsSync.js'
 import { handlePulseInsights } from './pulseInsights.js'
 import {
+  applyMediaCorsHeaders,
+  assertTrustedMediaUrl,
+  corsOptions,
+  getAllowedOriginsSummary,
+  isProduction,
+  isSoundCloudHostUrl,
+  isTrustedGeniusUrl,
+  isYoutubeHostUrl,
+  originGuard,
+  sanitizeSearchText,
+  securityHeaders,
+  spotifyRateLimiter,
+  streamRateLimiter,
+} from './security.js'
+import {
   buildSearchVariants,
   cleanLyricsArtist,
   cleanLyricsTitle,
@@ -63,9 +78,23 @@ loadDotenv({
 loadDotenv({
   path: resolve(__serverDir, '../../.env'),
 })
+loadDotenv({
+  path: resolve(__serverDir, '../../.env.local'),
+})
 
 const app = express()
 const PORT = Number(process.env.PORT) || 3001
+
+app.disable('x-powered-by')
+// Atrás de proxy reverso (Render, Railway, Nginx…) o IP real vem do X-Forwarded-For.
+if (process.env.TRUST_PROXY?.trim()) {
+  const raw = process.env.TRUST_PROXY.trim()
+  const hops = Number(raw)
+  app.set(
+    'trust proxy',
+    Number.isFinite(hops) ? hops : raw === 'true' ? true : raw,
+  )
+}
 
 const GEMINI_KEY_PLACEHOLDER = /COLE_SUA_CHAVE|sua_chave_aqui|your[_-]?key/i
 
@@ -94,7 +123,11 @@ function serverLyricsLog(...args: unknown[]) {
   console.log('[Azuri Server Lyrics]', ...args)
 }
 
-app.use(cors())
+app.use(securityHeaders)
+app.use(originGuard)
+app.use(cors(corsOptions))
+app.use('/api/stream', streamRateLimiter)
+app.use('/api/spotify', spotifyRateLimiter)
 app.use(express.json({ limit: '2mb' }))
 
 /** Pasta temporária do SO — yt-dlp nunca grava .part/.frag dentro do projeto. */
@@ -673,7 +706,7 @@ function guessMimeFromUrl(url: string): string {
 }
 
 function setStreamCorsHeaders(res: express.Response) {
-  res.setHeader('Access-Control-Allow-Origin', '*')
+  applyMediaCorsHeaders(res)
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS')
   res.setHeader(
     'Access-Control-Allow-Headers',
@@ -1766,18 +1799,11 @@ function parseBypassCache(value: unknown): boolean {
 }
 
 function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
-  const queryRaw = req.query.query
-  const titleRaw = req.query.title
-  const artistRaw = req.query.artist
-
-  const title =
-    typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw.trim() : ''
-  const artist =
-    typeof artistRaw === 'string' && artistRaw.trim() ? artistRaw.trim() : ''
+  const title = sanitizeSearchText(req.query.title)
+  const artist = sanitizeSearchText(req.query.artist)
   const query =
-    typeof queryRaw === 'string' && queryRaw.trim()
-      ? queryRaw.trim()
-      : [artist, title].filter(Boolean).join(' - ').trim()
+    sanitizeSearchText(req.query.query) ||
+    sanitizeSearchText([artist, title].filter(Boolean).join(' - '))
 
   if (!query) return null
 
@@ -3262,11 +3288,11 @@ function isUpstreamForbiddenError(error: unknown): boolean {
 }
 
 function isYoutubeMediaUrl(url: string): boolean {
-  return /(?:youtube\.com|youtu\.be|googlevideo\.com)/i.test(url)
+  return isYoutubeHostUrl(url)
 }
 
 function isSoundCloudMediaUrl(url: string): boolean {
-  return /soundcloud\.com/i.test(url)
+  return isSoundCloudHostUrl(url)
 }
 
 /** Progressivo HTTP direto — se só houver HLS, o proxy faz pipe yt-dlp. */
@@ -3300,6 +3326,12 @@ function runYtDlpGetAudioUrl(
   options?: { timeoutMs?: number },
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    try {
+      assertTrustedMediaUrl(mediaUrl, 'yt-dlp -g')
+    } catch (error) {
+      reject(error)
+      return
+    }
     const isYoutube = isYoutubeMediaUrl(mediaUrl)
     const args = [
       '-m',
@@ -3607,6 +3639,12 @@ function proxyYoutubeAudioViaYtDlp(
   webpageUrl: string,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    try {
+      assertTrustedMediaUrl(webpageUrl, 'yt-dlp youtube pipe')
+    } catch (error) {
+      reject(error)
+      return
+    }
     const ytArgs = [
       '-m',
       'yt_dlp',
@@ -3756,6 +3794,12 @@ function runYtDlpFfmpegPipeToMp3(
   return new Promise((resolve, reject) => {
     if (!isFfmpegAvailable()) {
       reject(new Error(`ffmpeg não disponível (${ffmpegPath})`))
+      return
+    }
+    try {
+      assertTrustedMediaUrl(mediaUrl, 'yt-dlp|ffmpeg mp3')
+    } catch (error) {
+      reject(error)
       return
     }
 
@@ -3997,6 +4041,13 @@ function streamHlsMp3Progressive(
   return new Promise((resolve, reject) => {
     if (!isFfmpegAvailable()) {
       reject(new Error(`ffmpeg não disponível (${ffmpegPath})`))
+      return
+    }
+
+    try {
+      assertTrustedMediaUrl(mediaUrl, 'yt-dlp|ffmpeg hls')
+    } catch (error) {
+      reject(error)
       return
     }
 
@@ -4395,7 +4446,11 @@ async function proxyAudioFromUrl(
     headers.Range = req.headers.range
   }
 
+  assertTrustedMediaUrl(sourceUrl, 'proxy de áudio')
   const upstream = await fetch(sourceUrl, { headers })
+  if (upstream.url && upstream.url !== sourceUrl) {
+    assertTrustedMediaUrl(upstream.url, 'redirect do proxy de áudio')
+  }
 
   if (!upstream.ok && upstream.status !== 206) {
     throw new Error(`Upstream HTTP ${upstream.status}`)
@@ -5172,10 +5227,8 @@ async function resolveOfficialMusicVideo(input: {
 
 app.get('/api/video', async (req, res) => {
   try {
-    const title =
-      typeof req.query.title === 'string' ? req.query.title.trim() : ''
-    const artist =
-      typeof req.query.artist === 'string' ? req.query.artist.trim() : ''
+    const title = sanitizeSearchText(req.query.title)
+    const artist = sanitizeSearchText(req.query.artist)
     const expectedDuration = parseExpectedDuration(req.query.duration)
     const mode = parseMediaResolveMode(req.query.mode ?? 'video')
 
@@ -5302,7 +5355,11 @@ async function proxyVideoFromUrl(
     headers.Range = req.headers.range
   }
 
+  assertTrustedMediaUrl(sourceUrl, 'proxy de vídeo')
   const upstream = await fetch(sourceUrl, { headers })
+  if (upstream.url && upstream.url !== sourceUrl) {
+    assertTrustedMediaUrl(upstream.url, 'redirect do proxy de vídeo')
+  }
 
   if (!upstream.ok && upstream.status !== 206) {
     throw new Error(`Upstream vídeo HTTP ${upstream.status}`)
@@ -5403,9 +5460,9 @@ async function handleArtistMetaRequest(
   res: express.Response,
 ) {
   try {
-    const name = req.query.name
+    const name = sanitizeSearchText(req.query.name)
 
-    if (!name || typeof name !== 'string' || !name.trim()) {
+    if (!name) {
       res.status(200).json({ ...EMPTY_ARTIST_META })
       return
     }
@@ -5476,6 +5533,8 @@ function readSpotifyClientCredentials(): { id: string; secret: string } | null {
   return { id, secret }
 }
 
+let serverSpotifyTokenInFlight: Promise<string | null> | null = null
+
 async function getServerSpotifyAccessToken(): Promise<string | null> {
   if (isServerSpotifyCoolingDown()) return null
   const now = Date.now()
@@ -5486,6 +5545,18 @@ async function getServerSpotifyAccessToken(): Promise<string | null> {
   const creds = readSpotifyClientCredentials()
   if (!creds) return null
 
+  if (serverSpotifyTokenInFlight) return serverSpotifyTokenInFlight
+  serverSpotifyTokenInFlight = requestServerSpotifyToken(creds).finally(() => {
+    serverSpotifyTokenInFlight = null
+  })
+  return serverSpotifyTokenInFlight
+}
+
+async function requestServerSpotifyToken(creds: {
+  id: string
+  secret: string
+}): Promise<string | null> {
+  const now = Date.now()
   try {
     const basic = Buffer.from(`${creds.id}:${creds.secret}`).toString('base64')
     const res = await fetch('https://accounts.spotify.com/api/token', {
@@ -5511,10 +5582,42 @@ async function getServerSpotifyAccessToken(): Promise<string | null> {
       now + Math.max(30_000, (data.expires_in ?? 3600) * 1000 - 60_000)
     return serverSpotifyAccessToken
   } catch (error) {
-    console.warn('[avatar] token Spotify falhou:', error)
+    console.warn('[spotify] token Spotify falhou:', error instanceof Error ? error.message : error)
     return null
   }
 }
+
+/** Token client-credentials para o frontend — o CLIENT_SECRET nunca sai do servidor. */
+app.get('/api/spotify/token', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  if (!readSpotifyClientCredentials()) {
+    res.status(503).json({ error: 'Spotify não configurado no servidor' })
+    return
+  }
+  if (isServerSpotifyCoolingDown()) {
+    const retryAfter = Math.max(
+      1,
+      Math.ceil((serverSpotifyCooldownUntil - Date.now()) / 1000),
+    )
+    res.setHeader('Retry-After', String(retryAfter))
+    res.status(429).json({ error: 'Spotify temporariamente indisponível', retryAfter })
+    return
+  }
+
+  const accessToken = await getServerSpotifyAccessToken()
+  if (!accessToken) {
+    res.status(502).json({ error: 'Não foi possível obter token do Spotify' })
+    return
+  }
+
+  res.json({
+    access_token: accessToken,
+    expires_in: Math.max(
+      1,
+      Math.floor((serverSpotifyTokenExpiresAt - Date.now()) / 1000),
+    ),
+  })
+})
 
 function isSpotifyArtistId(id: string | null | undefined): boolean {
   return Boolean(id && /^[a-zA-Z0-9]{22}$/.test(id.trim()))
@@ -5678,8 +5781,8 @@ async function fetchDeezerArtistAvatar(name: string): Promise<string | null> {
 app.get('/api/artist/avatar', async (req, res) => {
   try {
     const name =
-      typeof req.query.name === 'string' ? req.query.name.trim() : ''
-    const id = typeof req.query.id === 'string' ? req.query.id.trim() : ''
+      sanitizeSearchText(req.query.name)
+    const id = sanitizeSearchText(req.query.id, 64)
     if (!name && !id) {
       res.status(400).json({ error: 'Informe name ou id', imageUrl: null })
       return
@@ -5858,14 +5961,14 @@ async function handleArtistTracksRequest(
   res: express.Response,
 ) {
   try {
-    const name = req.query.name
+    const name = sanitizeSearchText(req.query.name)
 
-    if (!name || typeof name !== 'string' || !name.trim()) {
+    if (!name) {
       res.status(200).json({ tracks: [], total: 0 })
       return
     }
 
-    const user = await resolveSoundCloudUser(name.trim())
+    const user = await resolveSoundCloudUser(name)
     if (!user?.id) {
       res.status(200).json({ tracks: [], total: 0 })
       return
@@ -6017,13 +6120,13 @@ async function searchSoundCloudCatalog(
  */
 app.get('/api/search', async (req, res) => {
   try {
-    const q = req.query.q
-    if (!q || typeof q !== 'string' || !q.trim()) {
+    const q = sanitizeSearchText(req.query.q)
+    if (!q) {
       res.status(200).json({ tracks: [], artists: [], playlists: [] })
       return
     }
 
-    const payload = await searchSoundCloudCatalog(q.trim())
+    const payload = await searchSoundCloudCatalog(q)
     res.status(200).json(payload)
   } catch (error) {
     console.error('Erro em /api/search:', error)
@@ -7521,7 +7624,7 @@ async function resolveLyricsCandidate(input: {
     }
   }
 
-  if ((source === 'genius' || input.url) && input.url) {
+  if ((source === 'genius' || input.url) && input.url && isTrustedGeniusUrl(input.url)) {
     try {
       const plain = await scrapeGeniusLyrics(input.url)
       if (plain) {
@@ -7714,13 +7817,13 @@ app.get('/api/lyrics', async (req, res) => {
 
 app.get('/api/lyrics/search', async (req, res) => {
   try {
-    const q = req.query.q
-    if (!q || typeof q !== 'string' || !q.trim()) {
+    const q = sanitizeSearchText(req.query.q)
+    if (!q) {
       res.status(200).json({ candidates: [] })
       return
     }
 
-    const candidates = await collectLyricsCandidates(q.trim())
+    const candidates = await collectLyricsCandidates(q)
     res.status(200).json({ candidates })
   } catch (error) {
     console.error('Erro em /api/lyrics/search:', error)
@@ -8308,5 +8411,15 @@ app.listen(PORT, () => {
       'ℹ️ APPWRITE_API_KEY ausente — exclusão de conta / check-availability limitados',
     )
   }
+  if (readSpotifyClientCredentials()) {
+    console.log('✅ Spotify client credentials no servidor (/api/spotify/token)')
+  } else {
+    console.warn(
+      '⚠️ SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET ausentes — /api/spotify/token responde 503',
+    )
+  }
+  console.log(
+    `🔒 CORS (${isProduction() ? 'produção' : 'dev'}): ${getAllowedOriginsSummary()}${isProduction() ? '' : ' + localhost:*'}`,
+  )
 })
 

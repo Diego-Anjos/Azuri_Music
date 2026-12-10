@@ -825,7 +825,7 @@ export function VideoStageView() {
   const isSplit = videoDisplayMode === 'split-lyrics'
 
   return (
-    <div className="fixed top-0 right-0 bottom-30 left-0 z-40 flex flex-col overflow-hidden bg-[#070d14]/92 backdrop-blur-2xl md:left-60 md:bottom-20 lg:left-64">
+    <div className="fixed top-0 right-0 bottom-[calc(7.5rem+env(safe-area-inset-bottom))] left-0 z-40 flex flex-col overflow-hidden bg-[#070d14]/92 backdrop-blur-2xl max-sm:pt-[env(safe-area-inset-top)] md:left-60 md:bottom-20 md:max-lg:bottom-[calc(5rem+env(safe-area-inset-bottom))] lg:left-64">
       <MusicalDecor isPlaying={isPlaying} />
       <StageChrome />
 

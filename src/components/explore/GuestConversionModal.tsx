@@ -5,7 +5,6 @@ import {
   Lock,
   Mic2,
   Plus,
-  Sparkles,
   UserPlus,
   X,
   type LucideIcon,
@@ -13,6 +12,7 @@ import {
 import { useEffect, useId, useRef } from 'react'
 import { trackArtistLabel, type ExploreTrack } from '../../services/exploreCatalog'
 import { CoverImage } from '../CoverImage'
+import { SpinningDisc } from '../SpinningDisc'
 
 export type GuestGateReason =
   | 'preview-ended'
@@ -43,7 +43,7 @@ function gateCopy(gate: GuestGate): GateCopy {
   switch (gate.reason) {
     case 'preview-ended':
       return {
-        icon: Sparkles,
+        icon: SpinningDisc,
         eyebrow: 'Prévia encerrada · 0:30',
         title: 'Gostou dessa música?',
         body: 'Crie sua conta gratuita no Azuri Music para ouvir a faixa completa sem limites, ver a letra sincronizada e salvar na sua biblioteca.',
@@ -92,7 +92,7 @@ function gateCopy(gate: GuestGate): GateCopy {
       }
     default:
       return {
-        icon: Sparkles,
+        icon: SpinningDisc,
         eyebrow: 'Azuri Music',
         title: 'Desbloqueie a experiência completa',
         body: 'Crie sua conta gratuita para ouvir faixas completas, acompanhar letras ao vivo e salvar suas playlists.',

@@ -15,48 +15,43 @@ export function LandingFooter({
 }) {
   return (
     <footer className="mx-auto w-full max-w-7xl min-w-0 border-t border-white/10 px-4 py-10 sm:px-6">
-      <div className="flex min-w-0 flex-col items-center justify-between gap-4 border-b border-white/5 pb-6 md:flex-row">
-        <nav className="flex min-w-0 flex-wrap items-center justify-center gap-x-3 gap-y-2 text-xs text-gray-500 md:justify-start">
-          {FOOTER_LINKS.map(({ key, label }, index, arr) => (
-            <span key={key} className="inline-flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => onOpenInfo(key)}
-                className="cursor-pointer transition-colors hover:text-cyan-400"
-              >
-                {label}
-              </button>
-              {index < arr.length - 1 && (
-                <span className="text-gray-700" aria-hidden>
-                  •
-                </span>
-              )}
-            </span>
-          ))}
-        </nav>
-        <p className="shrink-0 whitespace-nowrap text-xs text-gray-500">
-          Idioma:{' '}
-          <span className="font-medium text-cyan-400">Português (Brasil)</span>
-        </p>
-      </div>
+      <nav
+        aria-label="Informações institucionais"
+        className="flex min-w-0 flex-wrap items-center justify-center gap-x-3 gap-y-2 text-center text-xs text-gray-400 sm:text-sm"
+      >
+        {FOOTER_LINKS.map(({ key, label }, index, arr) => (
+          <span key={key} className="inline-flex items-center gap-x-3">
+            <button
+              type="button"
+              onClick={() => onOpenInfo(key)}
+              className="cursor-pointer rounded transition-colors hover:text-cyan-400 focus-visible:text-cyan-400 focus-visible:outline-none"
+            >
+              {label}
+            </button>
+            {index < arr.length - 1 && (
+              <span className="text-cyan-400/40" aria-hidden>
+                •
+              </span>
+            )}
+          </span>
+        ))}
+      </nav>
 
-      <div className="pt-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-gray-500">
-        <div className="flex items-center gap-2">
-          <img
-            src="/logo.png"
-            alt=""
-            className="w-5 h-5 object-contain opacity-80"
-            aria-hidden
-          />
-          <p>© 2026 Azuri Music. Todos os direitos reservados.</p>
-        </div>
-        <p className="text-center sm:text-right">
-          Plataforma Independente de Streaming &amp; Áudio{' '}
-          <span className="text-cyan-400" aria-hidden>
-            •
-          </span>{' '}
-          Brasil
-        </p>
+      <div className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-2 border-t border-white/5 pt-6 text-center text-xs text-gray-500">
+        <span className="inline-flex items-center gap-2">
+          <img src="/logo.png" alt="" className="h-5 w-5 object-contain opacity-80" aria-hidden />
+          <span>© 2026 Azuri Music. Todos os direitos reservados.</span>
+        </span>
+        <span className="hidden text-cyan-400/40 sm:inline" aria-hidden>
+          •
+        </span>
+        <span>
+          Idioma: <span className="font-medium text-cyan-400">Português (Brasil)</span>
+        </span>
+        <span className="hidden text-cyan-400/40 sm:inline" aria-hidden>
+          •
+        </span>
+        <span>Plataforma Independente de Streaming &amp; Áudio · Brasil</span>
       </div>
     </footer>
   )

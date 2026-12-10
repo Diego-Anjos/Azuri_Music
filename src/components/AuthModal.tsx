@@ -5,7 +5,6 @@ import {
   Headphones,
   ListMusic,
   Mic2,
-  Sparkles,
   Upload,
   X,
   type LucideIcon,
@@ -36,8 +35,10 @@ import {
   maskCpf,
   type AccountIntent,
 } from '../services/userProfileService'
+import { getPasswordError, normalizeEmail } from '../utils/authSecurity'
 import { AzuriDatePicker } from './AzuriDatePicker'
 import { AzuriLocationSelect } from './AzuriLocationSelect'
+import { SpinningDisc } from './SpinningDisc'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -106,12 +107,12 @@ const ACCOUNT_INTENT_OPTIONS: {
     id: 'both',
     title: 'Ouvir e publicar (Completo)',
     description: 'Experiência completa como ouvinte e artista independente.',
-    icon: Sparkles,
+    icon: SpinningDisc,
   },
   {
     id: 'curator',
     title: 'Curadoria e Playlists',
-    description: 'Descobrir talentos underground e organizar coleções.',
+    description: 'Descobrir artistas independentes e organizar coleções.',
     icon: ListMusic,
   },
 ]
@@ -377,6 +378,8 @@ export function AuthModal({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [stepError, setStepError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
+  /** Trava síncrona: o setState de isSubmitting só vale no próximo render. */
+  const submitLockRef = useRef(false)
   const [checkingAvailability, setCheckingAvailability] = useState(false)
   const [availability, setAvailability] = useState<FieldAvailability>({
     handle: 'idle',
@@ -595,14 +598,26 @@ export function AuthModal({
 
   async function handleLoginSubmit(event: FormEvent) {
     event.preventDefault()
-    if (!loginEmail.trim() || !loginPassword) {
+    if (submitLockRef.current) return
+    const normalizedLoginEmail = normalizeEmail(loginEmail)
+    if (!normalizedLoginEmail || !loginPassword) {
       setStepError('Informe e-mail e senha.')
       return
     }
+    if (!isValidEmail(normalizedLoginEmail)) {
+      setStepError('E-mail inválido (usuario@dominio.com)')
+      return
+    }
+    const passwordError = getPasswordError(loginPassword)
+    if (passwordError) {
+      setStepError(passwordError)
+      return
+    }
+    submitLockRef.current = true
     setIsSubmitting(true)
     setStepError('')
     try {
-      await login(loginEmail, loginPassword)
+      await login(normalizedLoginEmail, loginPassword)
       onSuccess()
     } catch (error) {
       // Mantém modal aberto na aba Entrar, preserva e-mail e foca a senha.
@@ -612,6 +627,7 @@ export function AuthModal({
         loginPasswordRef.current?.select()
       })
     } finally {
+      submitLockRef.current = false
       setIsSubmitting(false)
     }
   }
@@ -751,6 +767,7 @@ export function AuthModal({
 
   async function handleRegisterSubmit(event: FormEvent) {
     event.preventDefault()
+    if (submitLockRef.current) return
     if (!acceptedTerms || !accountIntent) {
       if (!accountIntent) {
         setFieldErrors({ accountIntent: 'Selecione o tipo de conta' })
@@ -758,12 +775,13 @@ export function AuthModal({
       return
     }
     // Safety checks (should already be valid)
-    if (password.length < 8 || password !== confirmPassword) {
+    if (getPasswordError(password) || password !== confirmPassword) {
       setStepError('Verifique sua senha antes de continuar.')
       setStep(3)
       return
     }
 
+    submitLockRef.current = true
     setIsSubmitting(true)
     resetStepErrors()
     try {
@@ -771,7 +789,7 @@ export function AuthModal({
         firstName: firstName.trim(),
         lastName: lastName.trim(),
         handle,
-        email: email.trim(),
+        email: normalizeEmail(email),
         password,
         birthDate,
         cpf,
@@ -790,6 +808,7 @@ export function AuthModal({
         ),
       )
     } finally {
+      submitLockRef.current = false
       setIsSubmitting(false)
     }
   }

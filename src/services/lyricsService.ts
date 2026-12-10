@@ -1,7 +1,6 @@
-/** Backend Express (:3001). Preferir VITE_API_URL; fallback localhost. */
-const API_BASE = String(
-  import.meta.env.VITE_API_URL || 'http://localhost:3001',
-).replace(/\/$/, '')
+import { STREAM_API_URL } from '../lib/apiConfig'
+
+const API_BASE = STREAM_API_URL
 const LYRICS_API = `${API_BASE}/api/lyrics`
 const LYRICS_SEARCH_API = `${API_BASE}/api/lyrics/search`
 const LYRICS_CANDIDATE_API = `${API_BASE}/api/lyrics/candidate`
@@ -1636,6 +1635,8 @@ async function fetchFromLrclibProvider(
     return null
   }
 
+  let got404 = false
+
   // —— 1) GET com duration (metadado estável; 404 é esperado se clipe ≠ áudio) ——
   if (durationSec != null && durationSec > 0) {
     try {
@@ -1660,7 +1661,7 @@ async function fetchFromLrclibProvider(
         res.status === 404 ? '404' : String(res.status),
       )
       if (res.status === 404) {
-        // 404 esperado — segue para get sem duration / search
+        got404 = true
       } else if (res.ok) {
         const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get+duration')
         const payload = acceptLrclibHit(hit, 'lrclib.get+duration')
@@ -1689,7 +1690,7 @@ async function fetchFromLrclibProvider(
     )
     lyricsDebug('lrclib.get', res.status === 404 ? '404' : String(res.status))
     if (res.status === 404) {
-      // Obrigatório continuar para search
+      got404 = true
     } else if (res.ok) {
       const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get')
       const payload = acceptLrclibHit(hit, 'lrclib.get')
@@ -1702,11 +1703,26 @@ async function fetchFromLrclibProvider(
     // Continua obrigatoriamente para search
   }
 
-  // —— 3) SEARCH q= sempre com artista (nunca titleOnly / homônimos) ——
+  // —— 3) Fallback pós-404: search "<título> <artista>" pela duração mais próxima (±10s) ——
+  const fallbackQuery = `${cleanTitle} ${cleanArtist}`.trim()
+  if (got404) {
+    const payload = await searchLrclibByClosestDuration(
+      fallbackQuery,
+      cleanTitle,
+      cleanArtist,
+      durationSec,
+    )
+    if (payload) return payload
+  }
+
+  // —— 4) SEARCH q= sempre com artista (nunca titleOnly / homônimos) ——
   const queries = [
     `${cleanArtist} ${cleanTitle}`.trim(),
-    `${cleanTitle} ${cleanArtist}`.trim(),
-  ].filter((q, index, list) => q && list.indexOf(q) === index)
+    fallbackQuery,
+  ].filter(
+    (q, index, list) =>
+      q && list.indexOf(q) === index && !(got404 && q === fallbackQuery),
+  )
 
   for (const q of queries) {
     try {
@@ -1830,6 +1846,76 @@ function pickBestLrclibHit(
   if (plain[0]) return lrclibHitToPayload(plain[0].hit, durationSec)
 
   return null
+}
+
+const LRCLIB_FALLBACK_DURATION_TOLERANCE = 10
+
+/**
+ * Busca secundária após 404 no /api/get: escolhe o hit (aprovado nos gates
+ * de artista/título) com duração mais próxima dentro de ±10s.
+ */
+async function searchLrclibByClosestDuration(
+  q: string,
+  title: string,
+  artist: string,
+  durationSec: number | undefined,
+): Promise<BackendLyricsPayload | null> {
+  if (!q) return null
+  const label = 'lrclib.search-fallback'
+  try {
+    const url = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`
+    lyricsDebug(label, 'start', { q })
+    const res = await fetchWithStepTimeout(
+      url,
+      { headers: LRCLIB_HEADERS },
+      LRCLIB_TIMEOUT_MS,
+    )
+    if (!res.ok) {
+      lyricsWarn(label, `HTTP ${res.status}`)
+      return null
+    }
+    const results = (await res.json()) as LrclibHit[]
+    if (!Array.isArray(results) || results.length === 0) {
+      lyricsDebug(label, 'empty', { q })
+      return null
+    }
+
+    const hasDuration = durationSec != null && durationSec > 0
+    const candidates = results
+      .filter((hit) => hit.syncedLyrics?.trim() || hit.plainLyrics?.trim())
+      .map((hit) => ({
+        hit,
+        score: scoreClientLrclibHit(hit, title, artist, durationSec),
+        durDiff:
+          hasDuration && typeof hit.duration === 'number' && hit.duration > 0
+            ? Math.abs(hit.duration - durationSec)
+            : Number.POSITIVE_INFINITY,
+      }))
+      .filter(
+        (row) =>
+          row.score >= 0 &&
+          (!hasDuration || row.durDiff <= LRCLIB_FALLBACK_DURATION_TOLERANCE),
+      )
+      .sort((a, b) => a.durDiff - b.durDiff || b.score - a.score)
+
+    const best = candidates[0]
+    if (!best) {
+      lyricsDebug(label, 'no-match', { q, count: results.length })
+      return null
+    }
+    const payload = lrclibHitToPayload(best.hit, durationSec)
+    if (payload) {
+      lyricsDebug(label, 'hit', {
+        q,
+        durDiff: best.durDiff,
+        source: payload.source,
+      })
+    }
+    return payload
+  } catch (err) {
+    lyricsWarn(label, err)
+    return null
+  }
 }
 
 async function fetchFromGeniusProvider(

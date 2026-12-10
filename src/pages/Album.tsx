@@ -119,7 +119,7 @@ export function Album() {
   }
 
   return (
-    <div className="min-h-full w-full min-w-0 pb-36 md:pb-28">
+    <div className="min-h-full w-full min-w-0 pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       {/* HERO IMERSIVO — fundo full-bleed, conteúdo alinhado ao grid */}
       <div className="relative w-full overflow-hidden bg-[#0B0F19]">
         {coverUrl && (
@@ -276,7 +276,7 @@ export function Album() {
 
         <div className="mt-2 grid grid-cols-1 gap-6 pb-10 lg:grid-cols-3">
           {/* LISTA DE FAIXAS */}
-          <div className="lg:col-span-2">
+          <div className="max-lg:min-w-0 lg:col-span-2">
             <h2 className="mb-5 text-2xl font-bold text-white">Faixas</h2>
 
             {album.tracks?.length > 0 ? (
@@ -298,8 +298,8 @@ export function Album() {
           </div>
 
           {/* PAINEL LATERAL */}
-          <div className="lg:col-span-1">
-            <div className="rounded-2xl border border-white/5 bg-[#111827]/80 p-6">
+          <div className="max-lg:min-w-0 lg:col-span-1">
+            <div className="rounded-2xl border border-white/5 bg-[#111827]/80 p-4 sm:p-6">
               <h3 className="mb-5 text-xs font-bold uppercase tracking-wider text-gray-400">
                 Detalhes do Lançamento
               </h3>
@@ -337,7 +337,7 @@ export function Album() {
               </div>
             </div>
 
-            <div className="mt-6 rounded-2xl border border-white/5 bg-[#111827]/80 p-6">
+            <div className="mt-6 rounded-2xl border border-white/5 bg-[#111827]/80 p-4 sm:p-6">
               <h3 className="mb-4 text-xs font-bold uppercase tracking-wider text-gray-400">
                 Artista Principal
               </h3>

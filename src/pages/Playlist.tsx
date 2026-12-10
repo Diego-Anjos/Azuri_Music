@@ -58,7 +58,7 @@ function formatDuration(ms: number) {
 function PlaylistSkeleton() {
   return (
     <div className="animate-pulse">
-      <header className="flex min-w-0 flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
+      <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center sm:flex-row sm:items-end sm:pt-8 sm:text-left md:px-8">
         <div className="size-48 shrink-0 rounded-md bg-[#111827] sm:size-56" />
         <div className="min-w-0 flex-1 space-y-3 pb-1">
           <div className="h-3 w-16 rounded bg-white/10" />
@@ -69,7 +69,7 @@ function PlaylistSkeleton() {
       </header>
 
       <section className="px-2 pb-8 md:px-6">
-        <div className="mb-2 grid grid-cols-[32px_minmax(0,1fr)_72px] gap-3 border-b border-white/10 px-3 pb-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
+        <div className="mb-2 grid grid-cols-[28px_minmax(0,1fr)_48px] gap-3 border-b border-white/10 px-3 pb-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
           <div className="mx-auto h-3 w-4 rounded bg-white/5" />
           <div className="h-3 w-12 rounded bg-white/5" />
           <div className="hidden h-3 w-14 rounded bg-white/5 sm:block" />
@@ -80,7 +80,7 @@ function PlaylistSkeleton() {
           {Array.from({ length: 8 }).map((_, index) => (
             <li
               key={index}
-              className="grid grid-cols-[32px_minmax(0,1fr)_72px] items-center gap-3 px-3 py-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
+              className="grid grid-cols-[28px_minmax(0,1fr)_48px] items-center gap-3 px-3 py-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
             >
               <div className="mx-auto h-3 w-4 rounded bg-white/5" />
               <div className="flex min-w-0 items-center gap-3">
@@ -184,7 +184,7 @@ export function Playlist() {
   }
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-28">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       {isLoading && <PlaylistSkeleton />}
 
       {!isLoading && error && (
@@ -193,7 +193,7 @@ export function Playlist() {
 
       {!isLoading && !error && playlist && (
         <>
-          <header className="flex min-w-0 flex-col gap-6 px-4 pb-6 pt-8 sm:flex-row sm:items-end md:px-8">
+          <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center sm:flex-row sm:items-end sm:pt-8 sm:text-left md:px-8">
             {playlist.imageUrl ? (
               <PlaylistCover
                 coverUrl={playlist.imageUrl}
@@ -224,7 +224,7 @@ export function Playlist() {
           </header>
 
           <section className="px-2 pb-8 md:px-6">
-            <div className="grid grid-cols-[32px_minmax(0,1fr)_72px] gap-3 border-b border-white/10 px-3 pb-2 text-xs font-medium uppercase tracking-wider text-[#94A3B8] sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
+            <div className="grid grid-cols-[28px_minmax(0,1fr)_48px] gap-3 border-b border-white/10 px-3 pb-2 text-xs font-medium uppercase tracking-wider text-[#94A3B8] sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
               <span className="text-center">#</span>
               <span>Título</span>
               <span className="hidden sm:block">Artista</span>
@@ -257,7 +257,7 @@ export function Playlist() {
                         playFromPlaylist(track)
                       }
                     }}
-                    className="group grid cursor-pointer grid-cols-[32px_minmax(0,1fr)_72px] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
+                    className="group grid cursor-pointer grid-cols-[28px_minmax(0,1fr)_48px] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
                   >
                     <div className="relative flex h-8 items-center justify-center">
                       <span className="text-sm text-[#94A3B8] group-hover:hidden">

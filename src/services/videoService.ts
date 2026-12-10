@@ -1,4 +1,6 @@
-const VIDEO_API = 'http://localhost:3001/api/video'
+import { STREAM_API_URL } from '../lib/apiConfig'
+
+const VIDEO_API = `${STREAM_API_URL}/api/video`
 const CACHE_PREFIX = 'azuri_stream_video_'
 const LEGACY_CACHE_PREFIX = 'azuri_video_v2_'
 const PIN_PREFIX = 'azuri_video_pin_v2_'

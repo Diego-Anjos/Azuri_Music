@@ -1,3 +1,5 @@
+import { STREAM_API_URL } from '../lib/apiConfig'
+
 export const AUDIO_SETTINGS_KEY = 'azuri_audio_settings'
 export const AUDIO_SETTINGS_UPDATED_EVENT = 'azuri-settings-updated'
 
@@ -348,7 +350,7 @@ export function buildStreamProxyUrl(
   if (params.forceTranscode) {
     search.set('forceTranscode', '1')
   }
-  return `http://localhost:3001/api/stream?${search.toString()}`
+  return `${STREAM_API_URL}/api/stream?${search.toString()}`
 }
 
 export function isStreamProxyUrl(url: string | null | undefined): boolean {

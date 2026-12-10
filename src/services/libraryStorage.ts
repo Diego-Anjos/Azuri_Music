@@ -10,11 +10,15 @@ export { DEFAULT_PLAYLIST_COVER_URL, PLAYLIST_COVER_THEMES }
 export const LIBRARY_STORAGE_KEY = 'azuri_user_playlists'
 export const PLAYLISTS_KEY_PREFIX = 'azuri_playlists_'
 export const LIBRARY_UPDATED_EVENT = 'azuri-library-updated'
+/** @deprecated Chave global legada — migrada para `azuri_liked_tracks_${userId}`. */
 export const LIKED_TRACKS_KEY = 'azuri_liked_tracks'
+export const LIKED_TRACKS_KEY_PREFIX = 'azuri_liked_tracks_'
 /** @deprecated Prefer `azuri_followed_artists_${userId}` — mantido para migração. */
 export const FOLLOWING_ARTISTS_KEY = 'azuri_following_artists'
 export const FOLLOWED_ARTISTS_KEY_PREFIX = 'azuri_followed_artists_'
+/** @deprecated Chave global legada — migrada para `azuri_recent_plays_${userId}`. */
 export const RECENT_PLAYS_KEY = 'azuri_recent_plays'
+export const RECENT_PLAYS_KEY_PREFIX = 'azuri_recent_plays_'
 
 /** Mesma chave de `userProfileService` — leitura local evita import circular. */
 const USER_PROFILE_STORAGE_KEY = 'azuri_user_profile'
@@ -46,6 +50,7 @@ export type RecentPlayItem =
       artists: LibraryTrack['artists']
       album?: LibraryTrack['album']
       duration_ms?: number
+      audioUrl?: string
       at: number
     }
   | {
@@ -88,6 +93,34 @@ export function resolvePlaylistUserId(): string {
 function playlistsStorageKey(userId?: string | null): string {
   const id = (userId?.trim() || resolvePlaylistUserId()).trim() || 'guest'
   return `${PLAYLISTS_KEY_PREFIX}${id}`
+}
+
+/**
+ * Chave por conta; na 1ª leitura autenticada, adota (e apaga) a chave global
+ * legada para que ela nunca vaze para a próxima conta do mesmo navegador.
+ */
+function userScopedKey(prefix: string, legacyKey: string): string {
+  const id = resolvePlaylistUserId()
+  const key = `${prefix}${id}`
+  if (id === 'guest') return key
+  try {
+    const legacy = localStorage.getItem(legacyKey)
+    if (legacy != null) {
+      if (localStorage.getItem(key) == null) localStorage.setItem(key, legacy)
+      localStorage.removeItem(legacyKey)
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return key
+}
+
+function likedTracksStorageKey(): string {
+  return userScopedKey(LIKED_TRACKS_KEY_PREFIX, LIKED_TRACKS_KEY)
+}
+
+function recentPlaysStorageKey(): string {
+  return userScopedKey(RECENT_PLAYS_KEY_PREFIX, RECENT_PLAYS_KEY)
 }
 
 function emitLibraryUpdated() {
@@ -149,6 +182,7 @@ function isValidPlaylist(value: unknown): value is UserPlaylist {
 
 function normalizeTrack(track: LibraryTrack | Record<string, unknown>): LibraryTrack {
   const t = track as LibraryTrack
+  const legacyDurationMs = (track as { durationMs?: unknown }).durationMs
   return {
     id: String(t.id),
     name: String(t.name ?? 'Faixa'),
@@ -162,9 +196,13 @@ function normalizeTrack(track: LibraryTrack | Record<string, unknown>): LibraryT
     duration_ms:
       typeof t.duration_ms === 'number'
         ? t.duration_ms
-        : typeof (t as { durationMs?: number }).durationMs === 'number'
-          ? (t as { durationMs: number }).durationMs
+        : typeof legacyDurationMs === 'number'
+          ? legacyDurationMs
           : undefined,
+    // Faixas do Azuri Studio tocam pela URL do Appwrite, não pelo resolvedor.
+    ...(typeof t.audioUrl === 'string' && t.audioUrl.trim()
+      ? { audioUrl: t.audioUrl.trim() }
+      : {}),
   }
 }
 
@@ -338,7 +376,7 @@ function isLikedTrackEntry(value: unknown): value is LikedTrackEntry {
 
 function readLikedTracksRaw(): LikedTrackEntry[] {
   try {
-    const raw = localStorage.getItem(LIKED_TRACKS_KEY)
+    const raw = localStorage.getItem(likedTracksStorageKey())
     if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
     if (!Array.isArray(parsed)) return []
@@ -367,7 +405,7 @@ function readLikedTracksRaw(): LikedTrackEntry[] {
 }
 
 function writeLikedTracks(tracks: LikedTrackEntry[]) {
-  localStorage.setItem(LIKED_TRACKS_KEY, JSON.stringify(tracks))
+  localStorage.setItem(likedTracksStorageKey(), JSON.stringify(tracks))
   emitLibraryUpdated()
 }
 
@@ -631,7 +669,7 @@ function isRecentPlayItem(value: unknown): value is RecentPlayItem {
 
 export function getRecentPlays(limit = 12): RecentPlayItem[] {
   try {
-    const raw = localStorage.getItem(RECENT_PLAYS_KEY)
+    const raw = localStorage.getItem(recentPlaysStorageKey())
     if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
     if (!Array.isArray(parsed)) return []
@@ -641,13 +679,19 @@ export function getRecentPlays(limit = 12): RecentPlayItem[] {
   }
 }
 
-export function pushRecentPlay(item: Omit<RecentPlayItem, 'at'> & { at?: number }) {
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+  ? Omit<T, K>
+  : never
+
+export function pushRecentPlay(
+  item: DistributiveOmit<RecentPlayItem, 'at'> & { at?: number },
+) {
   const entry = { ...item, at: item.at ?? Date.now() } as RecentPlayItem
   const existing = getRecentPlays(40).filter(
     (play) => !(play.kind === entry.kind && play.id === entry.id),
   )
   localStorage.setItem(
-    RECENT_PLAYS_KEY,
+    recentPlaysStorageKey(),
     JSON.stringify([entry, ...existing].slice(0, 40)),
   )
   emitLibraryUpdated()
@@ -691,7 +735,12 @@ export function hydrateRecentPlaysFromTracks(
     merged.push(item)
   }
 
-  localStorage.setItem(RECENT_PLAYS_KEY, JSON.stringify(merged.slice(0, 40)))
+  localStorage.setItem(recentPlaysStorageKey(), JSON.stringify(merged.slice(0, 40)))
+  emitLibraryUpdated()
+}
+
+/** Notifica a UI após troca de conta (chaves por usuário mudam de dono). */
+export function notifyLibraryAccountChanged(): void {
   emitLibraryUpdated()
 }
 
@@ -702,12 +751,17 @@ const LIBRARY_STORAGE_KEYS = new Set([
   RECENT_PLAYS_KEY,
 ])
 
+const LIBRARY_STORAGE_PREFIXES = [
+  PLAYLISTS_KEY_PREFIX,
+  FOLLOWED_ARTISTS_KEY_PREFIX,
+  LIKED_TRACKS_KEY_PREFIX,
+  RECENT_PLAYS_KEY_PREFIX,
+]
+
 function isLibraryStorageKey(key: string | null): boolean {
   if (!key) return false
   if (LIBRARY_STORAGE_KEYS.has(key)) return true
-  if (key.startsWith(PLAYLISTS_KEY_PREFIX)) return true
-  if (key.startsWith(FOLLOWED_ARTISTS_KEY_PREFIX)) return true
-  return false
+  return LIBRARY_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))
 }
 
 export function subscribeLibraryUpdates(listener: () => void): () => void {

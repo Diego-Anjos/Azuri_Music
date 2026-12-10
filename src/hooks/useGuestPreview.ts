@@ -43,6 +43,8 @@ export type GuestPreviewStatus =
 
 type UseGuestPreviewOptions = {
   onLimitReached?: (track: ExploreTrack) => void
+  /** Sessão autenticada: toca a faixa inteira (a trava de 30s é só para visitantes). */
+  unlimited?: boolean
 }
 
 export type GuestPreview = {
@@ -65,7 +67,12 @@ export type GuestPreview = {
  * A duração da faixa original manda: o trecho de 30s do Spotify tem mídia
  * curta, mas a música continua sendo limitada.
  */
-function isLimitedDuration(mediaDuration: number, trackDurationSec: number): boolean {
+function isLimitedDuration(
+  mediaDuration: number,
+  trackDurationSec: number,
+  unlimited = false,
+): boolean {
+  if (unlimited) return false
   const known =
     trackDurationSec > 0
       ? trackDurationSec
@@ -92,8 +99,10 @@ function playAudio(
 
 export function useGuestPreview({
   onLimitReached,
+  unlimited = false,
 }: UseGuestPreviewOptions = {}): GuestPreview {
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const unlimitedRef = useRef(unlimited)
   const trackRef = useRef<ExploreTrack | null>(null)
   const limitHitRef = useRef(false)
   const rafRef = useRef<number | null>(null)
@@ -111,6 +120,10 @@ export function useGuestPreview({
   useEffect(() => {
     onLimitRef.current = onLimitReached
   }, [onLimitReached])
+
+  useEffect(() => {
+    unlimitedRef.current = unlimited
+  }, [unlimited])
 
   const hitLimit = useCallback((audio: HTMLAudioElement) => {
     if (limitHitRef.current) return
@@ -135,6 +148,7 @@ export function useGuestPreview({
     const limited = isLimitedDuration(
       audio.duration,
       trackRef.current?.durationSec ?? 0,
+      unlimitedRef.current,
     )
     if (limited && t >= GUEST_PREVIEW_LIMIT_SEC) {
       hitLimit(audio)
@@ -185,7 +199,13 @@ export function useGuestPreview({
     audio.addEventListener('ended', () => {
       stopLoop()
       if (limitHitRef.current) return
-      if (isLimitedDuration(audio.duration, trackRef.current?.durationSec ?? 0)) {
+      if (
+        isLimitedDuration(
+          audio.duration,
+          trackRef.current?.durationSec ?? 0,
+          unlimitedRef.current,
+        )
+      ) {
         hitLimit(audio)
         return
       }
@@ -229,7 +249,7 @@ export function useGuestPreview({
     if (
       limitHitRef.current ||
       audio.ended ||
-      audio.currentTime >= GUEST_PREVIEW_LIMIT_SEC
+      (!unlimitedRef.current && audio.currentTime >= GUEST_PREVIEW_LIMIT_SEC)
     ) {
       limitHitRef.current = false
       // Recarrega o src: streams progressivos ignoram currentTime = 0.
@@ -301,7 +321,11 @@ export function useGuestPreview({
     const audio = audioRef.current
     const current = trackRef.current
     if (!audio || !current) return false
-    const limited = isLimitedDuration(audio.duration, current.durationSec)
+    const limited = isLimitedDuration(
+      audio.duration,
+      current.durationSec,
+      unlimitedRef.current,
+    )
     if (limited && seconds >= GUEST_PREVIEW_LIMIT_SEC) return false
     const max =
       Number.isFinite(audio.duration) && audio.duration > 0
@@ -331,7 +355,11 @@ export function useGuestPreview({
     }
   }, [stopLoop])
 
-  const isLimited = isLimitedDuration(mediaDuration, track?.durationSec ?? 0)
+  const isLimited = isLimitedDuration(
+    mediaDuration,
+    track?.durationSec ?? 0,
+    unlimited,
+  )
   const previewWindow = isLimited
     ? GUEST_PREVIEW_LIMIT_SEC
     : mediaDuration || track?.durationSec || GUEST_PREVIEW_LIMIT_SEC

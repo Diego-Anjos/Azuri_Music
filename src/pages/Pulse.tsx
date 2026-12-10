@@ -6,7 +6,6 @@ import {
   Moon,
   Play,
   RefreshCw,
-  Sparkles,
   Sun,
   Sunrise,
   Sunset,
@@ -15,6 +14,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { SpinningDisc } from '../components/SpinningDisc'
 import { useAuth } from '../contexts/AuthContext'
 import { loadListeningHistoryForPulse } from '../services/listeningHistory'
 import {
@@ -237,7 +237,7 @@ export function Pulse() {
   }
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#070d14] pb-36 md:pb-28">
+    <div className="min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#070d14] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <div className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-[radial-gradient(ellipse_at_top,_rgba(34,211,238,0.12),_transparent_60%)]" />
 
       <div className="relative mx-auto max-w-[1600px] space-y-6 px-4 py-6 md:px-8 md:py-8">
@@ -542,7 +542,7 @@ function PulseAiInsightCard({
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
           <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-[11px] font-semibold tracking-wide text-cyan-300">
-            <Sparkles className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
+            <SpinningDisc className="h-3.5 w-3.5 shrink-0" />
             AZURI AI • LEITURA DO PULSO
           </div>
           <p className="text-xs text-slate-400">
@@ -566,7 +566,7 @@ function PulseAiInsightCard({
       </div>
 
       {showSkeleton ? (
-        <div className="grid gap-3 md:grid-cols-3">
+        <div className="grid gap-3 md:grid-cols-3 md:max-lg:grid-cols-1">
           {Array.from({ length: 3 }).map((_, index) => (
             <div
               key={index}
@@ -580,7 +580,7 @@ function PulseAiInsightCard({
           ))}
         </div>
       ) : insight ? (
-        <div className="grid gap-3 md:grid-cols-3">
+        <div className="grid gap-3 md:grid-cols-3 md:max-lg:grid-cols-1">
           <InsightBlock title="Diagnóstico do Momento" text={insight.diagnostico} />
           <InsightBlock title="Conexão de DNA Musical" text={insight.dnaInsight} />
           <InsightBlock title="Próxima Frequência" text={insight.proximaFrequencia} />

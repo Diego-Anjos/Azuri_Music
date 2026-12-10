@@ -5,8 +5,8 @@ import {
   Mic2,
   RefreshCw,
   Search,
-  Sparkles,
 } from 'lucide-react'
+import { SpinningDisc } from './SpinningDisc'
 import {
   useEffect,
   useMemo,
@@ -57,11 +57,7 @@ function AzuriSyncSeal({ emphasized = false }: { emphasized?: boolean }) {
           : 'inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium tracking-wide text-cyan-300'
       }
     >
-      <Sparkles
-        className="size-3.5 shrink-0 text-cyan-300"
-        strokeWidth={ICON_STROKE}
-        aria-hidden
-      />
+      <SpinningDisc className="size-3.5 shrink-0" />
       <span className="truncate">{AZURI_SYNC_SEAL_LABEL}</span>
     </span>
   )
@@ -517,10 +513,8 @@ function LyricsSearchLoader() {
         </div>
 
         <div className="relative z-10 mt-7 inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-[#07131c]/80 px-4 py-1.5 shadow-[0_0_24px_rgba(0,212,255,0.12)] backdrop-blur-md">
-          <Sparkles
-            className="size-3.5 shrink-0 text-[#00d4ff]"
-            strokeWidth={ICON_STROKE}
-            aria-hidden
+          <SpinningDisc
+            className="size-3.5 shrink-0"
             style={{
               opacity: 'calc(0.7 + var(--led-high, 0.2) * 0.3)',
               filter:
@@ -917,7 +911,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         const audioDuration =
           liveDuration > 0
             ? liveDuration
-            : targetDurationMs > 0
+            : targetDurationMs && targetDurationMs > 0
               ? targetDurationMs / 1000
               : 0
 
@@ -1645,7 +1639,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       className={
         embedded
           ? 'relative flex h-full min-h-0 flex-col overflow-hidden bg-[#080B12]/60'
-          : 'fixed top-0 right-0 bottom-30 left-0 z-40 flex flex-col overflow-hidden bg-[#091016] backdrop-blur-2xl md:left-60 md:bottom-20 lg:left-64'
+          : 'fixed top-0 right-0 bottom-[calc(7.5rem+env(safe-area-inset-bottom))] left-0 z-40 flex flex-col overflow-hidden bg-[#091016] backdrop-blur-2xl md:left-60 md:bottom-20 md:max-lg:bottom-[calc(5rem+env(safe-area-inset-bottom))] lg:left-64'
       }
     >
       {!embedded && (
@@ -1661,7 +1655,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         className={`relative z-20 shrink-0 border-b border-cyan-400/10 ${
           embedded
             ? 'bg-[#080B12]/95 px-3 pt-3 pb-2'
-            : 'bg-[#0d1b24]/55 px-4 pt-4 pb-3 shadow-[0_8px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl sm:px-8 sm:pt-5'
+            : 'bg-[#0d1b24]/55 px-4 pt-4 pb-3 shadow-[0_8px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl max-sm:pt-[calc(1rem+env(safe-area-inset-top))] sm:px-8 sm:pt-5 sm:max-lg:pt-[calc(1.25rem+env(safe-area-inset-top))]'
         }`}
       >
         <div className="flex items-center gap-3">
@@ -1734,11 +1728,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
                   aria-label="Ouvindo faixa..."
                   className="inline-flex max-w-full animate-pulse items-center gap-1.5 truncate rounded-full border border-violet-400/50 bg-gradient-to-r from-cyan-400/20 to-violet-500/25 px-3 py-1 text-[11px] font-semibold text-cyan-100"
                 >
-                  <Sparkles
-                    className="size-3.5 shrink-0 text-cyan-300"
-                    strokeWidth={ICON_STROKE}
-                    aria-hidden
-                  />
+                  <SpinningDisc className="size-3.5 shrink-0" />
                   <span className="truncate">Ouvindo faixa...</span>
                 </span>
               ) : aiSyncStatus === 'mismatch' ? (
@@ -1759,11 +1749,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
                   aria-label="Sincronizando com IA..."
                   className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-violet-400/40 bg-gradient-to-r from-cyan-400/10 to-violet-500/15 px-3 py-1 text-[11px] font-semibold text-cyan-200"
                 >
-                  <Sparkles
-                    className="size-3.5 shrink-0 text-cyan-300"
-                    strokeWidth={ICON_STROKE}
-                    aria-hidden
-                  />
+                  <SpinningDisc className="size-3.5 shrink-0" />
                   <span className="truncate">Sincronizando com IA...</span>
                 </span>
               ) : (

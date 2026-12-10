@@ -1,3 +1,5 @@
+import { STREAM_API_URL } from '../lib/apiConfig'
+
 export interface SpotifyPlaylist {
   id: string
   name: string
@@ -151,7 +153,8 @@ const SPOTIFY_COOLDOWN_MIN_MS = 30_000
 const SPOTIFY_COOLDOWN_MAX_MS = 60_000
 /** Persistência do cooldown — evita 429 vermelho no console após F5. */
 const SPOTIFY_COOLDOWN_STORAGE_KEY = 'azuri_spotify_cooldown_until'
-const BACKEND_SEARCH_URL = 'http://localhost:3001/api/search'
+const BACKEND_SEARCH_URL = `${STREAM_API_URL}/api/search`
+const BACKEND_SPOTIFY_TOKEN_URL = `${STREAM_API_URL}/api/spotify/token`
 const LISTENING_HISTORY_KEY = 'azuri_listening_history'
 
 function readListeningHistoryRaw(): unknown[] {
@@ -550,6 +553,74 @@ async function spotifyApiFetch(
   return takeSpotifyResponse(flight)
 }
 
+type SpotifyAccessTokenPayload = Pick<SpotifyTokenResponse, 'access_token' | 'expires_in'>
+
+/**
+ * Token via backend (CLIENT_SECRET só no servidor).
+ * null = backend offline / não configurado → o caller decide o fallback de dev.
+ */
+async function requestBackendSpotifyToken(): Promise<SpotifyAccessTokenPayload | null> {
+  let response: Response
+  try {
+    response = await fetch(BACKEND_SPOTIFY_TOKEN_URL, { cache: 'no-store' })
+  } catch {
+    return null
+  }
+
+  if (response.status === 429) {
+    tripSpotifyCooldown(response.headers.get('Retry-After'))
+    throw new Error('Spotify token 429 — cooldown ativo')
+  }
+
+  if (!response.ok) return null
+
+  try {
+    const data = (await response.json()) as Partial<SpotifyAccessTokenPayload>
+    if (typeof data.access_token !== 'string' || !data.access_token) return null
+    return {
+      access_token: data.access_token,
+      expires_in: Number(data.expires_in) || 3600,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Só existe em `vite dev` (removido do bundle de produção): mantém o fluxo
+ * antigo com VITE_SPOTIFY_* quando o backend local não está rodando.
+ */
+const requestDevFallbackSpotifyToken = import.meta.env.DEV
+  ? async (): Promise<SpotifyAccessTokenPayload | null> => {
+      const clientId = import.meta.env.VITE_SPOTIFY_CLIENT_ID
+      const clientSecret = import.meta.env.VITE_SPOTIFY_CLIENT_SECRET
+      if (!clientId || !clientSecret) return null
+
+      try {
+        // Vite proxy /api/token -> https://accounts.spotify.com/api/token (evita CORS)
+        const response = await fetch('/api/token', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Authorization: 'Basic ' + btoa(clientId + ':' + clientSecret),
+          },
+          body: 'grant_type=client_credentials',
+        })
+
+        if (response.status === 429) {
+          tripSpotifyCooldown(response.headers.get('Retry-After'))
+          return null
+        }
+        if (!response.ok) return null
+
+        const data = (await response.json()) as SpotifyTokenResponse
+        return { access_token: data.access_token, expires_in: data.expires_in }
+      } catch {
+        return null
+      }
+    }
+  : null
+
 async function getAccessToken(): Promise<string> {
   if (isSpotifyCoolingDown()) {
     throw new Error('Spotify em cooldown (429)')
@@ -571,43 +642,19 @@ async function getAccessToken(): Promise<string> {
   if (inFlightTokenPromise) return inFlightTokenPromise
 
   inFlightTokenPromise = (async () => {
-    const clientId = import.meta.env.VITE_SPOTIFY_CLIENT_ID
-    const clientSecret = import.meta.env.VITE_SPOTIFY_CLIENT_SECRET
+    let data = await requestBackendSpotifyToken()
 
-    if (!clientId || !clientSecret) {
-      console.error('Credenciais do Spotify ausentes no .env')
-      throw new Error('Credenciais do Spotify ausentes no .env')
+    if (!data && requestDevFallbackSpotifyToken) {
+      data = await requestDevFallbackSpotifyToken()
     }
 
-    // Em dev: Vite proxy /api/token -> https://accounts.spotify.com/api/token (evita CORS)
-    const response = await fetch('/api/token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Authorization: 'Basic ' + btoa(clientId + ':' + clientSecret),
-      },
-      body: 'grant_type=client_credentials',
-    })
-
-    if (response.status === 429) {
-      tripSpotifyCooldown(response.headers.get('Retry-After'))
-      throw new Error('Spotify token 429 — cooldown ativo')
+    if (!data?.access_token) {
+      throw new Error('Token do Spotify indisponível')
     }
 
-    if (!response.ok) {
-      const errorBody = await response.text()
-      console.error(
-        'Credenciais do Spotify ausentes no .env ou inválidas:',
-        errorBody,
-      )
-      throw new Error(`Falha na autenticação Spotify (${response.status})`)
-    }
-
-    const data = (await response.json()) as SpotifyTokenResponse
     // Renova 60s antes do expires_in oficial
     const expiresAt = Date.now() + Math.max(30, data.expires_in - 60) * 1000
     persistToken(data.access_token, expiresAt)
-    console.log('Token Spotify gerado com sucesso!')
     return data.access_token
   })().finally(() => {
     inFlightTokenPromise = null
@@ -871,7 +918,7 @@ export async function searchArtistTracksPage(
     }
 
     const filtered = rawItems.filter((item) =>
-      trackMatchesArtist(item.artists, artistId, query),
+      trackMatchesArtist(item?.artists, artistId, query),
     )
 
     const tracks = mapSearchItemsToArtistTracks(filtered)
@@ -946,7 +993,7 @@ async function fetchSoundCloudArtistTracks(
 ): Promise<{ tracks: ArtistProfileTrack[]; total: number }> {
   try {
     const response = await fetch(
-      `http://localhost:3001/api/artist-tracks?name=${encodeURIComponent(artistName.trim())}`,
+      `${STREAM_API_URL}/api/artist-tracks?name=${encodeURIComponent(artistName.trim())}`,
     )
     if (!response.ok) return { tracks: [], total: 0 }
 
@@ -1164,7 +1211,7 @@ export async function getAllArtistTracks(
     ])
 
     const searchRaw = [...page0, ...page10, ...page20].filter((item) =>
-      trackMatchesArtist(item.artists, artistId, name),
+      trackMatchesArtist(item?.artists, artistId, name),
     )
     const fromSearch = mapSearchItemsToArtistTracks(searchRaw)
 
@@ -2029,7 +2076,7 @@ async function fetchArtistMeta(
 ): Promise<ArtistMetaResponse | null> {
   try {
     const response = await fetch(
-      `http://localhost:3001/api/artist-meta?name=${encodeURIComponent(artistName)}`,
+      `${STREAM_API_URL}/api/artist-meta?name=${encodeURIComponent(artistName)}`,
     )
     if (!response.ok) return null
     return (await response.json()) as ArtistMetaResponse
@@ -2266,7 +2313,7 @@ export async function getArtistProfile(
       mergeUniqueTopTracks(
         mapSearchItemsToArtistTracks(
           artistFilterRaw.filter((item) =>
-            trackMatchesArtist(item.artists, exactArtistId, artistQuery),
+            trackMatchesArtist(item?.artists, exactArtistId, artistQuery),
           ),
         ),
       )
@@ -2348,7 +2395,7 @@ export async function getArtistProfile(
     // 5. Retornar objeto formatado para a UI + persistir cache 24h
     const profile = buildArtistProfile(
       artistData,
-      extractTopTracksFromPayload({ tracks: topTracks }),
+      extractTopTracksFromPayload(topTracks),
       mapArtistAlbums(albums),
       artistMeta,
     )
@@ -2736,7 +2783,7 @@ async function fetchArtistAvatarFromBackend(artist: {
   if (![...params.keys()].length) return null
 
   try {
-    const res = await fetch(`/api/artist/avatar?${params.toString()}`)
+    const res = await fetch(`${STREAM_API_URL}/api/artist/avatar?${params.toString()}`)
     if (!res.ok) return null
     const data = (await res.json()) as {
       imageUrl?: string | null

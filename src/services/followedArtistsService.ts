@@ -301,14 +301,15 @@ export async function syncFollowedArtistsFromRemote(
       }
       console.warn('[Azuri] Falha ao sincronizar followed_artists:', error)
       return local
-    } finally {
-      if (inFlightSyncByUserId.get(id) === run) {
-        inFlightSyncByUserId.delete(id)
-      }
     }
   })()
 
   inFlightSyncByUserId.set(id, run)
+  void run.finally(() => {
+    if (inFlightSyncByUserId.get(id) === run) {
+      inFlightSyncByUserId.delete(id)
+    }
+  })
   return run
 }
 

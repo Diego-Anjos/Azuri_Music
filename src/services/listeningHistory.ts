@@ -144,18 +144,6 @@ function emitUpdated(userId: string) {
   )
 }
 
-function isValidItem(value: unknown): value is ListeningHistoryItem {
-  if (!value || typeof value !== 'object') return false
-  const item = value as Partial<ListeningHistoryItem>
-  return (
-    typeof item.id === 'string' &&
-    (item.type === 'track' || item.type === 'playlist') &&
-    typeof item.title === 'string' &&
-    typeof item.playCount === 'number' &&
-    typeof item.lastPlayedAt === 'number'
-  )
-}
-
 /** Remove espelhos legados em localStorage (histórico agora vive no Appwrite). */
 function clearLegacyLocalHistory(userId: string) {
   if (typeof localStorage === 'undefined') return

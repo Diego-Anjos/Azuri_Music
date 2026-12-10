@@ -1,4 +1,5 @@
 import { sanitizeCoverUrl } from '../utils/mediaUrl'
+import { resolvePlaylistUserId } from './libraryStorage'
 import {
   formatHandle,
   getPublicNick,
@@ -154,8 +155,22 @@ function writeReleases(releases: UserRelease[]) {
   emitReleasesUpdated()
 }
 
+/** Lançamentos do espelho local que pertencem à conta atual. */
 export function getUserReleases(): UserRelease[] {
-  return readReleasesRaw()
+  const currentUserId = resolvePlaylistUserId()
+  return readReleasesRaw().filter(
+    (release) => !release.userId || release.userId === currentUserId,
+  )
+}
+
+/** Logout / troca de conta: o espelho é recarregado do Appwrite no próximo login. */
+export function clearUserReleasesMirror(): void {
+  try {
+    localStorage.removeItem(USER_RELEASES_KEY)
+  } catch {
+    // ignore
+  }
+  emitReleasesUpdated()
 }
 
 /** Substitui o espelho local (após sync Appwrite). */

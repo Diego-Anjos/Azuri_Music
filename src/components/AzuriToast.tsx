@@ -33,7 +33,7 @@ export function AzuriToastHost() {
 
   return createPortal(
     <div
-      className="pointer-events-none fixed top-16 right-4 z-[90] flex w-[min(100vw-2rem,22rem)] flex-col items-end gap-2.5 sm:top-20 sm:right-6"
+      className="pointer-events-none fixed top-16 right-4 z-[90] flex w-[min(100vw-2rem,22rem)] flex-col items-end gap-2.5 max-sm:top-[calc(4rem+env(safe-area-inset-top))] sm:top-20 sm:right-6"
       aria-live="polite"
       aria-relevant="additions"
     >

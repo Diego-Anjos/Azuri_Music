@@ -11,10 +11,9 @@ import {
   Query,
   tablesDB,
 } from '../lib/appwrite'
+import { STREAM_API_URL } from '../lib/apiConfig'
 
-const API_BASE = (
-  import.meta.env.VITE_API_URL || 'http://localhost:3001'
-).replace(/\/$/, '')
+const API_BASE = STREAM_API_URL
 
 export type AvailabilityField = 'email' | 'username' | 'cpf'
 

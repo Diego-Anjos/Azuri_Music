@@ -1,3 +1,4 @@
+import { STREAM_API_URL } from '../lib/apiConfig'
 import { getFollowingArtists } from './libraryStorage'
 import {
   type ListeningPeriod,
@@ -6,7 +7,7 @@ import {
 } from './listeningStats'
 import { getUserProfile } from './userProfileService'
 
-const PULSE_AI_API = 'http://localhost:3001/api/pulse/insights'
+const PULSE_AI_API = `${STREAM_API_URL}/api/pulse/insights`
 
 const PERIOD_LABELS: Record<ListeningPeriod, string> = {
   day: 'Hoje',

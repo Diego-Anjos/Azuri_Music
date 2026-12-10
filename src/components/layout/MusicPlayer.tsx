@@ -58,6 +58,7 @@ import {
 } from '../../services/audioEngine'
 import {
   isTrackLiked,
+  subscribeLibraryUpdates,
   toggleLikedTrack,
 } from '../../services/libraryStorage'
 import { clampVolume, usePlayerStore } from '../../store/usePlayerStore'
@@ -868,9 +869,14 @@ function MusicPlayerInner({
     ],
   )
 
+  const currentTrackId = currentTrack?.id
   useEffect(() => {
-    setLiked(currentTrack ? isTrackLiked(currentTrack.id) : false)
-  }, [currentTrack])
+    const sync = () =>
+      setLiked(currentTrackId ? isTrackLiked(currentTrackId) : false)
+    sync()
+    // Curtidas feitas em Home/Artista/Perfil/sync remoto refletem no coração.
+    return subscribeLibraryUpdates(sync)
+  }, [currentTrackId])
 
   useEffect(() => {
     return subscribeAudioSettings(() => {
@@ -1054,7 +1060,7 @@ function MusicPlayerInner({
 
     const canTapLocalAudio = Boolean(localAudioUrl) && !isVideoMode
     let analyser: AnalyserNode | null = null
-    let bins: Uint8Array | null = null
+    let bins: Uint8Array<ArrayBuffer> | null = null
 
     if (canTapLocalAudio && hasAudioUserGesture()) {
       const audio = audioRef.current
@@ -1883,7 +1889,7 @@ function MusicPlayerInner({
   return (
     <footer
       ref={playerBarRef}
-      className="fixed inset-x-0 bottom-14 z-40 h-16 overflow-visible border-t border-white/10 bg-[#0B0F19]/95 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-6"
+      className="fixed inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-40 h-16 overflow-visible border-t border-white/10 bg-[#0B0F19]/95 px-3 backdrop-blur-xl md:bottom-0 md:h-20 md:px-6 md:max-lg:h-[calc(5rem+env(safe-area-inset-bottom))] md:max-lg:pb-[env(safe-area-inset-bottom)]"
     >
       {mediaElements}
 
@@ -1911,17 +1917,28 @@ function MusicPlayerInner({
       </div>
 
       {/* ——— Mobile layout ——— */}
-      <div className="relative z-10 flex h-full min-w-0 items-center justify-between gap-2 md:hidden">
+      <div className="relative z-10 flex h-full min-w-0 items-center justify-between gap-1.5 sm:gap-3 md:hidden">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          {coverUrl ? (
-            <img
-              src={coverUrl}
-              alt={title}
-              className="h-10 w-10 shrink-0 rounded-lg object-cover"
-            />
-          ) : (
-            <div className="h-10 w-10 shrink-0 rounded-lg bg-white/10" />
-          )}
+          <button
+            type="button"
+            onClick={() => setIsExpanded((prev) => !prev)}
+            disabled={!currentTrack}
+            aria-label={
+              isExpanded ? 'Recolher Now Playing' : 'Expandir Now Playing'
+            }
+            aria-expanded={isExpanded}
+            className="shrink-0 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-default"
+          >
+            {coverUrl ? (
+              <img
+                src={coverUrl}
+                alt={title}
+                className="h-10 w-10 shrink-0 rounded-lg object-cover"
+              />
+            ) : (
+              <div className="h-10 w-10 shrink-0 rounded-lg bg-white/10" />
+            )}
+          </button>
           <div className="min-w-0 flex-1 sm:max-w-[260px]">
             <p className="truncate text-sm font-medium text-[#F8FAFC]">{title}</p>
             <p className="truncate text-xs text-[#94A3B8]">
@@ -1932,7 +1949,24 @@ function MusicPlayerInner({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5 min-[380px]:gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
+          <button
+            type="button"
+            onClick={() => setIsExpanded((prev) => !prev)}
+            disabled={!currentTrack}
+            aria-label={
+              isExpanded ? 'Recolher Now Playing' : 'Expandir Now Playing'
+            }
+            aria-expanded={isExpanded}
+            className={`relative z-[90] shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+              isExpanded
+                ? 'rotate-180 text-cyan-400'
+                : 'text-[#94A3B8] hover:text-[#F8FAFC]'
+            }`}
+          >
+            <ChevronUp className="size-5" strokeWidth={ICON_STROKE} />
+          </button>
+
           <button
             type="button"
             title="Modo Vídeo"
@@ -1940,7 +1974,7 @@ function MusicPlayerInner({
             aria-pressed={isVideoMode}
             onClick={() => void toggleVideoMode()}
             disabled={!currentTrack}
-            className={`rounded-full p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`hidden shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:inline-flex ${
               isVideoMode
                 ? 'text-cyan-400 drop-shadow-[0_0_8px_rgba(34,211,238,0.7)]'
                 : 'text-[#94A3B8] hover:text-[#F8FAFC]'
@@ -1956,7 +1990,7 @@ function MusicPlayerInner({
             aria-pressed={isLyricsOpen}
             onClick={toggleLyrics}
             disabled={!currentTrack}
-            className={`rounded-full p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               isLyricsOpen
                 ? 'text-cyan-400'
                 : 'text-[#94A3B8] hover:text-[#F8FAFC]'
@@ -1973,7 +2007,7 @@ function MusicPlayerInner({
               aria-pressed={isExternalPipOpen}
               onClick={() => void toggleExternalPip()}
               disabled={!currentTrack}
-              className={`rounded-full p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`hidden shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:inline-flex ${
                 isExternalPipOpen
                   ? 'text-cyan-400 drop-shadow-[0_0_8px_rgba(34,211,238,0.7)]'
                   : 'text-[#94A3B8] hover:text-[#F8FAFC]'
@@ -1988,7 +2022,7 @@ function MusicPlayerInner({
             onClick={handleToggleLike}
             disabled={!currentTrack}
             aria-label={liked ? 'Remover dos favoritos' : 'Favoritar'}
-            className={`rounded-full p-2 transition-colors disabled:opacity-40 ${
+            className={`shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-colors disabled:opacity-40 ${
               liked ? 'text-cyan-400' : 'text-[#94A3B8] hover:text-[#F8FAFC]'
             }`}
           >
@@ -2028,11 +2062,17 @@ function MusicPlayerInner({
         <div className="relative flex min-w-0 flex-1 items-center gap-3">
           {isExpanded &&
             createPortal(
+              <>
+              <div
+                aria-hidden
+                onClick={() => setIsExpanded(false)}
+                className="fixed inset-0 z-[79] bg-black/40 backdrop-blur-[2px] md:hidden"
+              />
               <div
                 ref={trackInfoRef}
                 role="dialog"
                 aria-label="Detalhes da faixa"
-                className="fixed bottom-24 left-4 z-[80] w-[320px] max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-8rem)] overflow-x-hidden overflow-y-auto rounded-2xl border border-cyan-400/75 bg-[#0b1326]/95 p-4 backdrop-blur-2xl"
+                className="fixed inset-x-4 bottom-[calc(7.75rem+env(safe-area-inset-bottom))] z-[80] mx-auto w-auto max-w-[360px] max-h-[70dvh] overflow-x-hidden overflow-y-auto rounded-2xl border border-cyan-400/75 bg-[#0b1326]/95 p-4 backdrop-blur-2xl md:inset-x-auto md:bottom-24 md:left-4 md:mx-0 md:w-[320px] md:max-w-[calc(100vw-2rem)] md:max-h-[calc(100dvh-8rem)]"
                 style={{
                   boxShadow:
                     '0 0 30px rgba(0, 212, 255, calc(0.22 + var(--led-kick, 0) * 0.55)), inset 0 0 22px rgba(0, 180, 255, calc(0.12 + var(--led-volume, 0) * 0.30)), 0 20px 50px rgba(0, 0, 0, 0.75)',
@@ -2060,7 +2100,7 @@ function MusicPlayerInner({
                       <img
                         src={coverUrl}
                         alt={title}
-                        className="relative z-10 aspect-square w-full rounded-xl object-cover shadow-lg transition-transform duration-75"
+                        className="relative z-10 aspect-square w-full max-w-[min(100%,36dvh)] rounded-xl object-cover shadow-lg transition-transform duration-75 md:max-w-none"
                         style={{
                           transform:
                             'scale(calc(1 + var(--led-kick, 0) * 0.035))',
@@ -2068,7 +2108,7 @@ function MusicPlayerInner({
                       />
                     ) : (
                       <div
-                        className="relative z-10 flex aspect-square w-full items-center justify-center rounded-xl bg-white/10 text-sm text-[#94A3B8] shadow-lg transition-transform duration-75"
+                        className="relative z-10 flex aspect-square w-full max-w-[min(100%,36dvh)] items-center justify-center rounded-xl bg-white/10 text-sm text-[#94A3B8] shadow-lg transition-transform duration-75 md:max-w-none"
                         style={{
                           transform:
                             'scale(calc(1 + var(--led-kick, 0) * 0.035))',
@@ -2102,7 +2142,8 @@ function MusicPlayerInner({
                     </div>
                   </div>
                 </div>
-              </div>,
+              </div>
+              </>,
               document.body,
             )}
 
@@ -2562,7 +2603,7 @@ function MusicPlayerInner({
               style={{
                 background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${volumePercent}%, rgba(255,255,255,0.15) ${volumePercent}%, rgba(255,255,255,0.15) 100%)`,
               }}
-              className="h-1.5 w-28 cursor-pointer appearance-none rounded-full outline-none [&::-moz-range-thumb]:size-3 [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_8px_rgba(34,211,238,0.6)]"
+              className="h-1.5 w-28 cursor-pointer appearance-none rounded-full outline-none md:max-lg:hidden [&::-moz-range-thumb]:size-3 [&::-moz-range-thumb]:appearance-none [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_8px_rgba(34,211,238,0.6)]"
             />
           </div>
 

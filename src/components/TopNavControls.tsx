@@ -11,7 +11,7 @@ import {
   UserRound,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import {
   getUserProfile,
@@ -101,30 +101,45 @@ export function TopNavControls() {
   }
 
   return (
-    <header className="sticky top-0 z-50 flex min-w-0 items-center justify-between gap-2 bg-[#0B0F19]/80 px-3 py-3 backdrop-blur-md sm:px-4 md:px-8">
-      <div className="hidden shrink-0 items-center gap-2 sm:flex">
-        <button
-          type="button"
-          title="Voltar"
-          aria-label="Voltar"
-          onClick={handleBack}
-          className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/60 text-white shadow-lg backdrop-blur-md transition-all hover:border-cyan-400/50 hover:bg-black/85 hover:text-cyan-400"
+    <header className="sticky top-0 z-50 flex min-w-0 items-center justify-between gap-2 bg-[#0B0F19]/80 px-3 py-3 backdrop-blur-md max-lg:pt-[calc(0.75rem+env(safe-area-inset-top))] sm:px-4 md:px-8">
+      <div className="flex min-w-0 shrink-0 items-center gap-2">
+        <Link
+          to="/home"
+          aria-label="Azuri Music — Início"
+          className="flex shrink-0 items-center gap-1.5 md:hidden"
         >
-          <ChevronLeft className="h-5 w-5" strokeWidth={ICON_STROKE} />
-        </button>
+          <img
+            src="/logo.png"
+            alt=""
+            className="h-8 w-8 shrink-0 object-contain drop-shadow-[0_0_8px_rgba(0,229,255,0.55)]"
+          />
+          <span className="hidden bg-gradient-to-r from-white to-cyan-400 bg-clip-text text-sm font-bold tracking-tight text-transparent min-[400px]:inline">
+            Azuri
+          </span>
+        </Link>
 
-        <button
-          type="button"
-          title="Avançar"
-          aria-label="Avançar"
-          onClick={handleForward}
-          className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/5 bg-black/40 text-gray-300 backdrop-blur-md transition-all hover:bg-black/70 hover:text-white"
-        >
-          <ChevronRight className="h-5 w-5" strokeWidth={ICON_STROKE} />
-        </button>
+        <div className="hidden shrink-0 items-center gap-2 sm:flex">
+          <button
+            type="button"
+            title="Voltar"
+            aria-label="Voltar"
+            onClick={handleBack}
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/10 bg-black/60 text-white shadow-lg backdrop-blur-md transition-all hover:border-cyan-400/50 hover:bg-black/85 hover:text-cyan-400"
+          >
+            <ChevronLeft className="h-5 w-5" strokeWidth={ICON_STROKE} />
+          </button>
+
+          <button
+            type="button"
+            title="Avançar"
+            aria-label="Avançar"
+            onClick={handleForward}
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/5 bg-black/40 text-gray-300 backdrop-blur-md transition-all hover:bg-black/70 hover:text-white"
+          >
+            <ChevronRight className="h-5 w-5" strokeWidth={ICON_STROKE} />
+          </button>
+        </div>
       </div>
-
-      <div className="sm:hidden" aria-hidden />
 
       <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
         <button
@@ -132,7 +147,7 @@ export function TopNavControls() {
           aria-label="Upload"
           aria-current={isUploadActive ? 'page' : undefined}
           onClick={() => navigate('/studio/upload')}
-          className={`flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-300/40 bg-gradient-to-r from-[#00d4ff] to-[#0099ff] px-3 py-1.5 text-xs font-semibold text-[#041019] transition-all duration-200 hover:brightness-110 hover:shadow-[0_0_24px_rgba(0,212,255,0.55)] active:scale-95 sm:gap-2 sm:px-4 sm:py-2 sm:text-sm ${
+          className={`flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-300/40 bg-gradient-to-r from-[#00d4ff] to-[#0099ff] px-2.5 py-1.5 text-xs font-semibold text-[#041019] transition-all duration-200 hover:brightness-110 hover:shadow-[0_0_24px_rgba(0,212,255,0.55)] active:scale-95 sm:gap-2 sm:px-4 sm:py-2 sm:text-sm ${
             isUploadActive
               ? 'shadow-[0_0_26px_rgba(0,212,255,0.65)] ring-2 ring-cyan-300/60'
               : 'shadow-[0_0_18px_rgba(0,212,255,0.35)]'
@@ -142,7 +157,7 @@ export function TopNavControls() {
             className="h-4 w-4 shrink-0 text-[#041019]"
             strokeWidth={2.2}
           />
-          <span className="text-[#041019]">Upload</span>
+          <span className="hidden text-[#041019] min-[360px]:inline">Upload</span>
         </button>
 
         <div className="relative min-w-0" ref={menuRef}>
@@ -158,7 +173,7 @@ export function TopNavControls() {
             alt=""
             className="h-7 w-7 shrink-0 rounded-full bg-[#111827] object-cover ring-1 ring-cyan-400/60"
           />
-          <span className="min-w-0 max-w-[130px] truncate text-sm font-medium text-white sm:max-w-[200px]">
+          <span className="min-w-0 max-w-[115px] truncate text-sm font-medium text-white min-[390px]:max-w-[155px] sm:max-w-[160px] md:max-w-[200px]">
             {formatHandle(profile)}
           </span>
           <ChevronDown
@@ -172,7 +187,7 @@ export function TopNavControls() {
         {menuOpen && (
           <div
             role="menu"
-            className="absolute right-0 z-[60] mt-2 w-52 max-w-[calc(100vw-1.5rem)] rounded-xl border border-white/10 bg-[#111827]/95 py-1.5 shadow-2xl backdrop-blur-xl"
+            className="absolute right-0 z-[60] mt-2 w-52 max-w-[calc(100vw-1.5rem)] max-lg:max-h-[calc(100dvh-5rem)] max-lg:overflow-y-auto rounded-xl border border-white/10 bg-[#111827]/95 py-1.5 shadow-2xl backdrop-blur-xl"
           >
             <button
               type="button"

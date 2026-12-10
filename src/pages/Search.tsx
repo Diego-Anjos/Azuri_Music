@@ -10,7 +10,7 @@ import {
   type UserRelease,
   type UserTrack,
 } from '../services/creatorService'
-import { getPublicReleases } from '../services/releasesService'
+import { getPublicReleasesCached } from '../services/releasesService'
 import {
   getLikedTracks,
   getPlaylists,
@@ -18,7 +18,7 @@ import {
   type FollowingArtist,
   getFollowingArtists,
 } from '../services/libraryStorage'
-import { getListeningHistory } from '../services/recommendationService'
+import { getListeningEntries } from '../services/listeningHistoryService'
 import {
   EMPTY_CATALOG_RESULTS,
   mergeSearchResults,
@@ -50,25 +50,10 @@ type CommunityTrackResult = {
   release: UserRelease
 }
 
-const PUBLIC_RELEASES_TTL_MS = 1000 * 60 * 2
 const PUBLIC_RELEASES_LIMIT = 100
-let publicReleasesCache: { at: number; promise: Promise<UserRelease[]> } | null =
-  null
 
-/** getPublicReleases faz uma consulta por lançamento — reutiliza entre buscas. */
 function loadPublicReleases(): Promise<UserRelease[]> {
-  if (
-    publicReleasesCache &&
-    Date.now() - publicReleasesCache.at < PUBLIC_RELEASES_TTL_MS
-  ) {
-    return publicReleasesCache.promise
-  }
-  const promise = getPublicReleases(PUBLIC_RELEASES_LIMIT).catch((error) => {
-    publicReleasesCache = null
-    throw error
-  })
-  publicReleasesCache = { at: Date.now(), promise }
-  return promise
+  return getPublicReleasesCached(PUBLIC_RELEASES_LIMIT)
 }
 
 function normalizeSearchText(value: string): string {
@@ -183,13 +168,15 @@ function searchLocalCatalog(query: string): SpotifyCatalogSearchResult {
     pushTrack(liked)
   }
 
-  for (const entry of getListeningHistory()) {
+  for (const entry of getListeningEntries()) {
+    if (entry.audioUrl) continue
     pushTrack({
       id: entry.trackId,
-      name: entry.name,
-      artistName: entry.artistName,
-      artists: [{ id: entry.artistId, name: entry.artistName }],
-      albumCoverUrl: entry.albumCoverUrl,
+      name: entry.title,
+      artistName: entry.artist,
+      artists: entry.artists,
+      albumCoverUrl: entry.coverUrl,
+      duration_ms: entry.durationMs,
     })
   }
 
@@ -347,15 +334,9 @@ export function Search() {
         setIsLoading(true)
         setError(null)
 
+        // Sempre substitui: resultados da consulta anterior nunca ficam na tela
         const local = searchLocalCatalog(debouncedQuery)
-        // Mostra catálogo local imediatamente (mesmo sob rate limit)
-        if (
-          local.tracks.length > 0 ||
-          local.artists.length > 0 ||
-          local.playlists.length > 0
-        ) {
-          setResults(local)
-        }
+        setResults(local)
 
         const global = await searchGlobalCatalog(debouncedQuery, controller.signal)
         if (controller.signal.aborted) return
@@ -392,6 +373,7 @@ export function Search() {
     }
 
     let cancelled = false
+    setCommunityResults([])
     setIsCommunityLoading(true)
     searchCommunityReleases(debouncedQuery)
       .then((found) => {
@@ -419,7 +401,7 @@ export function Search() {
     communityResults.length > 0
 
   return (
-    <div className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-28">
+    <div className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <header className="px-3 pb-2 pt-2 sm:px-6 md:px-8 md:pt-4">
         <h2 className="mb-4 text-2xl font-bold text-[#F8FAFC] sm:text-3xl">Pesquisar</h2>
         <label className="relative block w-full max-w-xl">
@@ -440,7 +422,7 @@ export function Search() {
               }
             }}
             placeholder="O que você quer ouvir?"
-            className="relative w-full min-w-0 appearance-none rounded-full border border-white/10 bg-[#111827] py-3 pl-12 pr-4 text-sm text-[#F8FAFC] placeholder:text-[#94A3B8] outline-none transition-colors focus:border-[#00E5FF]/60 focus:ring-2 focus:ring-[#00E5FF]/30"
+            className="relative w-full min-w-0 appearance-none rounded-full border border-white/10 bg-[#111827] py-3 pl-12 pr-4 text-sm max-lg:text-base text-[#F8FAFC] placeholder:text-[#94A3B8] outline-none transition-colors focus:border-[#00E5FF]/60 focus:ring-2 focus:ring-[#00E5FF]/30"
           />
         </label>
       </header>
@@ -486,12 +468,12 @@ export function Search() {
             />
             <TracksSection
               tracks={results.tracks}
-              onPlay={(track) =>
-                playTrack(
-                  track,
-                  results.tracks.map((item) => toPlayerTrack(item)),
-                )
-              }
+              onPlay={(track) => {
+                const queue = withStudioAudio(results.tracks.map(toPlayerTrack))
+                const selected =
+                  queue.find((item) => item.id === track.id) ?? track
+                return playTrack(selected, queue)
+              }}
             />
             <PlaylistsSection playlists={results.playlists} />
           </>
@@ -503,6 +485,22 @@ export function Search() {
 
 const ARTIST_LINK_CLASS =
   'cursor-pointer text-sm text-gray-400 transition-colors hover:text-cyan-400 hover:underline'
+
+/** Faixas do Studio no catálogo local tocam pelo arquivo do Appwrite, não pelo resolver. */
+function withStudioAudio(queue: PlayerTrack[]): PlayerTrack[] {
+  const studio = new Map<string, PlayerTrack>()
+  try {
+    for (const release of getUserReleases()) {
+      for (const track of release.tracks) {
+        if (track.audioUrl) studio.set(track.id, userTrackToPlayerTrack(track, release))
+      }
+    }
+  } catch {
+    return queue
+  }
+  if (studio.size === 0) return queue
+  return queue.map((item) => studio.get(item.id) ?? item)
+}
 
 function toPlayerTrack(track: SpotifyTrack): PlayerTrack {
   return {
@@ -687,7 +685,7 @@ function ArtistsSection({ artists }: { artists: SpotifyArtist[] }) {
   return (
     <section>
       <h3 className="mb-4 text-xl font-bold text-[#F8FAFC]">Artistas</h3>
-      <div className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 md:gap-4 xl:grid-cols-5">
+      <div className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 md:gap-4 md:max-lg:grid-cols-3 xl:grid-cols-5">
         {artists.map((artist) => (
           <button
             key={artist.id}
@@ -732,7 +730,7 @@ function PlaylistsSection({ playlists }: { playlists: SpotifyPlaylist[] }) {
   return (
     <section>
       <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">Playlists</h3>
-      <div className="-mx-2 flex snap-x gap-3 overflow-x-auto px-2 py-3 sm:gap-4">
+      <div className="-mx-2 flex snap-x max-lg:snap-mandatory max-lg:scroll-px-2 gap-3 overflow-x-auto px-2 py-3 sm:gap-4">
         {playlists.map((playlist) => (
           <Link
             key={playlist.id}

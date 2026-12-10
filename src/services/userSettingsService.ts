@@ -17,9 +17,8 @@ import {
   APPWRITE_DATABASE_ID,
   USER_SETTINGS_TABLE_ID,
   ID,
-  Permission,
   Query,
-  Role,
+  ownerPermissions,
   tablesDB,
   type UserSettingsRow,
 } from '../lib/appwrite'
@@ -525,11 +524,7 @@ export async function saveUserSettings(
       }
     }
 
-    const permissions = [
-      Permission.read(Role.user(id)),
-      Permission.update(Role.user(id)),
-      Permission.delete(Role.user(id)),
-    ]
+    const permissions = ownerPermissions(id)
 
     const write = async (payload: Record<string, unknown>) => {
       const existing = await findRowByUserId(id)
@@ -539,6 +534,7 @@ export async function saveUserSettings(
           tableId: USER_SETTINGS_TABLE_ID,
           rowId: existing.$id,
           data: payload,
+          permissions,
         })
         return
       }

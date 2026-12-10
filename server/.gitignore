@@ -30,6 +30,8 @@ downloads/
 # Stream / yt-dlp / áudio temporário
 *.part
 *.ytdl
+*--Frag*
+*.frag
 *.tmp
 *.temp
 cookies.txt

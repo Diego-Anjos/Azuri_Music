@@ -1,7 +1,8 @@
+import { STREAM_API_URL } from '../lib/apiConfig'
 import { getAudioSettings } from './audioSettingsService'
 
-const RESOLVE_URL = 'http://localhost:3001/api/stream/resolve'
-const STREAM_BASE = 'http://localhost:3001/api/stream'
+const RESOLVE_URL = `${STREAM_API_URL}/api/stream/resolve`
+const STREAM_BASE = `${STREAM_API_URL}/api/stream`
 const AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
 const LEGACY_YT_CACHE_PREFIX_V2 = 'azuri_yt_cache_v2_'
 const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7
@@ -234,36 +235,6 @@ function cacheKey(track: YoutubeResolveTrack): string {
   return `${AUDIO_CACHE_PREFIX}${encodeURIComponent(
     `${artist}::${title}::${duration}`.toLowerCase(),
   )}`
-}
-
-function readCache(track: YoutubeResolveTrack): string | null {
-  clearLegacyYoutubeCaches()
-  if (typeof localStorage === 'undefined') return null
-  try {
-    const raw = localStorage.getItem(cacheKey(track))
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as CacheEntry
-    if (!parsed?.videoId) return null
-    if (parsed.mode && parsed.mode !== 'audio') {
-      localStorage.removeItem(cacheKey(track))
-      return null
-    }
-    if (Date.now() - (parsed.at || 0) > AUDIO_CACHE_TTL_MS) {
-      localStorage.removeItem(cacheKey(track))
-      return null
-    }
-    const expectedSec =
-      track.duration_ms && track.duration_ms > 0
-        ? track.duration_ms / 1000
-        : 0
-    if (!durationWithinTolerance(expectedSec, parsed.duration)) {
-      localStorage.removeItem(cacheKey(track))
-      return null
-    }
-    return parsed.videoId
-  } catch {
-    return null
-  }
 }
 
 function writeCache(

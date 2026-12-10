@@ -1,4 +1,5 @@
-import { Check, Headphones, ListMusic, Mic2, Minus, Sparkles, UploadCloud, type LucideIcon } from 'lucide-react'
+import { Check, Headphones, ListMusic, Mic2, Minus, UploadCloud, type LucideIcon } from 'lucide-react'
+import { SpinningDisc } from '../SpinningDisc'
 
 const VISITOR_ITEMS: { label: string; included: boolean }[] = [
   { label: 'Prévias de 30s de todo o catálogo', included: true },
@@ -74,7 +75,7 @@ export function GuestPlanComparison({ onSignup }: { onSignup: () => void }) {
               Conta Gratuita Azuri Music
             </p>
             <span className="inline-flex items-center gap-1 rounded-full bg-[#00E5FF] px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-[#0B0F19]">
-              <Sparkles className="h-3 w-3" strokeWidth={2.5} />
+              <SpinningDisc className="h-3 w-3 shrink-0" />
               Recomendado
             </span>
           </div>

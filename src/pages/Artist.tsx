@@ -376,7 +376,7 @@ export function Artist() {
   const atmosphereUrl = avatarUrl || bannerSrc
 
   return (
-    <div className="relative w-full min-w-0 overflow-hidden bg-gradient-to-b from-[#080f16] via-[#0B0F19] to-[#0d1d28] pb-36 md:pb-28">
+    <div className="relative w-full min-w-0 overflow-hidden bg-gradient-to-b from-[#080f16] via-[#0B0F19] to-[#0d1d28] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       {artist.isFallback && (
         <div
           role="status"
@@ -488,7 +488,7 @@ export function Artist() {
               {artist.name}
             </h1>
 
-            <div className="flex items-center justify-center gap-4 sm:justify-start">
+            <div className="flex flex-wrap items-center justify-center gap-4 sm:justify-start">
               <button
                 type="button"
                 onClick={handlePlayAll}
@@ -676,7 +676,7 @@ export function Artist() {
               Discografia
             </h2>
             {artist.albums?.length > 0 ? (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-6 md:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-6 md:grid-cols-4 md:max-lg:grid-cols-3 md:max-lg:gap-4">
                 {artist.albums.map((album) => (
                   <div
                     key={album.id}
@@ -828,7 +828,7 @@ export function Artist() {
               </h3>
 
               {artist.albums?.length > 0 ? (
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-2 gap-4 sm:max-lg:grid-cols-3">
                   {artist.albums.slice(0, 4).map((album) => (
                     <div
                       key={album.id}

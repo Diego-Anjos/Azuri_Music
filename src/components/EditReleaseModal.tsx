@@ -216,7 +216,7 @@ export function EditReleaseModal({
         aria-modal="true"
         aria-labelledby={titleId}
         onClick={(event) => event.stopPropagation()}
-        className="relative flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
+        className="relative flex max-h-[90dvh] w-[calc(100vw-2rem)] max-lg:max-h-[88dvh] max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
       >
         <div className="flex shrink-0 items-start justify-between gap-3 px-4 pt-5 pb-3 sm:px-6">
           <div className="flex min-w-0 items-start gap-3">

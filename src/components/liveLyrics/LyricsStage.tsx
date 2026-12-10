@@ -8,7 +8,6 @@ import {
   Play,
   RotateCcw,
   SearchX,
-  Sparkles,
 } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { formatPreviewTime, type GuestPreview } from '../../hooks/useGuestPreview'
@@ -21,6 +20,7 @@ import {
 } from '../../services/liveLyricsService'
 import { showToast } from '../../store/useToastStore'
 import { CoverImage } from '../CoverImage'
+import { SpinningDisc } from '../SpinningDisc'
 import { LyricsAvailabilityBadge } from './LyricsResultRow'
 
 const FONT_STEPS = [
@@ -42,9 +42,18 @@ type LyricsStageProps = {
   preview: GuestPreview
   onSignup: () => void
   onSearchAgain: () => void
+  /** Usuário logado: sem trava de 30s nem convite de cadastro. */
+  fullAccess?: boolean
 }
 
-export function LyricsStage({ track, lyrics, preview, onSignup, onSearchAgain }: LyricsStageProps) {
+export function LyricsStage({
+  track,
+  lyrics,
+  preview,
+  onSignup,
+  onSearchAgain,
+  fullAccess = false,
+}: LyricsStageProps) {
   return (
     <section
       aria-label="Palco de letras"
@@ -55,7 +64,13 @@ export function LyricsStage({ track, lyrics, preview, onSignup, onSearchAgain }:
       {!track ? (
         <StageIdle />
       ) : lyrics.status === 'ready' ? (
-        <StageLyrics track={track} data={lyrics.data} preview={preview} onSignup={onSignup} />
+        <StageLyrics
+          track={track}
+          data={lyrics.data}
+          preview={preview}
+          onSignup={onSignup}
+          fullAccess={fullAccess}
+        />
       ) : (
         <>
           <StageHeader track={track} />
@@ -67,7 +82,7 @@ export function LyricsStage({ track, lyrics, preview, onSignup, onSearchAgain }:
         </>
       )}
 
-      <StageConversionCard onSignup={onSignup} />
+      {!fullAccess && <StageConversionCard onSignup={onSignup} />}
     </section>
   )
 }
@@ -101,11 +116,13 @@ function StageLyrics({
   data,
   preview,
   onSignup,
+  fullAccess,
 }: {
   track: LiveLyricsTrack
   data: LiveLyricsData
   preview: GuestPreview
   onSignup: () => void
+  fullAccess: boolean
 }) {
   const [fontStep, setFontStep] = useState(DEFAULT_FONT_STEP)
   const [selectedIndex, setSelectedIndex] = useState(-1)
@@ -224,6 +241,7 @@ function StageLyrics({
         {data.isSynced && (
           <PreviewButton
             status={previewStatus}
+            fullAccess={fullAccess}
             onClick={() => preview.playTrack(track)}
           />
         )}
@@ -266,7 +284,7 @@ function StageLyrics({
 
       <div
         ref={scrollRef}
-        className="no-scrollbar relative max-h-[60vh] min-w-0 overflow-y-auto overscroll-contain px-4 py-6 sm:max-h-[560px] sm:px-8 sm:py-8"
+        className="no-scrollbar relative max-h-[60dvh] min-w-0 overflow-y-auto overscroll-contain px-4 py-6 sm:max-h-[560px] sm:px-8 sm:py-8"
       >
         <div className={`flex min-w-0 flex-col ${data.isSynced ? 'gap-1' : 'gap-1.5'} ${FONT_STEPS[fontStep]}`}>
           {data.isSynced
@@ -308,25 +326,30 @@ function StageLyrics({
 
 function PreviewButton({
   status,
+  fullAccess,
   onClick,
 }: {
   status: GuestPreview['status']
+  fullAccess: boolean
   onClick: () => void
 }) {
   const playing = status === 'playing'
   const loading = status === 'loading'
   const restart = status === 'limit' || status === 'finished'
+  const noun = fullAccess ? 'música' : 'prévia'
   const label = loading
-    ? 'Carregando prévia…'
+    ? `Carregando ${noun}…`
     : playing
-      ? 'Pausar prévia'
+      ? `Pausar ${noun}`
       : status === 'paused'
-        ? 'Continuar prévia'
+        ? `Continuar ${noun}`
         : restart
           ? 'Ouvir de novo'
           : status === 'error'
-            ? 'Tentar prévia de novo'
-            : 'Ouvir prévia 30s com sync'
+            ? 'Tentar de novo'
+            : fullAccess
+              ? 'Ouvir com sync'
+              : 'Ouvir prévia 30s com sync'
 
   return (
     <button
@@ -411,7 +434,7 @@ function StageConversionCard({ onSignup }: { onSignup: () => void }) {
       <div className="flex min-w-0 flex-col gap-3 rounded-2xl border border-white/5 bg-white/[0.02] p-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-start gap-3">
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-400/25 bg-cyan-400/10 text-[#00E5FF]">
-            <Sparkles className="h-4 w-4" strokeWidth={1.75} />
+            <SpinningDisc className="h-4 w-4 shrink-0" />
           </span>
           <p className="min-w-0 text-xs leading-relaxed text-[#94A3B8] sm:text-sm">
             <span className="font-semibold text-[#F8FAFC]">Crie sua conta gratuita</span> para ouvir músicas

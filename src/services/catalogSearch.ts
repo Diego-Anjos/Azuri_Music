@@ -6,8 +6,9 @@ import {
   type SpotifyPlaylist,
   type SpotifyTrack,
 } from './spotify'
+import { STREAM_API_URL } from '../lib/apiConfig'
 
-const BACKEND_SEARCH_URL = 'http://localhost:3001/api/search'
+const BACKEND_SEARCH_URL = `${STREAM_API_URL}/api/search`
 
 export const EMPTY_CATALOG_RESULTS: SpotifyCatalogSearchResult = {
   tracks: [],

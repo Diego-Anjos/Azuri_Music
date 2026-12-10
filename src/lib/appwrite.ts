@@ -8,6 +8,24 @@ import {
   Storage,
   TablesDB,
 } from 'appwrite'
+import { isRateLimitError, RATE_LIMIT_MESSAGE } from '../utils/authSecurity'
+
+/**
+ * Permissões de linha do dono (read/update/delete). `publicRead` adiciona
+ * Role.any() só para leitura — usado apenas em lançamentos públicos da vitrine.
+ */
+export function ownerPermissions(
+  userId: string,
+  options?: { publicRead?: boolean },
+): string[] {
+  const permissions = [
+    Permission.read(Role.user(userId)),
+    Permission.update(Role.user(userId)),
+    Permission.delete(Role.user(userId)),
+  ]
+  if (options?.publicRead) permissions.push(Permission.read(Role.any()))
+  return permissions
+}
 
 function envOr(value: unknown, fallback: string): string {
   const trimmed = typeof value === 'string' ? value.trim() : ''
@@ -443,6 +461,8 @@ export function getAppwriteErrorMessage(
     raw = error.message.trim()
   }
 
+  if (isRateLimitError(error)) return RATE_LIMIT_MESSAGE
+
   if (!raw) return fallback
 
   const lower = raw.toLowerCase()
@@ -494,7 +514,7 @@ export function getAppwriteErrorMessage(
     return 'Não foi possível conectar ao servidor do Azuri Music'
   }
   if (/rate limit|too many requests|429/.test(lower)) {
-    return 'Muitas tentativas. Aguarde um momento e tente novamente'
+    return RATE_LIMIT_MESSAGE
   }
   // Nunca expor nomes de provedores ou detalhes técnicos ao usuário.
   if (

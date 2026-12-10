@@ -4,9 +4,7 @@ import {
   getAudioSettings,
   isStreamProxyUrl,
 } from '../services/audioSettingsService'
-import { noteSessionArtistPlay } from '../services/artistAffinity'
 import { pushRecentPlay } from '../services/libraryStorage'
-import { recordListeningPlay } from '../services/listeningHistory'
 import {
   persistPlaybackForCurrentUser,
   flushUserLastPlayedSave,
@@ -14,7 +12,6 @@ import {
   savePlayerPreferences,
   type PlayerPreferences,
 } from '../services/playbackStateService'
-import { recordTrackPlay } from '../services/recommendationService'
 import { searchTracksByQuery } from '../services/spotify'
 import {
   resolveAudioStream,
@@ -156,6 +153,50 @@ function popFromPlayHistory(): PlayerTrack | undefined {
   const track = playHistory.pop()
   persistPlayHistory(playHistory)
   return track
+}
+
+/**
+ * Contexto completo (playlist/álbum/prateleira) da última seleção manual.
+ * A fila é fatiada a cada avanço, então o "repetir tudo" recomeça daqui.
+ */
+let repeatContext: PlayerTrack[] = []
+
+/** Logout: o "anterior" e o contexto de repetição não podem vazar para a próxima conta. */
+export function clearPlaybackHistory() {
+  playHistory = []
+  repeatContext = []
+  suppressHistoryPush = false
+  lastPrevClickAt = 0
+  try {
+    sessionStorage.removeItem(PLAY_HISTORY_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+/** Recém-tocadas (UI imediata) + última faixa; histórico de escuta só após 15s reais. */
+function notePlaybackStart(track: PlayerTrack) {
+  queueMicrotask(() => {
+    try {
+      pushRecentPlay({
+        kind: 'track',
+        id: track.id,
+        name: track.name,
+        imageUrl: track.album?.images?.[0]?.url ?? '',
+        artists: track.artists,
+        album: track.album,
+        duration_ms: track.duration_ms,
+        audioUrl: track.audioUrl,
+      })
+    } catch {
+      // ignore storage failures
+    }
+    try {
+      persistPlaybackForCurrentUser(track, 0)
+    } catch {
+      // ignore last-played persistence failures
+    }
+  })
 }
 
 interface PlayerState {
@@ -862,9 +903,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       lastStreamSource: null,
     }
 
+    // Voltar ("anterior") dentro do mesmo contexto não redefine o "repetir tudo"
+    const keepRepeatContext =
+      skipHistory && repeatContext.some((item) => item.id === track.id)
     if (newQueue) {
       const index = newQueue.findIndex((item) => item.id === track.id)
-      nextState.queue = index >= 0 ? newQueue.slice(index) : newQueue
+      // Faixa fora do contexto informado entra no topo para o "próxima" funcionar
+      const context = index >= 0 ? newQueue : [track, ...newQueue]
+      nextState.queue = index >= 0 ? newQueue.slice(index) : context
+      if (isManual && !keepRepeatContext) repeatContext = context
+    } else if (isManual && !keepRepeatContext) {
+      repeatContext = [track]
     }
 
     set(nextState)
@@ -872,53 +921,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // Stream primeiro — histórico/Appwrite nunca bloqueiam audio.play()
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(track, requestId)
-
-    // Fire-and-forget: localStorage + Appwrite em microtask (não atrasa o play)
-    queueMicrotask(() => {
-      try {
-        pushRecentPlay({
-          kind: 'track',
-          id: track.id,
-          name: track.name,
-          imageUrl: track.album?.images?.[0]?.url ?? '',
-          artists: track.artists,
-          album: track.album,
-          duration_ms: track.duration_ms,
-        })
-      } catch {
-        // ignore storage failures
-      }
-
-      try {
-        recordTrackPlay(track)
-      } catch {
-        // ignore recommendation history failures
-      }
-
-      try {
-        const artistNames =
-          track.artists?.map((a) => a.name).filter(Boolean).join(', ') || ''
-        recordListeningPlay({
-          id: track.id,
-          type: 'track',
-          title: track.name,
-          subtitle: artistNames,
-          coverUrl: track.album?.images?.[0]?.url ?? '',
-          artists: track.artists,
-          album: track.album,
-          duration_ms: track.duration_ms,
-        })
-        noteSessionArtistPlay(artistNames)
-      } catch {
-        // ignore per-user listening history failures
-      }
-
-      try {
-        persistPlaybackForCurrentUser(track, 0)
-      } catch {
-        // ignore last-played persistence failures
-      }
-    })
+    if (isPlayRequestCurrent(requestId)) notePlaybackStart(track)
   },
   restoreLastPlayed: async (track, progressSeconds = 0) => {
     const state = get()
@@ -1014,7 +1017,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   startTrackStation: async (track) => {
     const seedArtist = track.artists?.[0]?.name?.trim()
     const query = seedArtist || track.name
-    const related = await searchTracksByQuery(query, 16)
+    const requestIdAtStart = get().playRequestId
+    const related = await searchTracksByQuery(query, 16).catch(() => [])
+    // Outra faixa foi escolhida enquanto a busca rodava — não atropela
+    if (get().playRequestId !== requestIdAtStart) return
 
     const relatedPlayerTracks = related
       .filter((item) => item.id !== track.id)
@@ -1185,16 +1191,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
     }
 
+    // Faixa atual fora da fila (tocada avulsa): segue para o início da fila restante
     const nextTrack =
-      currentIndex >= 0 && currentIndex < queue.length - 1
-        ? queue[currentIndex + 1]
-        : undefined
+      currentIndex >= 0
+        ? currentIndex < queue.length - 1
+          ? queue[currentIndex + 1]
+          : undefined
+        : queue.find((item) => item.id !== currentTrack.id)
 
     if (!nextTrack) {
-      if (repeatMode === 'all' && queue.length > 0) {
+      if (repeatMode === 'all') {
+        const context = repeatContext.length > 0 ? repeatContext : queue
         pushToPlayHistory(currentTrack)
         suppressHistoryPush = true
-        await get().playTrack(queue[0], queue, { manualSelection: false })
+        await get().playTrack(context[0], context, { manualSelection: false })
         return
       }
 
@@ -1202,8 +1212,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (autoplaySimilar) {
         const seedArtist = currentTrack.artists?.[0]?.name?.trim()
         const query = seedArtist || currentTrack.name
+        const requestIdAtStart = get().playRequestId
         try {
           const related = await searchTracksByQuery(query, 16)
+          // Usuário escolheu outra faixa durante a busca
+          if (get().playRequestId !== requestIdAtStart) return
           const relatedPlayerTracks = related
             .filter((item) => item.id !== currentTrack.id)
             .slice(0, 15)
@@ -1248,7 +1261,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       videoAlternatives: [],
       videoChannel: null,
       playRequestId: requestId,
-      queue: queue.slice(currentIndex + 1),
+      queue: queue.slice(Math.max(0, queue.indexOf(nextTrack))),
       // Avanço automático da fila — permite auto-skip em falhas seguintes
       manualSelection: false,
       streamRecoveryAttempted: false,
@@ -1263,36 +1276,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       void get().resolveCurrentVideo()
     }
 
-    queueMicrotask(() => {
-      try {
-        pushRecentPlay({
-          kind: 'track',
-          id: nextTrack.id,
-          name: nextTrack.name,
-          imageUrl: nextTrack.album?.images?.[0]?.url ?? '',
-          artists: nextTrack.artists,
-          album: nextTrack.album,
-          duration_ms: nextTrack.duration_ms,
-        })
-        recordTrackPlay(nextTrack)
-        const artistNames =
-          nextTrack.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
-          ''
-        recordListeningPlay({
-          id: nextTrack.id,
-          type: 'track',
-          title: nextTrack.name,
-          subtitle: artistNames,
-          coverUrl: nextTrack.album?.images?.[0]?.url ?? '',
-          artists: nextTrack.artists,
-          album: nextTrack.album,
-          duration_ms: nextTrack.duration_ms,
-        })
-        noteSessionArtistPlay(artistNames)
-      } catch {
-        // ignore storage failures
-      }
-    })
+    if (isPlayRequestCurrent(requestId)) notePlaybackStart(nextTrack)
   },
 }))
 

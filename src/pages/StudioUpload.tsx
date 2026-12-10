@@ -307,7 +307,7 @@ export function StudioUpload() {
   }
 
   return (
-    <div className="relative min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#0B0F19] pb-36 md:pb-28">
+    <div className="relative min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <div className="pointer-events-none absolute inset-x-0 top-0 h-56 bg-gradient-to-b from-cyan-500/10 via-transparent to-transparent" />
 
       <div className="relative mx-auto min-w-0 max-w-6xl space-y-6 px-4 py-6 md:px-8">
@@ -699,7 +699,7 @@ function TrackEditor({
             type="button"
             onClick={onRemove}
             aria-label={`Remover faixa ${index + 1}`}
-            className="shrink-0 rounded-full p-1.5 text-[#94A3B8] transition-colors hover:bg-white/5 hover:text-red-300"
+            className="shrink-0 rounded-full p-1.5 text-[#94A3B8] transition-colors max-lg:p-2.5 hover:bg-white/5 hover:text-red-300"
           >
             <Trash2 className="h-4 w-4" strokeWidth={ICON_STROKE} />
           </button>
@@ -774,7 +774,7 @@ function TrackEditor({
         <button
           type="button"
           onClick={() => onChange({ lyricsOpen: !track.lyricsOpen })}
-          className="inline-flex items-center gap-1.5 self-start text-xs font-semibold text-[#94A3B8] transition-colors hover:text-cyan-300"
+          className="inline-flex items-center gap-1.5 self-start text-xs font-semibold text-[#94A3B8] transition-colors max-lg:min-h-[44px] hover:text-cyan-300"
         >
           {track.lyricsOpen ? (
             <ChevronUp className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />

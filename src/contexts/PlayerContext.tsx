@@ -64,6 +64,7 @@ import {
   appendListeningSeconds,
   flushListeningSecondsBuffer,
 } from '../services/listeningStats'
+import { noteListeningTick } from '../services/listeningHistoryService'
 
 /** Aplica volume/mute no <audio> imediatamente (antes do play). */
 function applyAudioPreferences(
@@ -473,6 +474,18 @@ export function PlayerProvider({
       flushListeningSecondsBuffer()
     }
   }, [isPlaying, currentTrack?.id])
+
+  // Escuta qualificada (≥15s) e bônus de conclusão (≥70%) para o motor da Home
+  const playingTrackId = currentTrack?.id
+  useEffect(() => {
+    if (!isPlaying || !playingTrackId) return
+    const intervalId = window.setInterval(() => {
+      const s = usePlayerStore.getState()
+      if (!s.isPlaying || s.currentTrack?.id !== playingTrackId) return
+      noteListeningTick(s.currentTrack, s.playRequestId, 1, s.duration)
+    }, 1000)
+    return () => window.clearInterval(intervalId)
+  }, [isPlaying, playingTrackId])
 
   // user_last_played — snapshot a cada 10s durante reprodução (debounce no service)
   useEffect(() => {

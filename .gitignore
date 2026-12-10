@@ -17,6 +17,9 @@ server/dist/
 
 # --- Segredos e Variáveis de Ambiente ---
 .env
+.env.local
+.env.*.local
+.env.production
 .env.*
 !.env.example
 !server/.env.example
@@ -29,6 +32,8 @@ server/.env.*
 # --- Artefatos de Stream / yt-dlp / Áudio Temporário ---
 *.part
 *.ytdl
+*--Frag*
+*.frag
 *.tmp
 *.temp
 cookies.txt
@@ -76,3 +81,7 @@ uploads/
 !uploads/.gitkeep
 tmp/
 !tmp/.gitkeep
+temp/
+cache/
+!server/cache/
+!server/cache/.gitkeep

@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -32,8 +33,12 @@ import {
 import { resolveBannerUrlForNewProfile } from '../services/profileService'
 import { syncFollowedArtistsFromRemote } from '../services/followedArtistsService'
 import { syncLikedTracksFromRemote } from '../services/likedTracksService'
-import { syncListeningHistoryFromRemote } from '../services/listeningHistory'
 import {
+  LISTENING_HISTORY_KEY_PREFIX,
+  syncListeningHistoryFromRemote,
+} from '../services/listeningHistory'
+import {
+  LAST_PLAYED_STORAGE_PREFIX,
   getUserLastPlayed,
   getUserLastPlayedLocal,
   lastPlayedHasPlayerControls,
@@ -43,7 +48,27 @@ import {
   savePlayerPreferences,
   type UserLastPlayedState,
 } from '../services/playbackStateService'
-import { loadUserSettings } from '../services/userSettingsService'
+import {
+  USER_SETTINGS_GLOBAL_KEY,
+  USER_SETTINGS_STORAGE_PREFIX,
+  loadUserSettings,
+} from '../services/userSettingsService'
+import { resetAudioSettings } from '../services/audioSettingsService'
+import { clearUserReleasesMirror } from '../services/creatorService'
+import {
+  LIKED_TRACKS_KEY_PREFIX,
+  RECENT_PLAYS_KEY,
+  RECENT_PLAYS_KEY_PREFIX,
+  notifyLibraryAccountChanged,
+} from '../services/libraryStorage'
+import { invalidateFollowedArtistsNewReleasesCache } from '../services/spotify'
+import {
+  getPasswordError,
+  normalizeEmail,
+  safeInternalPath,
+} from '../utils/authSecurity'
+import { resetListeningSession } from '../services/listeningHistoryService'
+import { clearHomeRecommendationsCache } from '../services/recommendationService'
 import {
   accountIntentToType,
   applyRemoteProfile,
@@ -57,6 +82,7 @@ import {
 } from '../services/userProfileService'
 import {
   applyPlayerPreferencesToStore,
+  clearPlaybackHistory,
   usePlayerStore,
 } from '../store/usePlayerStore'
 
@@ -90,13 +116,56 @@ export function AuthNavigateBinder() {
 }
 
 function navigateAuth(to: string, options?: { replace?: boolean }) {
+  const target = safeInternalPath(to, '/')
   if (authNavigate) {
-    authNavigate(to, options)
+    authNavigate(target, options)
     return
   }
   if (typeof window !== 'undefined') {
-    window.location.assign(to)
+    window.location.assign(target)
   }
+}
+
+/** Remove do localStorage os espelhos privados que o Appwrite reidrata no próximo login. */
+function clearPrivateUserStorage(userId: string | null | undefined) {
+  const id = userId?.trim()
+  const keys = ['azuri_listening_history', RECENT_PLAYS_KEY]
+  if (id) {
+    keys.push(
+      `${LISTENING_HISTORY_KEY_PREFIX}${id}`,
+      `${LIKED_TRACKS_KEY_PREFIX}${id}`,
+      `${RECENT_PLAYS_KEY_PREFIX}${id}`,
+      `${LAST_PLAYED_STORAGE_PREFIX}${id}`,
+      `${USER_SETTINGS_STORAGE_PREFIX}${id}`,
+    )
+  }
+  for (const key of keys) {
+    try {
+      localStorage.removeItem(key)
+    } catch {
+      // private mode / quota
+    }
+  }
+  invalidateFollowedArtistsNewReleasesCache()
+}
+
+/**
+ * Zera tudo que é da conta anterior e vive fora do React: "anterior" do player,
+ * sessão de escuta, caches da Home, espelho de lançamentos e EQ/qualidade.
+ * Preferências de volume/mute (azuri_player_prefs_global) são preservadas.
+ */
+function resetUserScopedState() {
+  clearPlaybackHistory()
+  resetListeningSession()
+  clearHomeRecommendationsCache()
+  clearUserReleasesMirror()
+  try {
+    localStorage.removeItem(USER_SETTINGS_GLOBAL_KEY)
+  } catch {
+    // ignore
+  }
+  resetAudioSettings()
+  notifyLibraryAccountChanged()
 }
 
 function quietSync(task: Promise<unknown> | void) {
@@ -164,7 +233,12 @@ type AuthContextValue = {
   isLoading: boolean
   /** Alias explícito do boot de autenticação (= isInitializing). */
   isLoadingAuth: boolean
-  login: (email: string, password: string) => Promise<void>
+  /** `redirectTo` só é aceito se for um caminho interno (anti open-redirect). */
+  login: (
+    email: string,
+    password: string,
+    options?: { redirectTo?: string },
+  ) => Promise<void>
   logout: () => Promise<void>
   /** Exclui dados + conta Appwrite, limpa sessão local e redireciona. */
   deleteAccount: () => Promise<void>
@@ -368,6 +442,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setHasRemoteProfile(true)
         setProfile(fallback)
         restorePlayerPreferencesForUser(current.$id, current.prefs)
+        quietSync(syncListeningHistoryFromRemote(current.$id))
+        quietSync(syncLikedTracksFromRemote(current.$id))
+        quietSync(syncFollowedArtistsFromRemote(current.$id))
         quietSync(loadUserSettings(current.$id))
         restoreLastPlayedForUser(current.$id)
         return
@@ -434,66 +511,99 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [hydrateFromSession])
 
-  const login = useCallback(async (email: string, password: string) => {
-    const normalizedEmail = email.trim().toLowerCase()
+  /** Um login/cadastro/logout por vez — evita sessões duplicadas por clique duplo. */
+  const authActionRef = useRef<Promise<void> | null>(null)
 
-    // Não toca isInitializing — o AuthModal usa isSubmitting local.
-    // Encerra sessão residual antes de criar a nova.
-    await clearCurrentSessionQuietly()
+  const runExclusiveAuthAction = useCallback(
+    (action: () => Promise<void>): Promise<void> => {
+      if (authActionRef.current) return authActionRef.current
+      const run = action().finally(() => {
+        if (authActionRef.current === run) authActionRef.current = null
+      })
+      authActionRef.current = run
+      return run
+    },
+    [],
+  )
 
-    await account.createEmailPasswordSession(normalizedEmail, password)
+  const login = useCallback(
+    (email: string, password: string, options?: { redirectTo?: string }) =>
+      runExclusiveAuthAction(async () => {
+        const normalizedEmail = normalizeEmail(email)
+        if (!normalizedEmail) throw new Error('Informe seu e-mail')
+        const passwordError = getPasswordError(password)
+        if (passwordError) throw new Error(passwordError)
 
-    const current = await account.get()
-    const row = await findProfileByUserId(current.$id)
+        // Não toca isInitializing — o AuthModal usa isSubmitting local.
+        // Encerra sessão residual antes de criar a nova.
+        await clearCurrentSessionQuietly()
+        resetUserScopedState()
 
-    if (!row) {
-      await clearCurrentSessionQuietly()
-      setUser(null)
-      setHasRemoteProfile(false)
-      setProfile(clearAuthenticatedSession())
-      throw new Error(PROFILE_MISSING_ERROR)
-    }
+        await account.createEmailPasswordSession(normalizedEmail, password)
 
-    setUser(current)
-    setHasRemoteProfile(true)
-    setProfile(mapRowToLocal(row, current.email))
-    restorePlayerPreferencesForUser(current.$id, current.prefs)
-    quietSync(syncListeningHistoryFromRemote(current.$id))
-    quietSync(syncLikedTracksFromRemote(current.$id))
-    quietSync(syncFollowedArtistsFromRemote(current.$id))
-    quietSync(loadUserSettings(current.$id))
-    restoreLastPlayedForUser(current.$id)
-    setAuthModalOpen(false)
-    navigateAuth('/home', { replace: true })
-  }, [])
+        const current = await account.get()
+        const row = await findProfileByUserId(current.$id)
 
-  const logout = useCallback(async () => {
-    setIsSigningOut(true)
-    setAuthModalOpen(false)
+        if (!row) {
+          await clearCurrentSessionQuietly()
+          setUser(null)
+          setHasRemoteProfile(false)
+          setProfile(clearAuthenticatedSession())
+          throw new Error(PROFILE_MISSING_ERROR)
+        }
 
-    // Preserva azuri_player_prefs_global (nunca localStorage.clear()).
-    const state = usePlayerStore.getState()
-    savePlayerPreferences({
-      volume: state.volume,
-      isMuted: state.isMuted,
-      shuffle: state.shuffle,
-      repeat: state.repeatMode,
-    })
+        setUser(current)
+        setHasRemoteProfile(true)
+        setProfile(mapRowToLocal(row, current.email))
+        restorePlayerPreferencesForUser(current.$id, current.prefs)
+        quietSync(syncListeningHistoryFromRemote(current.$id))
+        quietSync(syncLikedTracksFromRemote(current.$id))
+        quietSync(syncFollowedArtistsFromRemote(current.$id))
+        quietSync(loadUserSettings(current.$id))
+        restoreLastPlayedForUser(current.$id)
+        setAuthModalOpen(false)
+        navigateAuth(safeInternalPath(options?.redirectTo, '/home'), {
+          replace: true,
+        })
+      }),
+    [runExclusiveAuthAction],
+  )
 
-    try {
-      await account.deleteSession('current')
-    } catch (error) {
-      console.warn('[Azuri] account.deleteSession falhou:', error)
-    }
+  const logout = useCallback(
+    () =>
+      runExclusiveAuthAction(async () => {
+        const leavingUserId = user?.$id || getUserProfile().userId || null
+        setIsSigningOut(true)
+        setAuthModalOpen(false)
 
-    setAuthModalOpen(false)
-    setUser(null)
-    setHasRemoteProfile(false)
-    // clearAuthenticatedSession só reescreve o perfil guest — não apaga prefs do player.
-    setProfile(clearAuthenticatedSession())
-    usePlayerStore.getState().stopPlayback()
-    navigateAuth('/', { replace: true })
-  }, [])
+        // Preserva azuri_player_prefs_global (nunca localStorage.clear()).
+        const state = usePlayerStore.getState()
+        savePlayerPreferences({
+          volume: state.volume,
+          isMuted: state.isMuted,
+          shuffle: state.shuffle,
+          repeat: state.repeatMode,
+        })
+
+        try {
+          await account.deleteSession('current')
+        } catch (error) {
+          console.warn('[Azuri] account.deleteSession falhou:', error)
+        }
+
+        setAuthModalOpen(false)
+        setUser(null)
+        setHasRemoteProfile(false)
+        // stopPlayback ainda persiste a última faixa na conta que está saindo.
+        usePlayerStore.getState().stopPlayback()
+        // clearAuthenticatedSession só reescreve o perfil guest — não apaga prefs do player.
+        setProfile(clearAuthenticatedSession())
+        clearPrivateUserStorage(leavingUserId)
+        resetUserScopedState()
+        navigateAuth('/', { replace: true })
+      }),
+    [runExclusiveAuthAction, user],
+  )
 
   const deleteAccount = useCallback(async () => {
     const userId = user?.$id?.trim()
@@ -509,185 +619,195 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthModalOpen(false)
     setUser(null)
     setHasRemoteProfile(false)
-    setProfile(clearAuthenticatedSession())
     usePlayerStore.getState().stopPlayback()
+    setProfile(clearAuthenticatedSession())
+    clearPrivateUserStorage(userId)
+    resetUserScopedState()
     navigateAuth('/', { replace: true })
   }, [user])
 
-  const register = useCallback(async (input: RegisterAccountInput) => {
-    // Não toca isInitializing — submit fica no AuthModal (isSubmitting).
-    const email = input.email.trim().toLowerCase()
-    const firstName = input.firstName.trim()
-    const lastName = input.lastName.trim()
-    const username = cleanUsername(input.handle)
-    const cpf = input.cpf.replace(/\D/g, '')
-    const accountType: AppwriteAccountType = accountIntentToType(
-      input.accountIntent,
-    )
-    const fullName = `${firstName} ${lastName}`.trim()
-
-    // Trava: impede account.create / profiles abaixo da idade mínima.
-    const ageCheck = validateMinimumAge(input.birthDate)
-    if (!ageCheck.valid) {
-      throw new Error(MIN_AGE_ERROR_MESSAGE)
-    }
-
-    // Revalida unicidade antes de criar no Auth (reduz conta órfã).
-    const { checkAvailability, getUsernameFormatError } = await import(
-      '../services/authAvailabilityService'
-    )
-    const formatError = getUsernameFormatError(username)
-    if (formatError) {
-      throw new Error(formatError)
-    }
-
-    try {
-      const availability = await checkAvailability({ email, username, cpf })
-      if (!availability.available.email) {
-        throw new Error(availability.messages.email || 'E-mail já cadastrado')
-      }
-      if (!availability.available.username) {
-        throw new Error(
-          availability.messages.username ||
-            'Este nome de usuário já está em uso',
+  const register = useCallback(
+    (input: RegisterAccountInput) =>
+      runExclusiveAuthAction(async () => {
+        // Não toca isInitializing — submit fica no AuthModal (isSubmitting).
+        const email = normalizeEmail(input.email)
+        if (!email) throw new Error('Informe seu e-mail')
+        const passwordError = getPasswordError(input.password)
+        if (passwordError) throw new Error(passwordError)
+        const firstName = input.firstName.trim()
+        const lastName = input.lastName.trim()
+        const username = cleanUsername(input.handle)
+        const cpf = input.cpf.replace(/\D/g, '')
+        const accountType: AppwriteAccountType = accountIntentToType(
+          input.accountIntent,
         )
-      }
-      if (!availability.available.cpf) {
-        throw new Error(
-          availability.messages.cpf || 'Este CPF já está vinculado a uma conta',
+        const fullName = `${firstName} ${lastName}`.trim()
+
+        // Trava: impede account.create / profiles abaixo da idade mínima.
+        const ageCheck = validateMinimumAge(input.birthDate)
+        if (!ageCheck.valid) {
+          throw new Error(MIN_AGE_ERROR_MESSAGE)
+        }
+
+        // Revalida unicidade antes de criar no Auth (reduz conta órfã).
+        const { checkAvailability, getUsernameFormatError } = await import(
+          '../services/authAvailabilityService'
         )
-      }
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        /já (cadastrado|está)|vinculado|disponível|username/i.test(error.message)
-      ) {
-        throw error
-      }
-      console.warn('[Azuri] check-availability no cadastro falhou:', error)
-    }
+        const formatError = getUsernameFormatError(username)
+        if (formatError) {
+          throw new Error(formatError)
+        }
 
-    await clearCurrentSessionQuietly()
+        try {
+          const availability = await checkAvailability({ email, username, cpf })
+          if (!availability.available.email) {
+            throw new Error(availability.messages.email || 'E-mail já cadastrado')
+          }
+          if (!availability.available.username) {
+            throw new Error(
+              availability.messages.username ||
+                'Este nome de usuário já está em uso',
+            )
+          }
+          if (!availability.available.cpf) {
+            throw new Error(
+              availability.messages.cpf || 'Este CPF já está vinculado a uma conta',
+            )
+          }
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            /já (cadastrado|está)|vinculado|disponível|username/i.test(error.message)
+          ) {
+            throw error
+          }
+          console.warn('[Azuri] check-availability no cadastro falhou:', error)
+        }
 
-    const { cleanupOrphanAuthUser } = await import('../services/accountService')
+        await clearCurrentSessionQuietly()
+        resetUserScopedState()
 
-    let created: Models.User<Models.Preferences>
-    try {
-      created = await account.create(
-        ID.unique(),
-        email,
-        input.password,
-        fullName,
-      )
-    } catch (error) {
-      throw new Error(
-        getAppwriteErrorMessage(
-          error,
-          'Não foi possível criar sua conta Azuri. Tente novamente.',
-        ),
-      )
-    }
+        const { cleanupOrphanAuthUser } = await import('../services/accountService')
 
-    async function abortOrphan(reason: unknown): Promise<never> {
-      try {
-        // Precisa de sessão para JWT admin; tenta logar antes da limpeza.
+        let created: Models.User<Models.Preferences>
+        try {
+          created = await account.create(
+            ID.unique(),
+            email,
+            input.password,
+            fullName,
+          )
+        } catch (error) {
+          throw new Error(
+            getAppwriteErrorMessage(
+              error,
+              'Não foi possível criar sua conta Azuri. Tente novamente.',
+            ),
+          )
+        }
+
+        async function abortOrphan(reason: unknown): Promise<never> {
+          try {
+            // Precisa de sessão para JWT admin; tenta logar antes da limpeza.
+            try {
+              await account.createEmailPasswordSession(email, input.password)
+            } catch {
+              // Já pode haver sessão — ok.
+            }
+            await cleanupOrphanAuthUser(created.$id)
+          } catch (cleanupError) {
+            console.warn('[Azuri] Limpeza de conta órfã falhou:', cleanupError)
+          }
+          await clearCurrentSessionQuietly()
+          setUser(null)
+          setHasRemoteProfile(false)
+          setProfile(clearAuthenticatedSession())
+          throw new Error(
+            getAppwriteErrorMessage(
+              reason,
+              'Não foi possível concluir o cadastro. Tente novamente com outros dados.',
+            ),
+          )
+        }
+
         try {
           await account.createEmailPasswordSession(email, input.password)
-        } catch {
-          // Já pode haver sessão — ok.
+        } catch (error) {
+          await abortOrphan(error)
         }
-        await cleanupOrphanAuthUser(created.$id)
-      } catch (cleanupError) {
-        console.warn('[Azuri] Limpeza de conta órfã falhou:', cleanupError)
-      }
-      await clearCurrentSessionQuietly()
-      setUser(null)
-      setHasRemoteProfile(false)
-      setProfile(clearAuthenticatedSession())
-      throw new Error(
-        getAppwriteErrorMessage(
-          reason,
-          'Não foi possível concluir o cadastro. Tente novamente com outros dados.',
-        ),
-      )
-    }
 
-    try {
-      await account.createEmailPasswordSession(email, input.password)
-    } catch (error) {
-      await abortOrphan(error)
-    }
+        let avatarUrl = ''
+        let bannerUrl = ''
 
-    let avatarUrl = ''
-    let bannerUrl = ''
+        try {
+          if (input.avatarFile) {
+            avatarUrl = await uploadProfileImage(
+              input.avatarFile,
+              created.$id,
+              'avatar',
+            )
+          }
+          if (input.bannerFile) {
+            bannerUrl = await uploadProfileImage(
+              input.bannerFile,
+              created.$id,
+              'banner',
+            )
+          }
+          // Sem upload: sorteia capa musical e grava em banner_url no Appwrite.
+          bannerUrl = resolveBannerUrlForNewProfile(bannerUrl)
 
-    try {
-      if (input.avatarFile) {
-        avatarUrl = await uploadProfileImage(
-          input.avatarFile,
-          created.$id,
-          'avatar',
-        )
-      }
-      if (input.bannerFile) {
-        bannerUrl = await uploadProfileImage(
-          input.bannerFile,
-          created.$id,
-          'banner',
-        )
-      }
-      // Sem upload: sorteia capa musical e grava em banner_url no Appwrite.
-      bannerUrl = resolveBannerUrlForNewProfile(bannerUrl)
+          const permissions = [
+            Permission.read(Role.any()),
+            Permission.update(Role.user(created.$id)),
+            Permission.delete(Role.user(created.$id)),
+          ]
 
-      const permissions = [
-        Permission.read(Role.any()),
-        Permission.update(Role.user(created.$id)),
-        Permission.delete(Role.user(created.$id)),
-      ]
+          await tablesDB.createRow({
+            databaseId: APPWRITE_DATABASE_ID,
+            tableId: APPWRITE_PROFILES_TABLE_ID,
+            rowId: created.$id,
+            data: {
+              user_id: created.$id,
+              first_name: firstName,
+              last_name: lastName,
+              username,
+              email,
+              birth_date: input.birthDate,
+              cpf,
+              favorite_genres: input.favoriteGenres,
+              account_type: accountType,
+              bio: input.bio?.trim() ?? '',
+              location: input.location?.trim() ?? '',
+              avatar_url: avatarUrl,
+              banner_url: bannerUrl,
+              onboarding_completed: true,
+            },
+            permissions,
+          })
+        } catch (error) {
+          await abortOrphan(error)
+        }
 
-      await tablesDB.createRow({
-        databaseId: APPWRITE_DATABASE_ID,
-        tableId: APPWRITE_PROFILES_TABLE_ID,
-        rowId: created.$id,
-        data: {
-          user_id: created.$id,
-          first_name: firstName,
-          last_name: lastName,
-          username,
-          email,
-          birth_date: input.birthDate,
-          cpf,
-          favorite_genres: input.favoriteGenres,
-          account_type: accountType,
-          bio: input.bio?.trim() ?? '',
-          location: input.location?.trim() ?? '',
-          avatar_url: avatarUrl,
-          banner_url: bannerUrl,
-          onboarding_completed: true,
-        },
-        permissions,
-      })
-    } catch (error) {
-      await abortOrphan(error)
-    }
+        const row = await findProfileByUserId(created.$id)
+        if (!row) {
+          return abortOrphan(new Error(PROFILE_MISSING_ERROR))
+        }
 
-    const row = await findProfileByUserId(created.$id)
-    if (!row) {
-      await abortOrphan(new Error(PROFILE_MISSING_ERROR))
-    }
-
-    setUser(created)
-    setHasRemoteProfile(true)
-    setProfile(mapRowToLocal(row, email))
-    // Conta nova: espelha prefs atuais (global) na chave do usuário + Appwrite.
-    restorePlayerPreferencesForUser(created.$id, null)
-    quietSync(syncListeningHistoryFromRemote(created.$id))
-    quietSync(syncLikedTracksFromRemote(created.$id))
-    quietSync(syncFollowedArtistsFromRemote(created.$id))
-    quietSync(loadUserSettings(created.$id))
-    setAuthModalOpen(false)
-    navigateAuth('/home', { replace: true })
-  }, [])
+        setUser(created)
+        setHasRemoteProfile(true)
+        setProfile(mapRowToLocal(row, email))
+        // Conta nova: espelha prefs atuais (global) na chave do usuário + Appwrite.
+        restorePlayerPreferencesForUser(created.$id, null)
+        quietSync(syncListeningHistoryFromRemote(created.$id))
+        quietSync(syncLikedTracksFromRemote(created.$id))
+        quietSync(syncFollowedArtistsFromRemote(created.$id))
+        quietSync(loadUserSettings(created.$id))
+        setAuthModalOpen(false)
+        navigateAuth('/home', { replace: true })
+      }),
+    [runExclusiveAuthAction],
+  )
 
   const updateProfileRemote = useCallback(
     async (input: UpdateProfileInput) => {

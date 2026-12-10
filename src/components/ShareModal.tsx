@@ -214,7 +214,7 @@ export function ShareModal({
       }}
     >
       <div
-        className="relative flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] shadow-2xl"
+        className="relative flex max-h-[90dvh] w-[calc(100vw-2rem)] max-lg:max-h-[88dvh] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] shadow-2xl"
         onClick={stopCardClick}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 px-5 pt-5 pb-4 sm:px-6 sm:pt-6">
@@ -227,7 +227,7 @@ export function ShareModal({
               event.stopPropagation()
               onClose()
             }}
-            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white"
+            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors max-lg:p-2.5 hover:bg-white/10 hover:text-white"
             aria-label="Fechar"
           >
             <X className="h-4 w-4" strokeWidth={ICON_STROKE} />

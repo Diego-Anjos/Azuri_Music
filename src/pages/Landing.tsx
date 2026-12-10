@@ -1,35 +1,20 @@
 import {
   AudioWaveform,
-  BadgeCheck,
-  Ban,
   Disc3,
-  EyeOff,
-  HardDrive,
   Headphones,
-  Heart,
-  History,
-  MessageCircle,
-  Mic2,
   Music,
   Music2,
   Radio,
-  Scale,
-  Shield,
-  Sparkles,
-  Type,
-  UploadCloud,
-  Users,
   Volume2,
-  X,
-  type LucideIcon,
 } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
   AuthModal,
   type AuthMode,
   type InfoModalKey,
 } from '../components/AuthModal'
+import { AzuriInfoModal } from '../components/AzuriInfoModal'
 import {
   CatalogShowcase,
   LibraryShowcase,
@@ -41,159 +26,12 @@ import {
   type LandingNavTarget,
 } from '../components/landing/LandingHeader'
 import { LandingInteractivePreview } from '../components/landing/LandingInteractivePreview'
+import { SpinningDisc } from '../components/SpinningDisc'
 import { useAuth } from '../contexts/AuthContext'
 
 const ICON_STROKE = 1.5
 
 type DevicePreview = 'desktop' | 'mobile'
-
-type FooterModalTopic = {
-  icon: LucideIcon
-  title: string
-  body: string
-}
-
-type FooterModalContent = {
-  tag: string
-  title: string
-  intro: string
-  topics: FooterModalTopic[]
-  cta?: { label: string }
-}
-
-const FOOTER_MODAL_CONTENT: Record<InfoModalKey, FooterModalContent> = {
-  sobre: {
-    tag: 'Identidade • Azuri Music',
-    title: 'Sobre o Azuri',
-    intro:
-      'O Azuri Music nasceu para unir a liberdade da cena underground e independente com uma experiência visual imersiva — onde cada batida ganha forma e cada verso acende no ritmo certo.',
-    topics: [
-      {
-        icon: AudioWaveform,
-        title: 'Player com waveforms dinâmicas',
-        body: 'Visualize a energia da faixa em tempo real com ondas sonoras que acompanham cada drop, break e clímax.',
-      },
-      {
-        icon: Type,
-        title: 'Letras sincronizadas linha a linha',
-        body: 'Acompanhe a letra ao vivo, com ajuste fino de timing e Tap Sync para alinhar cada verso ao beat.',
-      },
-      {
-        icon: Mic2,
-        title: 'Perfis completos de artistas',
-        body: 'Explore biografias, discografias e a identidade visual de produtores e artistas da cena independente.',
-      },
-    ],
-  },
-  artistas: {
-    tag: 'Azuri Studio • Criadores',
-    title: 'Recursos para Artistas',
-    intro:
-      'O ecossistema Azuri Studio coloca o lançamento nas suas mãos: publique, sincronize letras e conecte-se direto com quem ouve sua arte.',
-    topics: [
-      {
-        icon: Disc3,
-        title: 'Singles, EPs e Álbuns',
-        body: 'Publique lançamentos completos com metadados claros e organização por projeto.',
-      },
-      {
-        icon: UploadCloud,
-        title: 'Capas em alta definição',
-        body: 'Envie artes nítidas que brilham no player, nas playlists e nos perfis da plataforma.',
-      },
-      {
-        icon: Type,
-        title: 'Letras nativas em destaque',
-        body: 'Integre letras que ganham luz linha a linha durante a reprodução — o verso vira parte do show.',
-      },
-      {
-        icon: BadgeCheck,
-        title: 'Perfis verificados e comentários',
-        body: 'Conecte-se com ouvintes através de perfis verificados e conversas diretas na faixa.',
-      },
-    ],
-    cta: { label: 'Experimentar Upload →' },
-  },
-  diretrizes: {
-    tag: 'Comunidade • Convivência',
-    title: 'Diretrizes da Comunidade',
-    intro:
-      'A cena Azuri cresce quando artistas, produtores e ouvintes se respeitam. Estes são os pilares da nossa convivência.',
-    topics: [
-      {
-        icon: Sparkles,
-        title: 'Valorização do independente',
-        body: 'Celebramos produtores e artistas da cena underground — crédito, espaço e audiência justa.',
-      },
-      {
-        icon: Users,
-        title: 'Crédito transparente em feats',
-        body: 'Participações (feat.) devem ser creditadas com clareza: quem fez, quem colaborou, quem merece o reconhecimento.',
-      },
-      {
-        icon: MessageCircle,
-        title: 'Comentários construtivos',
-        body: 'Feedback que eleva a faixa e o artista. Crítica ok — ataque pessoal, não.',
-      },
-      {
-        icon: Ban,
-        title: 'Tolerância zero',
-        body: 'Spam, assédio e violação de direitos autorais não têm lugar no Azuri Music.',
-      },
-    ],
-  },
-  privacidade: {
-    tag: 'Privacidade • Transparência',
-    title: 'Política de Privacidade',
-    intro:
-      'No Azuri Music, seus dados pessoais ficam sob seu controle. Explicamos de forma direta como tudo funciona hoje.',
-    topics: [
-      {
-        icon: HardDrive,
-        title: 'Armazenamento local seguro',
-        body: 'Playlists, faixas curtidas, histórico e ajustes de sincronização de letras ficam no seu dispositivo via localStorage.',
-      },
-      {
-        icon: Heart,
-        title: 'Preferências que são suas',
-        body: 'Curtidas, biblioteca e fine-tuning de letras permanecem no navegador — sem conta obrigatória na nuvem.',
-      },
-      {
-        icon: History,
-        title: 'Histórico sob seu controle',
-        body: 'O que você ouviu recentemente fica localmente, para retomar a sessão sem expor sua rotina.',
-      },
-      {
-        icon: EyeOff,
-        title: 'Sem rastreamento invasivo',
-        body: 'Consultas anônimas de metadados musicais. Sem venda de dados. Sem vigilância disfarçada de “personalização”.',
-      },
-    ],
-  },
-  termos: {
-    tag: 'Termos • Uso responsável',
-    title: 'Termos de Uso',
-    intro:
-      'Ao usar o Azuri Music, você concorda com regras simples para ouvintes e criadores — pensadas para proteger a arte e a comunidade.',
-    topics: [
-      {
-        icon: Headphones,
-        title: 'Streaming para uso pessoal',
-        body: 'O acesso ao catálogo é destinado à escuta pessoal e não comercial dentro da plataforma.',
-      },
-      {
-        icon: Scale,
-        title: 'Responsabilidade no Studio',
-        body: 'Quem envia faixas e capas no Azuri Studio garante originalidade e direitos sobre o material publicado.',
-      },
-      {
-        icon: Shield,
-        title: 'Boas práticas na plataforma',
-        body: 'Respeite artistas, créditos e a comunidade. Uso abusivo pode resultar em restrição de acesso.',
-      },
-    ],
-  },
-}
 
 export function Landing() {
   const navigate = useNavigate()
@@ -383,7 +221,7 @@ export function Landing() {
 
           <div className="mx-auto flex max-w-3xl flex-col items-center text-center">
             <div className="mb-5 inline-flex max-w-xl items-center gap-2 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-4 py-1.5 text-xs font-medium text-cyan-300 sm:text-sm">
-              <span aria-hidden>✦</span>
+              <SpinningDisc />
               <span>
                 Bem-vindo ao Azuri Music — Onde cada batida ganha vida e cada
                 verso acende no seu ritmo.
@@ -447,8 +285,8 @@ export function Landing() {
           className="mx-auto grid w-full max-w-7xl grid-cols-1 items-center gap-10 px-4 py-20 sm:px-6 lg:grid-cols-2 lg:px-8"
         >
           <FeatureCopy
-            title="Mais faixas do momento. Mais da cena underground."
-            body="Explore catálogos completos, descubra novos produtores e ouça com visualizador de ondas sonoras em tempo real."
+            title="Suas músicas favoritas. Som em alta definição."
+            body="Explore milhões de faixas, ajuste cada frequência no equalizador em tempo real e descubra lançamentos originais de artistas independentes."
             linkLabel="Explorar catálogo →"
             onLink={() => goToExplore()}
           />
@@ -489,16 +327,19 @@ export function Landing() {
           </div>
         </section>
 
-        <section className="mx-auto max-w-3xl px-6 py-24 text-center">
-          <h2 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
-            Pronto para dar o play? Entre agora e monte sua biblioteca.
+        <section className="mx-auto flex w-full max-w-4xl flex-col items-center px-4 py-24 text-center sm:px-6">
+          <h2 className="max-w-2xl break-words text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            Pronto para dar o play?
           </h2>
+          <p className="mt-3 max-w-xl text-base text-gray-400">
+            Entre agora e monte sua biblioteca.
+          </p>
           <button
             type="button"
             onClick={() => openAuth('signup')}
             className="mt-8 rounded-full bg-white px-8 py-3 font-bold text-[#080B12] transition-colors hover:bg-cyan-400"
           >
-            Criar conta gratuita
+            Criar conta grátis
           </button>
         </section>
       </main>
@@ -518,10 +359,10 @@ export function Landing() {
       />
 
       {activeInfoModal && (
-        <InfoModal
-          modalKey={activeInfoModal}
+        <AzuriInfoModal
+          initialTab={activeInfoModal}
           onClose={closeInfoModal}
-          onStudioCta={() => {
+          onSignup={() => {
             closeInfoModal()
             requireAuth('signup')
           }}
@@ -557,122 +398,6 @@ function FeatureCopy({
       >
         {linkLabel}
       </button>
-    </div>
-  )
-}
-
-export function InfoModal({
-  modalKey,
-  onClose,
-  onStudioCta,
-}: {
-  modalKey: InfoModalKey
-  onClose: () => void
-  onStudioCta: () => void
-}) {
-  const titleId = useId()
-  const content = FOOTER_MODAL_CONTENT[modalKey]
-
-  useEffect(() => {
-    function onKey(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
-
-  return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      onClick={onClose}
-    >
-      <div
-        className="max-h-[90dvh] w-[calc(100vw-2rem)] max-w-2xl overflow-y-auto overscroll-contain rounded-2xl border border-cyan-400/30 bg-[#0D1322]/95 p-5 text-left shadow-[0_0_50px_rgba(34,211,238,0.15)] sm:p-8"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-6 flex items-start justify-between gap-4">
-          <div className="flex min-w-0 items-start gap-3">
-            <img
-              src="/logo.png"
-              alt="Azuri Music"
-              className="mt-0.5 h-7 w-7 shrink-0 object-contain drop-shadow-[0_0_10px_rgba(34,211,238,0.45)]"
-            />
-            <div className="min-w-0">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-cyan-400">
-                {content.tag}
-              </p>
-              <h2
-                id={titleId}
-                className="mt-1 text-2xl font-bold text-white"
-              >
-                {content.title}
-              </h2>
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label="Fechar"
-            onClick={onClose}
-            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/5 hover:text-white"
-          >
-            <X className="h-5 w-5" strokeWidth={ICON_STROKE} />
-          </button>
-        </div>
-
-        <p className="text-sm leading-relaxed text-gray-400 sm:text-base">
-          {content.intro}
-        </p>
-
-        <ul className="mt-6 space-y-4">
-          {content.topics.map((topic) => {
-            const Icon = topic.icon
-            return (
-              <li
-                key={topic.title}
-                className="flex gap-3 rounded-xl border border-white/5 bg-white/[0.03] p-4"
-              >
-                <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-cyan-400/25 bg-cyan-400/10 text-cyan-400">
-                  <Icon className="h-4 w-4" strokeWidth={ICON_STROKE} />
-                </span>
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-white">
-                    {topic.title}
-                  </h3>
-                  <p className="mt-1 text-sm leading-relaxed text-gray-400">
-                    {topic.body}
-                  </p>
-                </div>
-              </li>
-            )
-          })}
-        </ul>
-
-        {content.cta && (
-          <button
-            type="button"
-            onClick={onStudioCta}
-            className="mt-6 text-sm font-medium text-cyan-400 transition-colors hover:text-cyan-300"
-          >
-            {content.cta.label}
-          </button>
-        )}
-
-        <div className="mt-8 flex flex-col items-start justify-between gap-4 border-t border-white/10 pt-5 sm:flex-row sm:items-center">
-          <p className="text-xs text-gray-500">
-            Azuri Music • Experiência Sonora Independente
-          </p>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full bg-cyan-400 px-6 py-2 text-sm font-bold text-[#080B12] transition-colors hover:bg-cyan-300"
-          >
-            Fechar
-          </button>
-        </div>
-      </div>
     </div>
   )
 }

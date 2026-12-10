@@ -336,7 +336,7 @@ export function Library() {
     SORT_OPTIONS.find((opt) => opt.id === sortBy)?.label ?? 'Mais recentes'
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-36 md:pb-28">
+    <div className="min-h-0 min-w-0 flex-1 bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <header className="px-3 pb-2 pt-2 sm:px-6 md:px-8 md:pt-4">
         <div className="flex items-center justify-between gap-3 sm:gap-4">
           <div className="min-w-0">
@@ -444,7 +444,7 @@ export function Library() {
             </div>
           </div>
 
-          <div className="mt-3 flex flex-wrap gap-2">
+          <div className="no-scrollbar mt-3 flex flex-wrap gap-2 max-lg:-mx-1 max-lg:flex-nowrap max-lg:overflow-x-auto max-lg:px-1 max-lg:pb-1">
             {filterPills.map((pill) => {
               const active = sectionFilter === pill.id
               return (
@@ -452,7 +452,7 @@ export function Library() {
                   key={pill.id}
                   type="button"
                   onClick={() => setSectionFilter(pill.id)}
-                  className={`cursor-pointer rounded-full border px-3.5 py-1.5 text-sm font-medium transition-all ${
+                  className={`cursor-pointer rounded-full border px-3.5 py-1.5 text-sm font-medium transition-all max-lg:shrink-0 max-lg:whitespace-nowrap ${
                     active
                       ? 'border-[#00d4ff]/50 bg-[#00d4ff] text-slate-950 shadow-[0_0_18px_rgba(0,212,255,0.35)]'
                       : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-[#00d4ff]/30 hover:bg-white/[0.06] hover:text-white'
@@ -610,7 +610,7 @@ export function Library() {
                   </p>
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 xl:grid-cols-6">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 md:max-lg:grid-cols-3 xl:grid-cols-6">
                       {artistsSlice.pageItems.map((artist) => (
                         <button
                           key={artist.id}
@@ -698,7 +698,7 @@ export function Library() {
                   </p>
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 xl:grid-cols-5">
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:grid-cols-4 md:max-lg:grid-cols-3 xl:grid-cols-5">
                       {playlistsSlice.pageItems.map((playlist) => (
                         <Link
                           key={playlist.id}

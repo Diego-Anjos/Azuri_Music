@@ -314,7 +314,7 @@ export function Profile() {
   }
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#060d15] pb-36 md:pb-28">
+    <div className="min-h-0 min-w-0 flex-1 overflow-x-clip bg-[#060d15] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <div className="relative flex w-full flex-col justify-end overflow-hidden bg-[#060d15] pt-28 sm:min-h-72 sm:pt-2 md:min-h-80 md:pt-4">
         <div className="pointer-events-none absolute inset-x-0 top-0 h-44 overflow-hidden sm:inset-0 sm:h-auto">
           {!bannerBroken ? (
@@ -389,7 +389,7 @@ export function Profile() {
           </div>
         )}
 
-        <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-4">
           <StatCard label="Playlists Públicas" value={stats.playlistsCount} />
           <StatCard label="Músicas Curtidas" value={stats.likedTracksCount} />
           <StatCard label="Seguindo" value={stats.followingCount} />
@@ -474,7 +474,7 @@ export function Profile() {
               {stats.playlists.length === 0 ? (
                 <EmptyState message="Você ainda não criou playlists." />
               ) : (
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4">
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 md:max-lg:grid-cols-3 lg:grid-cols-4">
                   {stats.playlists
                     .slice(0, OVERVIEW_PLAYLISTS_PREVIEW)
                     .map((playlist) => (
@@ -538,7 +538,7 @@ export function Profile() {
               {stats.following.length === 0 ? (
                 <EmptyState message="Você ainda não segue nenhum artista." />
               ) : (
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 md:max-lg:grid-cols-3 lg:grid-cols-6">
                   {stats.following
                     .slice(0, OVERVIEW_FOLLOWING_PREVIEW)
                     .map((artist) => (
@@ -609,7 +609,7 @@ export function Profile() {
               <EmptyState message="Você ainda não criou playlists." />
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-6">
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 md:max-lg:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
                   {playlistsPage.pageItems.map((playlist) => (
                     <PlaylistCardLink key={playlist.id} playlist={playlist} />
                   ))}
@@ -672,7 +672,7 @@ export function Profile() {
               <EmptyState message="Você ainda não segue nenhum artista." />
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-6">
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 md:max-lg:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
                   {followingPage.pageItems.map((artist) => (
                     <FollowingArtistCard
                       key={artist.id}
@@ -790,7 +790,7 @@ function ReleaseCard({
                     onClick={() => onEdit(release)}
                     title="Editar lançamento"
                     aria-label="Editar lançamento"
-                    className="inline-flex shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 p-2 text-slate-300 transition hover:border-cyan-400/40 hover:bg-cyan-500/15 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="inline-flex shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 p-2 text-slate-300 transition max-lg:p-2.5 hover:border-cyan-400/40 hover:bg-cyan-500/15 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <Pencil className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
                   </button>
@@ -800,7 +800,7 @@ function ReleaseCard({
                     type="button"
                     disabled={deleting}
                     onClick={() => onDelete(release.id)}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-red-300 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-red-300 max-lg:py-2 transition-colors hover:border-red-400/40 hover:bg-red-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {deleting ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={ICON_STROKE} />
@@ -866,7 +866,7 @@ function PlaylistCardLink({ playlist }: { playlist: UserPlaylist }) {
   return (
     <Link
       to={`/playlist/${playlist.id}`}
-      className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10"
+      className="group rounded-xl border border-white/5 bg-white/5 p-3 transition-colors hover:border-cyan-400/30 hover:bg-white/10 max-lg:min-w-0"
     >
       <PlaylistCover
         coverUrl={playlist.coverUrl}
@@ -1385,7 +1385,7 @@ function EditProfileModal({
         aria-modal="true"
         aria-labelledby={confirmDelete ? confirmTitleId : titleId}
         onClick={(event) => event.stopPropagation()}
-        className="relative flex max-h-[min(90dvh,780px)] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
+        className="relative flex max-h-[min(90dvh,780px)] w-[calc(100vw-2rem)] max-lg:max-h-[min(88dvh,780px)] max-w-lg flex-col overflow-hidden rounded-3xl border border-cyan-400/20 bg-[#0a111a]/95 shadow-[0_24px_70px_rgba(0,0,0,0.75),0_0_40px_rgba(34,211,238,0.08)] backdrop-blur-2xl"
       >
         <input
           ref={avatarFileRef}

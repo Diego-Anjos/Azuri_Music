@@ -17,10 +17,9 @@ import {
   USER_LAST_PLAYED_TABLE_ID,
   USER_SETTINGS_TABLE_ID,
 } from '../lib/appwrite'
+import { STREAM_API_URL } from '../lib/apiConfig'
 
-const API_BASE = (
-  import.meta.env.VITE_API_URL || 'http://localhost:3001'
-).replace(/\/$/, '')
+const API_BASE = STREAM_API_URL
 
 const CONFIRM_PHRASE = 'CONFIRMO APAGAR MINHA CONTA'
 const CONFIRM_PHRASE_QUOTED = `"${CONFIRM_PHRASE}"`

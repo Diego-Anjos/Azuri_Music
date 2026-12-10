@@ -127,7 +127,7 @@ export function CatalogShowcase({ mode }: { mode: ShowcaseMode }) {
   return (
     <ShowcaseFrame mode={mode} address="azuri.music/explorar/em-alta">
       <div className="flex min-w-0 items-center justify-between gap-3">
-        <SectionLabel icon={Flame}>Em Alta · Radar Underground</SectionLabel>
+        <SectionLabel icon={Flame}>Em Alta · Radar Azuri</SectionLabel>
         <DemoBars bars={8} playing={isPlaying} className="h-5 shrink-0" />
       </div>
 

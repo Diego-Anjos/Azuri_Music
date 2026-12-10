@@ -15,12 +15,13 @@ import {
   isTrackLiked,
   toggleLikedTrack,
 } from '../services/libraryStorage'
+import { STREAM_API_URL } from '../lib/apiConfig'
 import { getPlaybackAudioElement } from '../services/playbackGuard'
 import { usePlayerStore } from '../store/usePlayerStore'
 import { WaveformProgress } from './WaveformProgress'
 
 const ICON_STROKE = 1.5
-const VIDEO_STREAM_BASE = 'http://localhost:3001/api/video/stream'
+const VIDEO_STREAM_BASE = `${STREAM_API_URL}/api/video/stream`
 /** Intensidade de repouso do LED ciano quando pausado. */
 const REST_GLOW = 0.15
 
@@ -149,7 +150,7 @@ function PipAcousticBackdrop({
     if (!ctx) return
 
     let alive = true
-    let bins: Uint8Array | null = null
+    let bins: Uint8Array<ArrayBuffer> | null = null
     let analyser: AnalyserNode | null = null
 
     const ensureAnalyser = () => {

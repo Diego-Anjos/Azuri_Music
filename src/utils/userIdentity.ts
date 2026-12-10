@@ -1,9 +1,9 @@
 /**
  * Identidade pública do usuário no Azuri Music.
  *
- * O nick/handle (ex.: `@think._.mind`) é a identidade pública; o nome pessoal
- * (name / fullName / firstName + lastName) é privado e só serve de fallback
- * técnico quando ainda não existe nick cadastrado.
+ * O nick/handle (ex.: `@think._.mind`) é a única identidade pública; o nome
+ * pessoal (name / fullName / firstName + lastName) e o e-mail são privados e
+ * nunca aparecem em telas públicas — sem nick, exibe-se o fallback genérico.
  */
 export type IdentitySource = {
   handle?: string | null
@@ -43,42 +43,27 @@ export function getRegisteredNick(
   )
 }
 
-function getPersonalNameFallback(source: IdentitySource): string {
+/** Nome pessoal (privado) — uso restrito a telas do próprio dono. */
+export function getPrivateDisplayName(source: IdentitySource): string {
   const composed = [source.firstName, source.lastName]
     .map((part) => part?.trim() ?? '')
     .filter(Boolean)
     .join(' ')
-  const emailUser = source.email?.includes('@')
-    ? source.email.split('@')[0]?.trim() ?? ''
-    : ''
-  return (
-    source.name?.trim() ||
-    source.fullName?.trim() ||
-    composed ||
-    emailUser
-  )
+  return source.name?.trim() || source.fullName?.trim() || composed
 }
 
 /**
  * Nome público de exibição/artista, sem `@` (ex.: `think._.mind`).
- * O nome pessoal só aparece se não houver nick cadastrado.
+ * Nunca cai para nome civil ou e-mail.
  */
 export function getPublicNick(
   source: IdentitySource | string | null | undefined,
   fallback = FALLBACK_NICK,
 ): string {
-  const nick = getRegisteredNick(source)
-  if (nick) return nick
-  if (source && typeof source === 'object') {
-    return getPersonalNameFallback(source) || fallback
-  }
-  return fallback
+  return getRegisteredNick(source) || fallback
 }
 
-/**
- * Arroba pública (ex.: `@think._.mind`). Sem nick cadastrado, devolve o
- * fallback de `getPublicNick` (sem `@`, pois nomes pessoais não são handles).
- */
+/** Arroba pública (ex.: `@think._.mind`); sem nick cadastrado, o fallback. */
 export function formatHandle(
   source: IdentitySource | string | null | undefined,
   fallback = FALLBACK_NICK,

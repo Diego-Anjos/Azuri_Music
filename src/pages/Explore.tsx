@@ -5,13 +5,14 @@ import {
   Headphones,
   Loader2,
   Search as SearchIcon,
-  Sparkles,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { AuthModal, type AuthMode, type InfoModalKey } from '../components/AuthModal'
+import { AzuriInfoModal } from '../components/AzuriInfoModal'
 import { CoverImage } from '../components/CoverImage'
+import { SpinningDisc } from '../components/SpinningDisc'
 import {
   GlobalTrackRow,
   StudioReleaseCard,
@@ -41,8 +42,6 @@ import {
   type ExploreTrack,
   type GenreFilterId,
 } from '../services/exploreCatalog'
-import { InfoModal } from './Landing'
-
 const TRENDING_LIMIT = 10
 const NEW_RELEASES_LIMIT = 10
 const RESULTS_ANCHOR = 'explore-resultados'
@@ -200,7 +199,7 @@ export function Explore() {
   return (
     <div
       className={`min-h-dvh w-full max-w-full overflow-x-hidden bg-[#080B12] text-[#F8FAFC] supports-[overflow:clip]:overflow-x-clip ${
-        preview.track ? 'pb-36 md:pb-24' : ''
+        preview.track ? 'pb-[calc(9rem+env(safe-area-inset-bottom))] md:pb-24' : ''
       }`}
     >
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(34,211,238,0.08),_transparent_55%)]" />
@@ -247,12 +246,12 @@ export function Explore() {
         <section className="mx-auto w-full max-w-7xl px-4 pt-8 sm:px-6 sm:pt-10 lg:px-8">
           <div className="flex flex-col gap-1">
             <p className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.25em] text-[#00E5FF]">
-              <Compass className="h-3.5 w-3.5" strokeWidth={2} />
+              <SpinningDisc className="h-3.5 w-3.5 shrink-0" />
               Descoberta pública
             </p>
             <h1 className="text-3xl font-black tracking-tight sm:text-5xl">Explorar</h1>
             <p className="max-w-xl text-sm text-[#94A3B8] sm:text-base">
-              Lançamentos reais da cena independente no Azuri Studio. Dê o play — sem cadastro.
+              Catálogo global e lançamentos originais do Azuri Studio. Dê o play — sem cadastro.
             </p>
           </div>
 
@@ -369,7 +368,7 @@ export function Explore() {
             {newReleases.length > 0 && (
               <section className="mx-auto w-full min-w-0 max-w-7xl px-4 pt-14 sm:px-6 lg:px-8">
                 <SectionHeading
-                  icon={Sparkles}
+                  icon={SpinningDisc}
                   title="Novos Lançamentos no Azuri Studio"
                   subtitle="Publicados agora pela comunidade de criadores"
                 />
@@ -454,10 +453,10 @@ export function Explore() {
       />
 
       {activeInfoModal && (
-        <InfoModal
-          modalKey={activeInfoModal}
+        <AzuriInfoModal
+          initialTab={activeInfoModal}
           onClose={() => setActiveInfoModal(null)}
-          onStudioCta={() => {
+          onSignup={() => {
             setActiveInfoModal(null)
             goToAuth('signup')
           }}
@@ -532,7 +531,7 @@ function SearchResults({
       {studioResults.length > 0 && (
         <section className="mx-auto w-full min-w-0 max-w-7xl px-4 pt-8 sm:px-6 lg:px-8">
           <SectionHeading
-            icon={Sparkles}
+            icon={SpinningDisc}
             title="Resultados no Azuri Studio"
             subtitle="Criadores independentes publicados no Azuri"
           />

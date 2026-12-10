@@ -19,6 +19,7 @@ import {
 import { recordListeningPlay } from '../../services/listeningHistory'
 import type {
   BecauseYouListened,
+  CommunityShelf,
   FeaturedRelease,
   GenreShelf,
   PersonalizedMix,
@@ -66,6 +67,10 @@ interface MainContentProps {
   newTracks: SpotifyTrack[]
   genreShelves?: GenreShelf[]
   favoriteGenres?: string[]
+  /** Título da seção de mixes (ex.: "Na sua Vibe (Trap & Funk)"). */
+  mixesTitle?: string
+  /** Lançamentos do Azuri Studio recomendados para o usuário. */
+  communityShelf?: CommunityShelf | null
   isLoading: boolean
   error: string | null
   userHandle?: string
@@ -107,6 +112,21 @@ const MIX_BADGES = [
     glow: 'shadow-[0_0_18px_rgba(251,113,133,0.45)]',
   },
 ] as const
+
+const SHELF_GRID_CLASS =
+  'grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 md:max-lg:grid-cols-3 lg:grid-cols-5'
+
+const SHELF_CARD_CLASS =
+  'group min-w-0 rounded-xl bg-white/[0.03] p-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 md:min-w-0 md:rounded-none md:bg-transparent md:p-0'
+
+const SHELF_COVER_CLASS =
+  'relative mb-2 aspect-square w-full overflow-hidden rounded-lg bg-[#111827] md:mb-3 md:rounded-xl'
+
+const SHELF_TITLE_CLASS =
+  'line-clamp-1 text-xs font-semibold text-[#F8FAFC] sm:text-sm'
+
+const SHELF_SUBTITLE_CLASS =
+  'mt-0.5 truncate text-[11px] text-[#94A3B8] sm:text-xs'
 
 function getGreeting() {
   const hour = new Date().getHours()
@@ -196,6 +216,8 @@ export function MainContent({
   newTracks,
   genreShelves = [],
   favoriteGenres = [],
+  mixesTitle = 'Recomendados para você',
+  communityShelf = null,
   isLoading,
   error,
   userHandle,
@@ -352,6 +374,14 @@ export function MainContent({
   const showGenreShelves =
     (activeFilter === 'tudo' || activeFilter === 'musicas') &&
     filteredShelves.length > 0
+  const communityPicks = useMemo(() => {
+    const picks = communityShelf?.picks ?? []
+    if (!activeGenre) return picks
+    return picks.filter((pick) => matchesUserGenres(pick.genre, [activeGenre]))
+  }, [communityShelf, activeGenre])
+  const showCommunity =
+    (activeFilter === 'tudo' || activeFilter === 'musicas') &&
+    communityPicks.length > 0
   const hasFavoriteGenres = favoriteGenres.length > 0
 
   async function handlePlayTrack(track: PlayerTrack, queue?: PlayerTrack[]) {
@@ -431,7 +461,7 @@ export function MainContent({
   }
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0B0F19] pb-36 md:pb-28">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <div
         className="pointer-events-none absolute inset-x-0 top-0 h-64 bg-gradient-to-b from-cyan-500/10 via-transparent to-transparent"
         aria-hidden
@@ -528,7 +558,7 @@ export function MainContent({
               <h3 className="mb-3 text-lg font-semibold text-[#F8FAFC]">
                 Atalhos rápidos
               </h3>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-2 lg:grid-cols-3">
                 {shortcuts.map((item) => (
                   <div
                     key={`${item.kind}-${item.id}`}
@@ -653,10 +683,10 @@ export function MainContent({
                   <h3 className="text-xl font-bold text-[#F8FAFC]">
                     {activeGenre
                       ? `Recomendados · ${activeGenre}`
-                      : 'Recomendados para você'}
+                      : mixesTitle}
                   </h3>
                 </div>
-                <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
+                <div className="no-scrollbar -mx-4 flex snap-x snap-mandatory scroll-px-4 gap-3 overflow-x-auto px-4 pt-1 pb-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 md:max-lg:grid-cols-3 lg:grid-cols-5">
                   {filteredMixes.slice(0, 5).map((mix, index) => {
                     const badge = MIX_BADGES[index] ?? MIX_BADGES[0]
                     return (
@@ -664,9 +694,9 @@ export function MainContent({
                         key={`mix-${mix.id}`}
                         type="button"
                         onClick={() => handlePlayMix(mix)}
-                        className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                        className="group min-w-[260px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[290px] md:min-w-0"
                       >
-                        <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
+                        <div className="relative mb-3 h-28 w-full overflow-hidden rounded-xl bg-[#111827] sm:h-32 md:aspect-square md:h-auto">
                           {mix.imageUrl ? (
                             <img
                               src={mix.imageUrl}
@@ -708,7 +738,7 @@ export function MainContent({
                   <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
                     {shelf.title}
                   </h3>
-                  <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
+                  <div className={SHELF_GRID_CLASS}>
                     {shelf.tracks.slice(0, 8).map((track) => {
                       const playerTrack = toPlayerTrack(track)
                       const queue = shelf.tracks.map(toPlayerTrack)
@@ -717,9 +747,9 @@ export function MainContent({
                           key={`${shelf.id}-${track.id}`}
                           type="button"
                           onClick={() => void handlePlayTrack(playerTrack, queue)}
-                          className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                          className={SHELF_CARD_CLASS}
                         >
-                          <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
+                          <div className={SHELF_COVER_CLASS}>
                             {track.albumCoverUrl ? (
                               <img
                                 src={track.albumCoverUrl}
@@ -729,7 +759,7 @@ export function MainContent({
                             ) : (
                               <div className="h-full w-full bg-[#111827]" />
                             )}
-                            <span className="absolute bottom-2 left-2 rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19]">
+                            <span className="absolute bottom-1.5 left-1.5 max-w-[85%] truncate rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19] md:bottom-2 md:left-2 md:max-w-none">
                               {shelf.genre}
                             </span>
                             <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
@@ -740,10 +770,10 @@ export function MainContent({
                               />
                             </span>
                           </div>
-                          <h4 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                          <h4 className={SHELF_TITLE_CLASS}>
                             {track.name}
                           </h4>
-                          <p className="mt-0.5 truncate text-xs text-[#94A3B8]">
+                          <p className={SHELF_SUBTITLE_CLASS}>
                             {track.artistName}
                           </p>
                         </button>
@@ -760,7 +790,7 @@ export function MainContent({
                     {shelf.title ??
                       `Porque você ouviu ${shelf.seedArtistName}`}
                   </h3>
-                  <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
+                  <div className={SHELF_GRID_CLASS}>
                     {shelf.tracks.slice(0, 8).map((track) => {
                       const playerTrack = toPlayerTrack(track)
                       const queue = shelf.tracks.map(toPlayerTrack)
@@ -771,9 +801,9 @@ export function MainContent({
                           onClick={() =>
                             void handlePlayTrack(playerTrack, queue)
                           }
-                          className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                          className={SHELF_CARD_CLASS}
                         >
-                          <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
+                          <div className={SHELF_COVER_CLASS}>
                             {track.albumCoverUrl ? (
                               <img
                                 src={track.albumCoverUrl}
@@ -791,10 +821,10 @@ export function MainContent({
                               />
                             </span>
                           </div>
-                          <h4 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                          <h4 className={SHELF_TITLE_CLASS}>
                             {track.name}
                           </h4>
-                          <p className="mt-0.5 truncate text-xs text-[#94A3B8]">
+                          <p className={SHELF_SUBTITLE_CLASS}>
                             {track.artistName}
                           </p>
                         </button>
@@ -804,12 +834,61 @@ export function MainContent({
                 </section>
               ))}
 
+            {showCommunity && communityShelf && (
+              <section>
+                <div className="mb-3">
+                  <h3 className="text-xl font-bold text-[#F8FAFC]">
+                    {communityShelf.title}
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#94A3B8] sm:text-sm">
+                    {communityShelf.subtitle}
+                  </p>
+                </div>
+                <div className={SHELF_GRID_CLASS}>
+                  {communityPicks.map((pick) => (
+                    <button
+                      key={`community-${pick.track.id}`}
+                      type="button"
+                      title={pick.reason}
+                      onClick={() =>
+                        void handlePlayTrack(
+                          pick.track,
+                          communityPicks.map((item) => item.track),
+                        )
+                      }
+                      className={SHELF_CARD_CLASS}
+                    >
+                      <div className={SHELF_COVER_CLASS}>
+                        <PlaylistCover
+                          coverUrl={pick.coverUrl}
+                          alt={pick.releaseTitle}
+                          className="h-full w-full transition-transform duration-300 group-hover:scale-105"
+                        />
+                        <span className="absolute bottom-1.5 left-1.5 max-w-[85%] truncate rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19] md:bottom-2 md:left-2 md:max-w-none">
+                          {pick.genre || 'Azuri Studio'}
+                        </span>
+                        <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                          <Play
+                            className="size-4 translate-x-px"
+                            strokeWidth={ICON_STROKE}
+                            fill="currentColor"
+                          />
+                        </span>
+                      </div>
+                      <h4 className={SHELF_TITLE_CLASS}>{pick.track.name}</h4>
+                      <p className={SHELF_SUBTITLE_CLASS}>@{pick.artistNick}</p>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {showRecent && hybridRecent.length > 0 && (
               <section>
                 <h3 className="mb-3 text-xl font-bold text-[#F8FAFC]">
                   Recém reproduzido
                 </h3>
-                <div className="no-scrollbar -mx-2 flex snap-x scroll-px-2 gap-3.5 overflow-x-auto px-2 py-3 md:mx-0 md:grid md:grid-cols-4 md:gap-4 md:overflow-visible md:px-0 md:py-0 lg:grid-cols-5">
+                <div className={SHELF_GRID_CLASS}>
                   {hybridRecent
                     .filter((item) => {
                       if (activeFilter === 'musicas') return item.kind === 'track'
@@ -832,9 +911,9 @@ export function MainContent({
                               state: { artistName: item.name },
                             })
                           }}
-                          className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                          className={SHELF_CARD_CLASS}
                         >
-                          <div className="relative mx-auto mb-3 aspect-square w-full max-w-[9rem]">
+                          <div className="relative mx-auto mb-2 aspect-square w-full max-w-[9rem] md:mb-3">
                             {item.imageUrl ? (
                               <img
                                 src={item.imageUrl}
@@ -850,10 +929,10 @@ export function MainContent({
                               </div>
                             )}
                           </div>
-                          <h4 className="truncate text-center text-sm font-semibold text-[#F8FAFC]">
+                          <h4 className={`${SHELF_TITLE_CLASS} text-center`}>
                             {item.name}
                           </h4>
-                          <p className="mt-0.5 text-center text-xs text-[#94A3B8]">
+                          <p className="mt-0.5 text-center text-[11px] text-[#94A3B8] sm:text-xs">
                             Artista
                           </p>
                         </button>
@@ -862,9 +941,9 @@ export function MainContent({
                           key={`recent-track-${item.id}`}
                           type="button"
                           onClick={() => void handlePlayTrack(item.track, [item.track])}
-                          className="group min-w-[145px] shrink-0 snap-start text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 sm:min-w-[165px] md:min-w-0"
+                          className={SHELF_CARD_CLASS}
                         >
-                          <div className="relative mb-3 aspect-square overflow-hidden rounded-xl bg-[#111827]">
+                          <div className={SHELF_COVER_CLASS}>
                             {item.imageUrl ? (
                               <img
                                 src={item.imageUrl}
@@ -882,10 +961,10 @@ export function MainContent({
                               />
                             </span>
                           </div>
-                          <h4 className="truncate text-sm font-semibold text-[#F8FAFC]">
+                          <h4 className={SHELF_TITLE_CLASS}>
                             {item.name}
                           </h4>
-                          <p className="mt-0.5 truncate text-xs text-[#94A3B8]">
+                          <p className={SHELF_SUBTITLE_CLASS}>
                             {item.subtitle}
                           </p>
                         </button>
@@ -1081,6 +1160,7 @@ function buildHybridRecent({
           artists: play.artists,
           album: play.album,
           duration_ms: play.duration_ms,
+          audioUrl: play.audioUrl,
         },
       })
     } else {

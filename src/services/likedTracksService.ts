@@ -2,9 +2,8 @@ import {
   APPWRITE_DATABASE_ID,
   LIKED_TRACKS_TABLE_ID,
   ID,
-  Permission,
   Query,
-  Role,
+  ownerPermissions,
   tablesDB,
   type LikedTrackRow,
 } from '../lib/appwrite'
@@ -34,6 +33,18 @@ const syncInFlight = new Map<string, Promise<void>>()
 
 /** Evita spam de warn 401 enquanto a sessão/banco sincroniza. */
 let likedAuthFailureSilenced = false
+
+/**
+ * Cache de schema da sessão: false após o Appwrite rejeitar album/release_date,
+ * para as próximas curtidas irem direto sem esses campos (sem 400 repetidos).
+ */
+let supportsExtendedMetadata = true
+
+function isUnknownExtendedAttributeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const message = String((error as { message?: string }).message ?? '')
+  return /unknown attribute:?\s*"?(album|release_date)"?/i.test(message)
+}
 
 function isUnauthorizedError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
@@ -222,44 +233,38 @@ async function createLikedTrackRemote(
   if (existing) return
 
   const meta = buildRemotePayload(track)
-  const permissions = [
-    Permission.read(Role.user(userId)),
-    Permission.update(Role.user(userId)),
-    Permission.delete(Role.user(userId)),
-  ]
+  const { album: _a, release_date: _r, ...core } = meta
+  void _a
+  void _r
+  const permissions = ownerPermissions(userId)
+
+  const insert = (fields: typeof core | typeof meta) =>
+    tablesDB.createRow({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LIKED_TRACKS_TABLE_ID,
+      rowId: ID.unique(),
+      data: {
+        user_id: userId,
+        track_id: track.id,
+        ...fields,
+        liked_at: likedAtIso,
+      },
+      permissions,
+    })
+
+  if (!supportsExtendedMetadata) {
+    await insert(core)
+    return
+  }
 
   try {
-    await tablesDB.createRow({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: LIKED_TRACKS_TABLE_ID,
-      rowId: ID.unique(),
-      data: {
-        user_id: userId,
-        track_id: track.id,
-        ...meta,
-        liked_at: likedAtIso,
-      },
-      permissions,
-    })
+    await insert(meta)
   } catch (error) {
-    // Tabela ainda sem atributos album/release_date — grava o núcleo.
-    const { album: _a, release_date: _r, ...core } = meta
-    void _a
-    void _r
-    await tablesDB.createRow({
-      databaseId: APPWRITE_DATABASE_ID,
-      tableId: LIKED_TRACKS_TABLE_ID,
-      rowId: ID.unique(),
-      data: {
-        user_id: userId,
-        track_id: track.id,
-        ...core,
-        liked_at: likedAtIso,
-      },
-      permissions,
-    })
+    if (!isUnknownExtendedAttributeError(error)) throw error
+    supportsExtendedMetadata = false
+    await insert(core)
     console.info(
-      '[Azuri] liked_tracks sem album/release_date no schema — gravado sem esses campos',
+      '[Azuri] liked_tracks sem album/release_date no schema — próximas curtidas da sessão irão sem esses campos',
       error instanceof Error ? error.message : error,
     )
   }

@@ -2,6 +2,7 @@ import { FileText, ListMusic, Loader2, Mic2, Radio, Search as SearchIcon, X } fr
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { AuthModal, type AuthMode, type InfoModalKey } from '../components/AuthModal'
+import { AzuriInfoModal } from '../components/AzuriInfoModal'
 import { LandingFooter } from '../components/landing/LandingFooter'
 import { LandingHeader, type LandingNavTarget } from '../components/landing/LandingHeader'
 import { LyricsResultRow } from '../components/liveLyrics/LyricsResultRow'
@@ -14,8 +15,6 @@ import {
   type LiveLyricsSearchState,
 } from '../hooks/useLiveLyrics'
 import type { LiveLyricsTrack } from '../services/liveLyricsService'
-import { InfoModal } from './Landing'
-
 const QUICK_PICKS = [
   { label: 'Blinding Lights', artist: 'The Weeknd' },
   { label: 'Shape of You', artist: 'Ed Sheeran' },
@@ -44,7 +43,7 @@ export function LiveLyrics() {
   const searchQuery = searchParams.get('q') ?? ''
   const search = useLiveLyricsSearch(searchQuery)
   const lyrics = useTrackLyrics(selected)
-  const preview = useGuestPreview()
+  const preview = useGuestPreview({ unlimited: isAuthenticated })
   const { pause: pausePreview } = preview
 
   useEffect(() => {
@@ -197,6 +196,7 @@ export function LiveLyrics() {
               preview={preview}
               onSignup={() => goToAuth('signup')}
               onSearchAgain={focusSearch}
+              fullAccess={isAuthenticated}
             />
           </div>
         </section>
@@ -217,10 +217,10 @@ export function LiveLyrics() {
       />
 
       {activeInfoModal && (
-        <InfoModal
-          modalKey={activeInfoModal}
+        <AzuriInfoModal
+          initialTab={activeInfoModal}
           onClose={() => setActiveInfoModal(null)}
-          onStudioCta={() => {
+          onSignup={() => {
             setActiveInfoModal(null)
             goToAuth('signup')
           }}

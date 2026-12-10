@@ -158,9 +158,9 @@ function EqSlider({
         aria-label={`${hint} (${label})`}
         onChange={(event) => onChange(Number(event.target.value))}
         style={{
-          background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${percent}%, rgba(255,255,255,0.12) ${percent}%, rgba(255,255,255,0.12) 100%)`,
+          backgroundImage: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${percent}%, rgba(255,255,255,0.12) ${percent}%, rgba(255,255,255,0.12) 100%)`,
         }}
-        className="h-1.5 w-full cursor-pointer touch-manipulation appearance-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/40 [&::-moz-range-thumb]:size-5 sm:[&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_10px_rgba(34,211,238,0.65)] sm:[&::-webkit-slider-thumb]:size-4"
+        className="h-1.5 w-full cursor-pointer touch-manipulation appearance-none rounded-full outline-none max-lg:h-11 max-lg:bg-clip-content max-lg:py-[19px] focus-visible:ring-2 focus-visible:ring-cyan-400/40 [&::-moz-range-thumb]:size-5 sm:[&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_10px_rgba(34,211,238,0.65)] sm:[&::-webkit-slider-thumb]:size-4"
       />
     </div>
   )
@@ -321,7 +321,7 @@ export function Settings() {
   }
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 bg-gradient-to-b from-[#1E293B] via-[#0B0F19] to-[#0B0F19] pb-36 md:pb-28">
+    <div className="min-h-0 min-w-0 flex-1 bg-gradient-to-b from-[#1E293B] via-[#0B0F19] to-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       <div className="mx-auto min-w-0 max-w-3xl px-4 pt-2 md:px-8 md:pt-4">
         <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
           <div>
@@ -496,9 +496,9 @@ export function Settings() {
                 handleCrossfade(Number(event.target.value))
               }
               style={{
-                background: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) 100%)`,
+                backgroundImage: `linear-gradient(to right, #22d3ee 0%, #22d3ee ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) ${(settings.crossfadeSeconds / 12) * 100}%, rgba(255,255,255,0.15) 100%)`,
               }}
-              className="h-1.5 w-full cursor-pointer touch-manipulation appearance-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/40 [&::-moz-range-thumb]:size-5 sm:[&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_8px_rgba(34,211,238,0.6)] sm:[&::-webkit-slider-thumb]:size-4"
+              className="h-1.5 w-full cursor-pointer touch-manipulation appearance-none rounded-full outline-none max-lg:h-11 max-lg:bg-clip-content max-lg:py-[19px] focus-visible:ring-2 focus-visible:ring-cyan-400/40 [&::-moz-range-thumb]:size-5 sm:[&::-moz-range-thumb]:size-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:shadow-[0_0_8px_rgba(34,211,238,0.6)] sm:[&::-webkit-slider-thumb]:size-4"
             />
           </div>
         </section>
