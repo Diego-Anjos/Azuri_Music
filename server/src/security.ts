@@ -7,6 +7,9 @@ import type express from 'express'
 
 const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173']
 
+/** Produção e previews do projeto na Vercel (ex.: azuri-music-git-main-xyz.vercel.app). */
+const VERCEL_ORIGIN_PATTERN = /^https:\/\/azuri-music(-[a-z0-9-]+)?\.vercel\.app$/
+
 export function isProduction(): boolean {
   return process.env.NODE_ENV === 'production'
 }
@@ -45,6 +48,7 @@ export function isOriginAllowed(origin: string | undefined | null): boolean {
   if (!origin) return false
   const normalized = normalizeOrigin(origin)
   if (getAllowedOrigins().has(normalized)) return true
+  if (VERCEL_ORIGIN_PATTERN.test(normalized)) return true
   return !isProduction() && isLoopbackOrigin(normalized)
 }
 
