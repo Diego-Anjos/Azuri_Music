@@ -8,7 +8,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { AuthModal, type AuthMode, type InfoModalKey } from '../components/AuthModal'
 import { CoverImage } from '../components/CoverImage'
@@ -179,17 +179,12 @@ export function Explore() {
     document.getElementById(RESULTS_ANCHOR)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  function handleHeaderSearch(event: FormEvent) {
-    event.preventDefault()
-    scrollToResults()
-  }
-
   function handleNavigate(target: LandingNavTarget) {
     if (target === 'explorar') {
       window.scrollTo({ top: 0, behavior: 'smooth' })
       return
     }
-    navigate('/', { state: { scrollTo: target } })
+    navigate('/lyrics')
   }
 
   function selectGenre(id: GenreFilterId) {
@@ -213,9 +208,6 @@ export function Explore() {
       <LandingHeader
         activeNav="explorar"
         onNavigate={handleNavigate}
-        searchValue={searchQuery}
-        onSearchChange={setSearchQuery}
-        onSearchSubmit={handleHeaderSearch}
         onLogin={() => goToAuth('login')}
         onSignup={() => goToAuth('signup')}
         onUpload={() => goToAuth('signup')}

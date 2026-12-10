@@ -23,12 +23,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import {
-  useEffect,
-  useId,
-  useState,
-  type FormEvent,
-} from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
   AuthModal,
@@ -214,14 +209,12 @@ export function Landing() {
     setAuthModalMode,
   } = useAuth()
   const [preview, setPreview] = useState<DevicePreview>('desktop')
-  const [searchQuery, setSearchQuery] = useState('')
   const [activeInfoModal, setActiveInfoModal] = useState<InfoModalKey | null>(
     null,
   )
 
   // Visitante tentou abrir rota privada manualmente → pede login.
   // Nunca durante o logout (RequireAuth já redireciona sem openAuth).
-  // Vindo de /explore pelos links "Letras ao Vivo" / "Para Criadores".
   useEffect(() => {
     const state = location.state as { scrollTo?: string } | null
     if (!state?.scrollTo) return
@@ -258,23 +251,21 @@ export function Landing() {
     setActiveInfoModal(null)
   }
 
-  function goToExplore(query = '') {
-    const q = query.trim()
-    navigate(q ? `/explore?q=${encodeURIComponent(q)}` : '/explore')
-  }
-
-  function handleSearchSubmit(event: FormEvent) {
-    event.preventDefault()
-    goToExplore(searchQuery)
+  function goToExplore() {
+    navigate('/explore')
   }
 
   function scrollTo(id: string) {
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
+  function goToLiveLyrics() {
+    navigate('/lyrics')
+  }
+
   function handleNavigate(target: LandingNavTarget) {
     if (target === 'explorar') goToExplore()
-    else scrollTo(target)
+    else goToLiveLyrics()
   }
 
   return (
@@ -283,9 +274,6 @@ export function Landing() {
 
       <LandingHeader
         onNavigate={handleNavigate}
-        searchValue={searchQuery}
-        onSearchChange={setSearchQuery}
-        onSearchSubmit={handleSearchSubmit}
         onLogin={() => openAuth('login')}
         onSignup={() => openAuth('signup')}
         onUpload={() => requireAuth('signup')}
@@ -481,7 +469,7 @@ export function Landing() {
               title="Letras sincronizadas. Sinta cada verso ao vivo."
               body="Acompanhe a letra linha por linha no ritmo exato da batida, com ajuste fino de tempo e modo karaoke imersivo."
               linkLabel="Testar letras ao vivo →"
-              onLink={() => requireAuth('login')}
+              onLink={goToLiveLyrics}
             />
           </div>
         </section>

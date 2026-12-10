@@ -23,6 +23,7 @@ import { Explore } from './pages/Explore'
 import { Home } from './pages/Home'
 import { Landing } from './pages/Landing'
 import { Library } from './pages/Library'
+import { LiveLyrics } from './pages/LiveLyrics'
 import { Playlist } from './pages/Playlist'
 import { Profile } from './pages/Profile'
 import { Pulse } from './pages/Pulse'
@@ -243,6 +244,7 @@ function AppRoutes() {
           <Route path="/" element={<PublicLanding />} />
           <Route path="/welcome" element={<PublicLanding />} />
           <Route path="/explore" element={<PublicExplore />} />
+          <Route path="/lyrics" element={<LiveLyrics />} />
           {/* Same-origin bridge para YouTube embed (Document PiP / Erro 153) */}
           <Route path="/video-embed" element={<VideoEmbed />} />
 

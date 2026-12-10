@@ -1,23 +1,18 @@
-import { Search as SearchIcon, UploadCloud } from 'lucide-react'
-import type { FormEvent } from 'react'
+import { UploadCloud } from 'lucide-react'
 import { Link } from 'react-router-dom'
 
 const ICON_STROKE = 1.5
 
-export type LandingNavTarget = 'explorar' | 'letras' | 'estudio'
+export type LandingNavTarget = 'explorar' | 'letras'
 
 const NAV_ITEMS: { id: LandingNavTarget; label: string }[] = [
   { id: 'explorar', label: 'Explorar' },
   { id: 'letras', label: 'Letras ao Vivo' },
-  { id: 'estudio', label: 'Para Criadores' },
 ]
 
 type LandingHeaderProps = {
   activeNav?: LandingNavTarget
   onNavigate: (target: LandingNavTarget) => void
-  searchValue: string
-  onSearchChange: (value: string) => void
-  onSearchSubmit: (event: FormEvent) => void
   onLogin: () => void
   onSignup: () => void
   onUpload: () => void
@@ -28,9 +23,6 @@ type LandingHeaderProps = {
 export function LandingHeader({
   activeNav,
   onNavigate,
-  searchValue,
-  onSearchChange,
-  onSearchSubmit,
   onLogin,
   onSignup,
   onUpload,
@@ -39,19 +31,19 @@ export function LandingHeader({
   return (
     <header className="sticky top-0 z-40 border-b border-white/5 bg-[#080B12]/80 backdrop-blur-xl">
       <div className="mx-auto flex h-20 w-full max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-        <div className="flex min-w-0 shrink items-center gap-6">
+        <div className="flex min-w-0 items-center gap-4 sm:gap-6">
           <Link to="/" className="flex shrink-0 items-center gap-2.5">
             <img
               src="/logo.png"
               alt="Azuri Music"
               className="h-10 w-10 object-contain drop-shadow-[0_0_12px_rgba(34,211,238,0.5)]"
             />
-            <span className="hidden bg-gradient-to-r from-white to-cyan-400 bg-clip-text text-lg font-bold tracking-tight text-transparent sm:inline">
+            <span className="hidden whitespace-nowrap bg-gradient-to-r from-white to-cyan-400 bg-clip-text text-lg font-bold tracking-tight text-transparent sm:inline">
               Azuri Music
             </span>
           </Link>
 
-          <nav className="hidden items-center gap-5 text-sm text-gray-400 lg:flex">
+          <nav className="hidden items-center gap-5 whitespace-nowrap text-sm text-gray-400 md:flex">
             {NAV_ITEMS.map((item) => {
               const active = item.id === activeNav
               return (
@@ -73,30 +65,11 @@ export function LandingHeader({
           </nav>
         </div>
 
-        <form
-          onSubmit={onSearchSubmit}
-          role="search"
-          className="hidden min-w-0 flex-1 max-w-md items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm transition-colors focus-within:border-cyan-400/60 md:flex lg:px-4"
-        >
-          <SearchIcon
-            className="h-4 w-4 shrink-0 text-gray-500"
-            strokeWidth={ICON_STROKE}
-          />
-          <input
-            type="search"
-            value={searchValue}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Pesquisar artistas, faixas ou álbuns..."
-            aria-label="Pesquisar no Azuri Music"
-            className="w-full min-w-0 bg-transparent text-white outline-none placeholder:text-gray-500"
-          />
-        </form>
-
         <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           <button
             type="button"
             onClick={onLogin}
-            className="shrink-0 px-2 py-2 text-sm text-white transition-colors hover:text-cyan-400 sm:px-3"
+            className="shrink-0 whitespace-nowrap px-2 py-2 text-sm text-white transition-colors hover:text-cyan-400 sm:px-3"
           >
             Entrar
           </button>
