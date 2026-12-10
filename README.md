@@ -9,16 +9,6 @@
 </p>
 
 <p align="center">
-  <a href="#-visão-geral-e-arquitetura">Arquitetura</a> •
-  <a href="#-módulos-e-funcionalidades">Funcionalidades</a> •
-  <a href="#-estrutura-de-pastas">Estrutura</a> •
-  <a href="#-instalação-e-execução">Instalação</a> •
-  <a href="#-variáveis-de-ambiente">Variáveis de Ambiente</a> •
-  <a href="#-deploy">Deploy</a> •
-  <a href="#-segurança--privacidade">Segurança</a>
-</p>
-
-<p align="center">
   <img src="https://img.shields.io/badge/React_19-61DAFB?style=for-the-badge&logo=react&logoColor=000" alt="React" />
   <img src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=fff" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Vite-646CFF?style=for-the-badge&logo=vite&logoColor=fff" alt="Vite" />
