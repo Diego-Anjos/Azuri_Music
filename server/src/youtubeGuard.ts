@@ -88,6 +88,11 @@ export function ytDlpCookieArgs(): string[] {
   return []
 }
 
+/** Render sem cookies: IP de datacenter cai no anti-bot em todo yt-dlp YouTube. */
+export function isRenderWithoutYoutubeCookies(): boolean {
+  return Boolean(process.env.RENDER) && ytDlpCookieArgs().length === 0
+}
+
 export type PlayDlYoutubeVideo = {
   id?: string
   title?: string | null

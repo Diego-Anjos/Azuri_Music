@@ -1,4 +1,5 @@
 import { STREAM_API_URL } from '../lib/apiConfig'
+import { fetchWithColdStartRetry } from '../lib/apiFetch'
 import { getAudioSettings } from './audioSettingsService'
 
 const RESOLVE_URL = `${STREAM_API_URL}/api/stream/resolve`
@@ -518,9 +519,10 @@ async function fetchResolvedMatch(
   params: URLSearchParams,
 ): Promise<ResolvedAudioMatch | null> {
   try {
-    const response = await fetch(`${RESOLVE_URL}?${params.toString()}`, {
-      headers: { Accept: 'application/json' },
-    })
+    const response = await fetchWithColdStartRetry(
+      `${RESOLVE_URL}?${params.toString()}`,
+      { headers: { Accept: 'application/json' } },
+    )
 
     let data: ResolveResponse | null = null
 

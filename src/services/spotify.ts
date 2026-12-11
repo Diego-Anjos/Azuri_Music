@@ -1,4 +1,5 @@
 import { STREAM_API_URL } from '../lib/apiConfig'
+import { fetchWithColdStartRetry } from '../lib/apiFetch'
 
 export interface SpotifyPlaylist {
   id: string
@@ -575,7 +576,7 @@ async function spotifyApiFetch(
   const fetchViaBackend = async (proxyUrl: string): Promise<Response | null> => {
     let response: Response
     try {
-      response = await fetch(proxyUrl)
+      response = await fetchWithColdStartRetry(proxyUrl)
     } catch {
       // Backend offline (dev): cai para a api.spotify.com na fila sequencial
       return enqueueSpotifyRequest(fetchDirect)
@@ -604,7 +605,9 @@ type SpotifyAccessTokenPayload = Pick<SpotifyTokenResponse, 'access_token' | 'ex
 async function requestBackendSpotifyToken(): Promise<SpotifyAccessTokenPayload | null> {
   let response: Response
   try {
-    response = await fetch(BACKEND_SPOTIFY_TOKEN_URL, { cache: 'no-store' })
+    response = await fetchWithColdStartRetry(BACKEND_SPOTIFY_TOKEN_URL, {
+      cache: 'no-store',
+    })
   } catch {
     return null
   }

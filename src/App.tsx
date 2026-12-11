@@ -10,6 +10,7 @@ import {
 import { AzuriToastHost } from './components/AzuriToast'
 import { LyricsView } from './components/LyricsView'
 import { VideoStageView } from './components/VideoStageView'
+import { pingApiHealth } from './lib/apiFetch'
 import { AppLayout } from './components/layout/AppLayout'
 import {
   AUTH_BOOT_FAILSAFE_MS,
@@ -287,6 +288,11 @@ function AppShell() {
 }
 
 function App() {
+  // Acorda o backend no Render (cold start) enquanto a Home carrega
+  useEffect(() => {
+    pingApiHealth()
+  }, [])
+
   // AuthProvider envolve TUDO (incluindo Router) para useAuth nunca ficar órfão.
   return (
     <AuthProvider>

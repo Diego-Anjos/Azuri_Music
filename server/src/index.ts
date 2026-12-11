@@ -21,6 +21,7 @@ import ffmpegStaticImport from 'ffmpeg-static'
 import {
   YoutubeBotBlockError,
   initYtDlpCookiesFromEnv,
+  isRenderWithoutYoutubeCookies,
   isYoutubeBotBlockError,
   isYoutubeBotBlockMessage,
   isYoutubeBotBlocked,
@@ -154,6 +155,11 @@ function serverLyricsLog(...args: unknown[]) {
 app.use(securityHeaders)
 app.use(originGuard)
 app.use(cors(corsOptions))
+// Wake-up (Render free tier): nenhuma consulta externa
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({ ok: true })
+})
 app.use('/api/stream', streamRateLimiter)
 app.use('/api/spotify', spotifyRateLimiter)
 // Respostas repetidas do Spotify saem da memória (evita 429 no upstream)
@@ -248,6 +254,17 @@ function applyBotLockToAttemptQueue(
     ...remaining,
     ...extraSoundCloud,
   )
+}
+
+/** Remove da fila (a partir de `fromIndex`) os YouTube restantes — inclusive em recovery. */
+function dropRemainingYoutubeAttempts(
+  attempts: ResolvedStream[],
+  fromIndex: number,
+): void {
+  const remaining = attempts
+    .slice(fromIndex)
+    .filter((item) => item.source !== 'youtube')
+  attempts.splice(fromIndex, attempts.length - fromIndex, ...remaining)
 }
 
 /** Args YouTube para yt-dlp: player_client + cookies opcionais (ver ytDlpCookieArgs). */
@@ -1026,6 +1043,57 @@ function relaxStreamTitle(title: string): string {
     .replace(/[!?！？~〜～[\]【】]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+const EMBEDDED_TITLE_VERSION_RE =
+  /\b(remix|mix|edit|version|ver|cover|live|instrumental|karaoke|acoustic|remaster(?:ed)?|bootleg|flip|vip|extended|radio|sped|slowed|nightcore|reverb|feat|ft|prod)\b/i
+
+/**
+ * Upload SoundCloud de terceiro: title "ArtistaReal - Faixa" com uploader em
+ * `artist` (ex.: "Usada Pekora - Peko Rap" / "Kusozako"). Separa o artista
+ * embutido e o põe como principal; o uploader segue como crédito secundário.
+ */
+function withEmbeddedArtistFromTitle(
+  input: StreamResolveInput,
+): StreamResolveInput {
+  const rawTitle = (input.title ?? '').trim()
+  const match = rawTitle.match(/^(.+?)\s+[-–—]\s+(.+)$/)
+  if (!match) return input
+  const embeddedArtist = match[1].trim()
+  const trackTitle = match[2].trim()
+  const uploader = (input.artist ?? '').trim()
+  if (
+    !embeddedArtist ||
+    !trackTitle ||
+    embeddedArtist.length > 60 ||
+    embeddedArtist.split(/\s+/).length > 5 ||
+    EMBEDDED_TITLE_VERSION_RE.test(trackTitle)
+  ) {
+    return input
+  }
+  if (uploader) {
+    const a = uploader.toLowerCase()
+    const b = embeddedArtist.toLowerCase()
+    if (
+      a === b ||
+      a.includes(b) ||
+      b.includes(a) ||
+      isArtistMatch(uploader, embeddedArtist) ||
+      trackTitle.toLowerCase().includes(a)
+    ) {
+      return input
+    }
+  }
+  console.log(
+    `[stream] Título "${rawTitle}" → artista alternativo "${embeddedArtist}" + faixa "${trackTitle}" (uploader "${uploader || 'n/a'}")`,
+  )
+  const artist = uploader ? `${embeddedArtist}, ${uploader}` : embeddedArtist
+  return {
+    ...input,
+    title: trackTitle,
+    artist,
+    query: `${embeddedArtist} ${trackTitle}`,
+  }
 }
 
 /**
@@ -2450,8 +2518,9 @@ type CollectedStreamCandidates = {
 
 /** Primeira busca com o título original; se zerar, repete com o título base. */
 async function collectStreamCandidates(
-  input: StreamResolveInput,
+  rawInput: StreamResolveInput,
 ): Promise<CollectedStreamCandidates> {
+  const input = withEmbeddedArtistFromTitle(rawInput)
   const first = await collectStreamCandidatesOnce(input)
   // No cooldown a busca leve já tem seu próprio fallback (só título) — resposta < 1s
   if (first.ranked.length > 0 || isYoutubeBotBlocked()) return first
@@ -2639,21 +2708,36 @@ async function collectStreamCandidatesOnce(
 
     await searchLight(uniqueLight, primaryQuery)
 
-    // Título longo e distintivo: busca com artista vazia → tenta só o título limpo
+    // Sem resultados, ou sem YouTube embedável (uploader SC ≠ canal YouTube):
+    // tenta só o título limpo antes de desistir
     let titleOnlyQuery: string | null = null
+    let ranked = rankLight()
+    const hasEmbeddableYoutube = ranked.some(
+      (item) => item.source === 'youtube' && YOUTUBE_EMBED_ID_RE.test(item.videoId),
+    )
     if (
-      candidates.length === 0 &&
+      !hasEmbeddableYoutube &&
       primaryArtist &&
-      cleanTitle.split(/\s+/).filter(Boolean).length >= 3
+      cleanTitle &&
+      cleanTitle.toLowerCase() !== primaryQuery.toLowerCase()
     ) {
       titleOnlyQuery = cleanTitle
       console.log(
-        `[stream] Busca leve sem resultados com artista — fallback só título "${cleanTitle}"`,
+        `[stream] Busca leve sem YouTube embedável (raw=${candidates.length}) — fallback só título "${cleanTitle}"`,
       )
-      await searchLight([cleanTitle], cleanTitle)
+      if (candidates.length === 0) {
+        await searchLight([cleanTitle], cleanTitle)
+      } else {
+        pushUniqueCandidates(
+          candidates,
+          seenIds,
+          await searchYoutubeWebLight(cleanTitle, 6),
+        )
+      }
+      ranked = rankLight()
     }
 
-    const ranked = rankLight()
+
     console.log('[stream.debug]', {
       event: 'light_candidates',
       query: primaryQuery,
@@ -3295,6 +3379,25 @@ async function resolveStreamResultUncached(
   }
   let youtubeBotFailure = false
 
+  // Anti-bot num candidato YouTube = todos os demais também falhariam (mesmo IP):
+  // aborta a fila e devolve o embed do YouTube de maior score
+  const abortYoutubeAfterBotFailure = (index: number): ResolvedStream | null => {
+    youtubeBotFailure = true
+    if (input.excludeSource !== 'youtube') {
+      const embed =
+        buildYoutubeEmbedFallback(ranked) ??
+        buildYoutubeEmbedFallback(rankYoutubeByTitleAndDuration(collected, input))
+      if (embed) {
+        console.warn(
+          `[stream] Anti-bot no YouTube — loop interrompido, youtube-embed score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
+        )
+        return embed
+      }
+    }
+    dropRemainingYoutubeAttempts(attempts, index + 1)
+    return null
+  }
+
   for (let i = 0; i < attempts.length; i += 1) {
     applyBotLockToAttemptQueue(attempts, i, ranked, botLockOpts)
     const candidate = attempts[i]
@@ -3317,6 +3420,13 @@ async function resolveStreamResultUncached(
       )
       youtubeBotFailure = true
       settledKeys.add(attemptKey)
+      continue
+    }
+    if (attemptSource === 'youtube' && isRenderWithoutYoutubeCookies()) {
+      markYoutubeBotBlocked('render-sem-cookies')
+      settledKeys.add(attemptKey)
+      const embed = abortYoutubeAfterBotFailure(i)
+      if (embed) return embed
       continue
     }
     try {
@@ -3378,13 +3488,15 @@ async function resolveStreamResultUncached(
       return candidate
     } catch (error) {
       settledKeys.add(attemptKey)
-      if (attemptSource === 'youtube' && isYoutubeBotBlockError(error)) {
-        youtubeBotFailure = true
-      }
       console.warn(
         `[stream] Resolve candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
       )
+      if (attemptSource === 'youtube' && isYoutubeBotBlockError(error)) {
+        markYoutubeBotBlocked('resolve')
+        const embed = abortYoutubeAfterBotFailure(i)
+        if (embed) return embed
+      }
     }
   }
 
@@ -3501,7 +3613,8 @@ function rankYoutubeByTitleAndDuration(
   collected: CollectedStreamCandidates,
   input: StreamResolveInput,
 ): ResolvedStream[] {
-  const expectedTitle = (input.title ?? input.query).trim()
+  const identity = withEmbeddedArtistFromTitle(input)
+  const expectedTitle = (identity.title ?? identity.query).trim()
   if (!expectedTitle) return []
   const seenIds = new Set<string>()
   const youtube: StreamCandidate[] = []
@@ -3921,6 +4034,15 @@ async function resolveAndProxyPlayableStreamInner(
       settledKeys.add(attemptKey)
       continue
     }
+    if (attempt.source === 'youtube' && isRenderWithoutYoutubeCookies()) {
+      markYoutubeBotBlocked('render-sem-cookies')
+      console.warn(
+        `[stream] Proxy: Render sem cookies — YouTube descartado da fila → "${attempt.title}"`,
+      )
+      settledKeys.add(attemptKey)
+      dropRemainingYoutubeAttempts(attempts, i + 1)
+      continue
+    }
     if (
       attempt.source === 'soundcloud' &&
       attempt.duration > 0 &&
@@ -4018,6 +4140,10 @@ async function resolveAndProxyPlayableStreamInner(
         `[stream] Candidato direto falhou (${attempt.source}):`,
         error instanceof Error ? error.message : error,
       )
+      if (attempt.source === 'youtube' && isYoutubeBotBlockError(error)) {
+        markYoutubeBotBlocked('proxy')
+        dropRemainingYoutubeAttempts(attempts, i + 1)
+      }
     }
   }
 
