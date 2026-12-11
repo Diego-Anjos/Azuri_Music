@@ -59,10 +59,10 @@ export function useYoutubeEmbedPlayback({
           onEndedRef.current()
         }
       },
-      onError: () => {
-        // 101/150 (embed desativado), 100 (removido), 5 (HTML5) → próxima alternativa
+      onError: (code) => {
+        // 100/101/150 (removido / embed bloqueado) → novo resolve; 2/5 → próxima alternativa
         if (!isEmbedCurrent()) return
-        void usePlayerStore.getState().handleYoutubeEmbedError()
+        void usePlayerStore.getState().handleYoutubeEmbedError(code)
       },
     })
     return () => setYoutubeEmbedHandlers({})

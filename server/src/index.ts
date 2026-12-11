@@ -820,6 +820,12 @@ type StreamResolveInput = {
   bypassCache?: boolean
   /** Força pipe yt-dlp|ffmpeg→mp3 (recovery SC / sem CDN direto). */
   forceTranscode?: boolean
+  /** videoIds YouTube com embed bloqueado no cliente (YT.Player 100/101/150). */
+  excludeVideoIds?: string[]
+}
+
+function isExcludedVideoId(input: StreamResolveInput, videoId: string): boolean {
+  return Boolean(input.excludeVideoIds?.includes(videoId))
 }
 
 const STREAM_RESOLVE_CACHE_TTL_MS = 1000 * 60 * 45
@@ -854,6 +860,7 @@ function streamParamsKey(input: StreamResolveInput): string {
     input.excludeSource ?? '',
     input.bypassCache ? 'bypass' : '',
     input.forceTranscode ? 'transcode' : '',
+    input.excludeVideoIds?.join(',') ?? '',
   ].join('::')
 }
 
@@ -1939,6 +1946,19 @@ function parseBypassCache(value: unknown): boolean {
   return normalized === '1' || normalized === 'true' || normalized === 'yes'
 }
 
+const MAX_EXCLUDED_VIDEO_IDS = 20
+
+/** `excludeVideoIds=a,b,c` (ou repetido) → videoIds YouTube válidos, sem duplicatas. */
+function parseExcludeVideoIds(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : [value]
+  const ids = raw
+    .filter((item): item is string => typeof item === 'string')
+    .flatMap((item) => item.split(','))
+    .map((item) => item.trim())
+    .filter((item) => /^[A-Za-z0-9_-]{11}$/.test(item))
+  return [...new Set(ids)].slice(0, MAX_EXCLUDED_VIDEO_IDS)
+}
+
 function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
   const title = sanitizeSearchText(req.query.title)
   const artist = sanitizeSearchText(req.query.artist)
@@ -1955,6 +1975,7 @@ function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
     preferSource && preferSource === excludeSource ? undefined : preferSource
 
   const forceTranscode = parseBypassCache(req.query.forceTranscode)
+  const excludeVideoIds = parseExcludeVideoIds(req.query.excludeVideoIds)
   return {
     query,
     title: title || undefined,
@@ -1966,6 +1987,7 @@ function readStreamQueryInput(req: express.Request): StreamResolveInput | null {
     // forceTranscode implica revalidar (sem winner cache CDN/progressivo)
     bypassCache: forceTranscode || parseBypassCache(req.query.bypassCache),
     forceTranscode,
+    ...(excludeVideoIds.length > 0 ? { excludeVideoIds } : {}),
   }
 }
 
@@ -2648,7 +2670,8 @@ async function collectStreamCandidatesOnce(
   ].filter((item): item is string => Boolean(item))
 
   const uniqueQueries = [...new Set(searchVariants)]
-  const seenIds = new Set<string>()
+  // videoIds vetados pelo cliente nunca entram no pool
+  const seenIds = new Set<string>(input.excludeVideoIds ?? [])
   const candidates: StreamCandidate[] = []
 
   // Cooldown anti-bot: só HTTP leve (SoundCloud API + HTML do YouTube),
@@ -2712,11 +2735,13 @@ async function collectStreamCandidatesOnce(
     // tenta só o título limpo antes de desistir
     let titleOnlyQuery: string | null = null
     let ranked = rankLight()
-    const hasEmbeddableYoutube = ranked.some(
-      (item) => item.source === 'youtube' && YOUTUBE_EMBED_ID_RE.test(item.videoId),
-    )
+    const hasEmbeddableYoutube = () =>
+      ranked.some(
+        (item) =>
+          item.source === 'youtube' && YOUTUBE_EMBED_ID_RE.test(item.videoId),
+      )
     if (
-      !hasEmbeddableYoutube &&
+      !hasEmbeddableYoutube() &&
       primaryArtist &&
       cleanTitle &&
       cleanTitle.toLowerCase() !== primaryQuery.toLowerCase()
@@ -2737,11 +2762,36 @@ async function collectStreamCandidatesOnce(
       ranked = rankLight()
     }
 
+    // Ainda sem YouTube embedável (ex.: "mikeeysmind GTA IV"): busca ampla
+    // "${title} ${artist}" com título original e mais resultados antes do 404
+    let broadQuery: string | null = null
+    if (!hasEmbeddableYoutube()) {
+      const candidateBroad = sanitizeYtSearchText(
+        [expectedTitle, expectedArtist].filter(Boolean).join(' '),
+      ).trim()
+      const alreadyTried = [...uniqueLight, titleOnlyQuery]
+        .filter((q): q is string => Boolean(q))
+        .map((q) => q.toLowerCase())
+      if (candidateBroad && !alreadyTried.includes(candidateBroad.toLowerCase())) {
+        broadQuery = candidateBroad
+        console.log(
+          `[stream] Busca leve sem YouTube embedável (raw=${candidates.length}) — busca ampla "${broadQuery}"`,
+        )
+        pushUniqueCandidates(
+          candidates,
+          seenIds,
+          await searchYoutubeWebLight(broadQuery, 12),
+        )
+        ranked = rankLight()
+      }
+    }
 
     console.log('[stream.debug]', {
       event: 'light_candidates',
       query: primaryQuery,
-      queries: titleOnlyQuery ? [...uniqueLight, titleOnlyQuery] : uniqueLight,
+      queries: [...uniqueLight, titleOnlyQuery, broadQuery].filter(
+        (q): q is string => Boolean(q),
+      ),
       minScore: LIGHT_MIN_ACCEPT_SCORE,
       uniqueTotal: candidates.length,
       rankedCount: ranked.length,
@@ -3164,6 +3214,7 @@ function streamResolveInFlightKey(
     input.excludeSource ?? '',
     input.bypassCache ? 'bypass' : '',
     input.forceTranscode ? 'transcode' : '',
+    input.excludeVideoIds?.join(',') ?? '',
   ].join('::')
 }
 
@@ -3244,7 +3295,10 @@ async function resolveStreamResultUncached(
             ? entry.value
             : null
         })()
-    if (cached?.source === 'youtube' && isYoutubeBotBlocked()) {
+    if (cached && isExcludedVideoId(input, cached.videoId)) {
+      // Embed bloqueado no cliente: o vencedor em cache não serve mais
+      clearStreamWinner(input)
+    } else if (cached?.source === 'youtube' && isYoutubeBotBlocked()) {
       // yt-dlp bloqueado: winner YouTube não toca como áudio
       clearStreamWinner(input)
       if (
@@ -3279,7 +3333,10 @@ async function resolveStreamResultUncached(
     }
   }
 
-  const collected = await collectStreamCandidates(input)
+  const collected = withoutExcludedVideoIds(
+    await collectStreamCandidates(input),
+    input,
+  )
   const { primaryQuery, expectedDuration, ranked, rawCount, discardReasons } =
     collected
 
@@ -3541,6 +3598,24 @@ async function resolveStreamResultUncached(
 }
 
 const YOUTUBE_EMBED_ID_RE = /^[A-Za-z0-9_-]{11}$/
+
+/** Remove do ranking e dos brutos os videoIds YouTube vetados pelo cliente. */
+function withoutExcludedVideoIds(
+  collected: CollectedStreamCandidates,
+  input: StreamResolveInput,
+): CollectedStreamCandidates {
+  if (!input.excludeVideoIds?.length) return collected
+  const ranked = collected.ranked.filter(
+    (item) => !(item.source === 'youtube' && isExcludedVideoId(input, item.videoId)),
+  )
+  const candidates = collected.candidates.filter(
+    (item) => !(item.source === 'youtube' && isExcludedVideoId(input, item.id)),
+  )
+  console.log(
+    `[stream] excludeVideoIds=${input.excludeVideoIds.join(',')} — ranking ${collected.ranked.length}→${ranked.length}`,
+  )
+  return { ...collected, ranked, candidates }
+}
 
 /** Melhor YouTube rankeado com videoId válido + até 3 alternativas. */
 function buildYoutubeEmbedFallback(
@@ -6718,6 +6793,37 @@ async function getServerSpotifyAccessToken(): Promise<string | null> {
   return serverSpotifyTokenInFlight
 }
 
+const SPOTIFY_TOKEN_RETRIES = 2
+const SPOTIFY_TOKEN_RETRY_DELAY_MS = 600
+
+/** Falha de rede / 5xx logo após o container subir: retenta; 429 e 4xx não. */
+async function fetchSpotifyTokenWithRetry(basic: string): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    const canRetry = attempt < SPOTIFY_TOKEN_RETRIES
+    try {
+      const res = await fetch('https://accounts.spotify.com/api/token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Basic ${basic}`,
+        },
+        body: 'grant_type=client_credentials',
+      })
+      if (res.status < 500 || !canRetry) return res
+      console.warn(
+        `[spotify] token HTTP ${res.status} — nova tentativa em ${SPOTIFY_TOKEN_RETRY_DELAY_MS}ms`,
+      )
+    } catch (error) {
+      if (!canRetry) throw error
+      console.warn(
+        `[spotify] token falhou (rede) — nova tentativa em ${SPOTIFY_TOKEN_RETRY_DELAY_MS}ms:`,
+        error instanceof Error ? error.message : error,
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, SPOTIFY_TOKEN_RETRY_DELAY_MS))
+  }
+}
+
 async function requestServerSpotifyToken(creds: {
   id: string
   secret: string
@@ -6725,14 +6831,7 @@ async function requestServerSpotifyToken(creds: {
   const now = Date.now()
   try {
     const basic = Buffer.from(`${creds.id}:${creds.secret}`).toString('base64')
-    const res = await fetch('https://accounts.spotify.com/api/token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Authorization: `Basic ${basic}`,
-      },
-      body: 'grant_type=client_credentials',
-    })
+    const res = await fetchSpotifyTokenWithRetry(basic)
     if (res.status === 429) {
       tripServerSpotifyCooldown(res.headers.get('Retry-After'))
       return null

@@ -64,6 +64,8 @@ type RightSidebarProps = {
 }
 
 const SUGGESTED_SIDEBAR_LIMIT = 5
+/** /api/spotify/token pode fazer retry de cold start (502) por vários segundos. */
+const ALBUM_DETAILS_TIMEOUT_MS = 1500
 const SUGGESTED_POOL_LIMIT = 18
 const AVATAR_BATCH_SIZE = 5
 const AVATAR_BATCH_GAP_MS = 250
@@ -1107,7 +1109,17 @@ export function RightSidebar({
   async function handlePlayRelease(release: FollowedArtistRelease) {
     setPlayingReleaseId(release.id)
     try {
-      const album = await getAlbumDetails(release.id)
+      // Single: o card já tem título/artista → resolve imediato, sem Spotify.
+      // Álbum: espera a tracklist no máximo ALBUM_DETAILS_TIMEOUT_MS.
+      const album =
+        release.albumType === 'single'
+          ? null
+          : await Promise.race([
+              getAlbumDetails(release.id).catch(() => null),
+              new Promise<null>((resolve) =>
+                window.setTimeout(() => resolve(null), ALBUM_DETAILS_TIMEOUT_MS),
+              ),
+            ])
       const first = album?.tracks?.[0]
       if (first?.id) {
         const playerTrack = albumTrackToPlayerTrack(first, release)

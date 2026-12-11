@@ -363,6 +363,8 @@ export type ResolveYoutubeOptions = {
   forceTranscode?: boolean
   /** Pré-carga da próxima faixa (&prefetch=1): backend nunca derruba o pipe tocando. */
   prefetch?: boolean
+  /** videoIds que já falharam no YT.Player (100/101/150) — ignora cache local. */
+  excludeVideoIds?: string[]
 }
 
 export type ResolvedAudioMatch = {
@@ -382,7 +384,12 @@ function buildResolveSearchParams(
   track: YoutubeResolveTrack,
   options?: Pick<
     ResolveYoutubeOptions,
-    'preferSource' | 'excludeSource' | 'bypassCache' | 'forceTranscode' | 'prefetch'
+    | 'preferSource'
+    | 'excludeSource'
+    | 'bypassCache'
+    | 'forceTranscode'
+    | 'prefetch'
+    | 'excludeVideoIds'
   >,
 ): URLSearchParams {
   const artist = track.artists?.[0]?.name ?? ''
@@ -419,6 +426,12 @@ function buildResolveSearchParams(
   }
   if (options?.prefetch) {
     params.set('prefetch', '1')
+  }
+  const excludeVideoIds = (options?.excludeVideoIds ?? []).filter((id) =>
+    YOUTUBE_VIDEO_ID_RE.test(id),
+  )
+  if (excludeVideoIds.length > 0) {
+    params.set('excludeVideoIds', excludeVideoIds.join(','))
   }
   return params
 }
@@ -460,7 +473,7 @@ export async function resolveAudioStream(
   const options = normalizeResolveOptions(signalOrOptions)
   if (options.bypassCache) {
     invalidateCache(track)
-  } else {
+  } else if (!options.excludeVideoIds?.length) {
     const cached = readCacheEntry(track)
     // Cache legado sem source: revalida no backend (priorização HTTP vs HLS)
     if (cached?.videoId && cached.source) {
@@ -582,7 +595,8 @@ async function fetchResolvedMatch(
         !options.preferSource &&
         !options.excludeSource &&
         !options.bypassCache &&
-        !options.forceTranscode
+        !options.forceTranscode &&
+        !options.excludeVideoIds?.length
       ) {
         // Recovery (preferSource/bypassCache/forceTranscode/excludeSource): backend já validou
         console.warn(

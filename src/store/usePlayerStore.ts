@@ -55,6 +55,24 @@ let startingTrackId: string | null = null
 /** videoIds restantes do fallback youtube-embed da faixa atual. */
 let youtubeEmbedAlternatives: string[] = []
 
+/** YT.Player: 100 (removido/privado), 101/150 (incorporação bloqueada pelo dono). */
+const YOUTUBE_EMBED_BLOCKED_CODES = new Set([100, 101, 150])
+const MAX_YOUTUBE_EMBED_RERESOLVES = 4
+
+/** videoIds que falharam no YT.Player, acumulados por faixa. */
+let youtubeEmbedFailed: { trackId: string; videoIds: string[] } | null = null
+let youtubeEmbedReresolveInFlight = false
+
+function rememberFailedEmbedVideo(trackId: string, videoId: string): string[] {
+  if (youtubeEmbedFailed?.trackId !== trackId) {
+    youtubeEmbedFailed = { trackId, videoIds: [] }
+  }
+  if (!youtubeEmbedFailed.videoIds.includes(videoId)) {
+    youtubeEmbedFailed.videoIds.push(videoId)
+  }
+  return [...youtubeEmbedFailed.videoIds]
+}
+
 /**
  * Servidor sob anti-bot do YouTube: toca o videoId pelo player YouTube IFrame
  * (ReactPlayer oculto no MusicPlayer) em vez do <audio> + /api/stream.
@@ -299,10 +317,11 @@ interface PlayerState {
    */
   handleStreamLoadFailure: (options?: { requestId?: number }) => Promise<void>
   /**
-   * Erro do player YouTube IFrame (fallback youtube-embed): tenta o próximo
-   * videoId alternativo; sem alternativas cai em handleStreamLoadFailure.
+   * Erro do player YouTube IFrame (fallback youtube-embed). 100/101/150: novo
+   * /api/stream/resolve com excludeVideoIds acumulados da faixa; depois tenta
+   * os videoIds alternativos e, sem nenhum, cai em handleStreamLoadFailure.
    */
-  handleYoutubeEmbedError: () => Promise<void>
+  handleYoutubeEmbedError: (code?: number) => Promise<void>
   /**
    * Restaura a última faixa (F5 / boot) em estado pausado, com progresso
    * na barra — sem autoplay.
@@ -680,9 +699,72 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       streamFailureInFlight = false
     }
   },
-  handleYoutubeEmbedError: async () => {
+  handleYoutubeEmbedError: async (code) => {
     const state = get()
-    if (!state.youtubeVideoId || state.localAudioUrl) return
+    const track = state.currentTrack
+    const failedVideoId = state.youtubeVideoId
+    if (!failedVideoId || state.localAudioUrl || !track) return
+
+    if (code != null && YOUTUBE_EMBED_BLOCKED_CODES.has(code)) {
+      if (youtubeEmbedReresolveInFlight) return
+      youtubeEmbedReresolveInFlight = true
+      try {
+        const failedIds = rememberFailedEmbedVideo(track.id, failedVideoId)
+        youtubeEmbedAlternatives = youtubeEmbedAlternatives.filter(
+          (id) => !failedIds.includes(id),
+        )
+        if (failedIds.length <= MAX_YOUTUBE_EMBED_RERESOLVES) {
+          const requestId = state.playRequestId
+          console.warn(
+            `[Azuri] YouTube embed ${failedVideoId} bloqueado (erro ${code}) — novo resolve sem ${failedIds.join(',')}`,
+          )
+          const resolved = await resolveAudioStream(track, {
+            signal: getStreamAbortSignal(),
+            preferSource: 'youtube',
+            bypassCache: true,
+            excludeVideoIds: failedIds,
+          })
+          if (!isPlayRequestCurrent(requestId)) return
+          if (get().currentTrack?.id !== track.id) return
+
+          if (resolved?.videoId && !failedIds.includes(resolved.videoId)) {
+            if (resolved.mode === 'youtube-embed') {
+              applyYoutubeEmbedPlayback(
+                {
+                  ...resolved,
+                  alternatives: (resolved.alternatives ?? []).filter(
+                    (id) => !failedIds.includes(id),
+                  ),
+                },
+                {
+                  autoplay: true,
+                  durationFallback: track.duration_ms
+                    ? track.duration_ms / 1000
+                    : 0,
+                },
+              )
+              return
+            }
+            // Servidor voltou a entregar áudio: proxy /api/stream (sem iframe)
+            resetNativeAudioElement()
+            set({
+              localAudioUrl: buildStreamProxyUrl(trackStreamParams(track)),
+              youtubeVideoId: null,
+              isEqActive: false,
+              isPlaying: true,
+              progress: 0,
+              duration: 0,
+              lastStreamSource:
+                resolved.source === 'soundcloud' ? 'soundcloud' : 'youtube',
+            })
+            return
+          }
+        }
+      } finally {
+        youtubeEmbedReresolveInFlight = false
+      }
+    }
+
     const next = youtubeEmbedAlternatives.shift()
     if (next) {
       console.warn(
@@ -970,6 +1052,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
+    youtubeEmbedFailed = null
 
     // Nova música fora do modal de vídeo → desativa modo vídeo e devolve áudio ao <audio>
     // Clique explícito → manualSelection (bloqueia auto-skip em falha de stream)
@@ -1116,18 +1199,29 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   startTrackStation: async (track) => {
     const seedArtist = track.artists?.[0]?.name?.trim()
     const query = seedArtist || track.name
+    // Toca já (resolve só precisa de title/artist/duration); Spotify só completa a fila
+    const relatedPromise = searchTracksByQuery(query, 16).catch(() => [])
+    const playing = get().playTrack(track, [track])
     const requestIdAtStart = get().playRequestId
-    const related = await searchTracksByQuery(query, 16).catch(() => [])
+
+    const related = await relatedPromise
     // Outra faixa foi escolhida enquanto a busca rodava — não atropela
-    if (get().playRequestId !== requestIdAtStart) return
-
-    const relatedPlayerTracks = related
-      .filter((item) => item.id !== track.id)
-      .slice(0, 15)
-      .map(toPlayerTrackFromSearch)
-
-    const stationQueue = [track, ...relatedPlayerTracks]
-    await get().playTrack(track, stationQueue)
+    if (get().playRequestId === requestIdAtStart && related.length > 0) {
+      const relatedPlayerTracks = related
+        .filter((item) => item.id !== track.id)
+        .slice(0, 15)
+        .map(toPlayerTrackFromSearch)
+      const { queue } = get()
+      const known = new Set(queue.map((item) => item.id))
+      set({
+        queue: [
+          ...queue,
+          ...relatedPlayerTracks.filter((item) => !known.has(item.id)),
+        ],
+      })
+      repeatContext = [track, ...relatedPlayerTracks]
+    }
+    await playing
   },
   togglePlay: () => {
     // Primeira linha: resume síncrono no gesto do usuário
