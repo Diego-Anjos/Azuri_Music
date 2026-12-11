@@ -17,6 +17,7 @@ import {
   hasAudioUserGesture,
   tryResumeExistingAudioContext,
   unlockAudioEngine,
+  unlockAudioEngineAsync,
   type AudioGraph,
 } from '../services/audioEngine'
 import {
@@ -317,8 +318,7 @@ export function PlayerProvider({
   const resumeAudioContext = useCallback(async () => {
     const audio = audioRef.current
     try {
-      // Síncrono: cria + dispara resume() sem await bloqueante
-      const created = unlockAudioEngine(audio)
+      const created = await unlockAudioEngineAsync(audio)
       graphRef.current = created
       syncEqFlag(Boolean(created))
 
@@ -329,7 +329,6 @@ export function PlayerProvider({
       if (!active.gain || !Number.isFinite(active.gain.gain.value)) {
         if (active.gain) active.gain.gain.value = 1
       }
-      // Não await resume() — play() do <audio> segue em paralelo
     } catch (error) {
       console.warn('[Azuri] unlockAudioEngine falhou:', error)
       syncEqFlag(false)

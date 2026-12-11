@@ -55,6 +55,7 @@ import {
   getOrCreateAnalyser,
   hasAudioUserGesture,
   unlockAudioEngine,
+  unlockAudioEngineAsync,
 } from '../../services/audioEngine'
 import {
   isTrackLiked,
@@ -676,13 +677,14 @@ function MusicPlayerInner({
   }, [])
 
   /**
-   * Unlock síncrono sem await: resume em paralelo; MediaElementSource
-   * só liga quando ctx === 'running' (senão saída nativa do <audio>).
+   * Não bloqueia o play(): o unlock aguarda resume() em background e só então
+   * liga MediaElementSource + analyser (senão saída nativa do <audio>).
    */
   const unlockEngineForPlayback = useCallback(() => {
     const audio = audioRef.current
-    const graph = unlockAudioEngine(audio)
-    if (graph && audio) getOrCreateAnalyser(audio)
+    void unlockAudioEngineAsync(audio).then((graph) => {
+      if (graph && audio) getOrCreateAnalyser(audio)
+    })
   }, [audioRef])
 
   const markUnavailableAndPause = useCallback(

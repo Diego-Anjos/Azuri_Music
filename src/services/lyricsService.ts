@@ -854,23 +854,21 @@ export async function analyzeVocalWindow(options: {
   if (!url || typeof window === 'undefined') return fallback
 
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext
-    if (!AudioCtx) return fallback
+    // OfflineAudioContext só decodifica (sem saída) — não sofre a política de
+    // autoplay, então pode rodar fora de gesto do usuário.
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as {
+        webkitOfflineAudioContext?: typeof OfflineAudioContext
+      }).webkitOfflineAudioContext
+    if (!OfflineCtx) return fallback
 
     const response = await fetch(url)
     if (!response.ok) return fallback
     const arrayBuffer = await response.arrayBuffer()
 
-    const context = new AudioCtx()
-    let audioBuffer: AudioBuffer
-    try {
-      audioBuffer = await context.decodeAudioData(arrayBuffer.slice(0))
-    } finally {
-      void context.close().catch(() => undefined)
-    }
+    const context = new OfflineCtx(1, 1, 44100)
+    const audioBuffer = await context.decodeAudioData(arrayBuffer.slice(0))
 
     const channel = audioBuffer.getChannelData(0)
     const sampleRate = audioBuffer.sampleRate

@@ -5,7 +5,7 @@
  * Regras:
  * - Uma única instância de AudioContext (nunca new AudioContext fora daqui)
  * - Nunca criar/resume no mount/useEffect sem gesto
- * - unlockAudioEngine() é síncrono: cria + dispara resume() sem await
+ * - unlockAudioEngineAsync(): cria no gesto, await resume() e só então conecta os nós
  * - createMediaElementSource protegido por WeakSet (1× por <audio>)
  */
 
@@ -115,62 +115,43 @@ function ensureSharedAudioContext(): AudioContext | null {
 }
 
 /**
- * Agenda createMediaElementSource só quando o ctx estiver 'running'.
- * Enquanto suspenso, o <audio> usa a saída nativa do browser (sem silêncio).
+ * Desbloqueio lazy no gesto do usuário (playTrack / Play / pointerdown / keydown).
+ * O AudioContext é criado de forma síncrona (antes do 1º await, ainda dentro
+ * da ativação do gesto); depois aguarda resume() e só então conecta os nós.
+ * Enquanto suspenso, o <audio> usa a saída nativa (sem grafo mudo).
  */
-function scheduleGraphWhenRunning(
-  context: AudioContext,
-  audio: HTMLAudioElement | null | undefined,
-) {
-  if (!audio) return
-  if (context.state === 'running') return
-  if (graphByElement.has(audio) || mediaElementSourceAttached.has(audio)) return
-
-  const onState = () => {
-    if (context.state !== 'running') return
-    context.removeEventListener('statechange', onState)
-    if (!audioUnlockedByGesture) return
-    getOrCreateGraph(audio)
-  }
-  context.addEventListener('statechange', onState)
-}
-
-/**
- * Desbloqueio síncrono no gesto do usuário.
- * Cria o AudioContext e dispara resume() SEM await.
- * NÃO conecta MediaElementSource enquanto state !== 'running'
- * (evita áudio preso num grafo Web Audio mudo).
- */
-export function unlockAudioEngine(
+export async function unlockAudioEngineAsync(
   audio?: HTMLAudioElement | null,
-): AudioGraph | null {
+): Promise<AudioGraph | null> {
   markAudioUserGesture()
   ensureAudioGestureListeners()
 
   const el = audio ?? getPlaybackAudioElement()
   const existing = getExistingGraph(el)
-  if (existing) {
-    if (existing.context.state === 'suspended') {
-      void existing.context.resume().catch(() => undefined)
-    }
-    return existing
+  const audioCtx = existing?.context ?? ensureSharedAudioContext()
+  if (!audioCtx) return null
+
+  try {
+    if (audioCtx.state === 'suspended') await audioCtx.resume()
+  } catch (error) {
+    console.warn('[Azuri EQ] resume() do AudioContext falhou:', error)
   }
 
-  const context = ensureSharedAudioContext()
-  if (!context) return null
+  if (existing) return existing
+  if (audioCtx.state !== 'running' || !el) return null
+  return getOrCreateGraph(el)
+}
 
-  // Resume em paralelo — play() do <audio> não espera
-  if (context.state === 'suspended') {
-    void context.resume().catch(() => undefined)
-  }
-
-  // Só cria MediaElementSource com ctx running; senão saída nativa
-  if (context.state === 'running') {
-    return el ? getOrCreateGraph(el) : null
-  }
-
-  scheduleGraphWhenRunning(context, el)
-  return null
+/**
+ * Variante síncrona para handlers que não podem aguardar (play() em paralelo).
+ * Retorna o grafo já existente; o desbloqueio completo segue em background.
+ */
+export function unlockAudioEngine(
+  audio?: HTMLAudioElement | null,
+): AudioGraph | null {
+  const el = audio ?? getPlaybackAudioElement()
+  void unlockAudioEngineAsync(el)
+  return getExistingGraph(el)
 }
 
 /**
@@ -191,7 +172,7 @@ export function ensureAudioGestureListeners(): void {
   audioGestureListenersBound = true
 
   const onFirstGesture = () => {
-    unlockAudioEngine(getPlaybackAudioElement())
+    void unlockAudioEngineAsync(getPlaybackAudioElement())
   }
 
   window.addEventListener('pointerdown', onFirstGesture, {
@@ -373,10 +354,7 @@ export function getOrCreateGraph(audio: HTMLAudioElement): AudioGraph | null {
   if (!context) return null
 
   // Nunca hijackear o <audio> enquanto o ctx estiver suspenso (silêncio)
-  if (context.state !== 'running') {
-    scheduleGraphWhenRunning(context, audio)
-    return null
-  }
+  if (context.state !== 'running') return null
 
   // Já conectado noutro remount — reutiliza se o WeakMap ainda tiver o grafo
   if (mediaElementSourceAttached.has(audio) && !existing) {
@@ -465,8 +443,8 @@ export function tryResumeExistingAudioContext(): void {
 }
 
 /**
- * Primeira linha de playTrack / togglePlay — alias síncrono de unlockAudioEngine.
+ * Primeira linha de playTrack / togglePlay — dispara o unlock sem bloquear.
  */
 export function resumeAudioContextSync(): void {
-  unlockAudioEngine(getPlaybackAudioElement())
+  void unlockAudioEngineAsync(getPlaybackAudioElement())
 }
