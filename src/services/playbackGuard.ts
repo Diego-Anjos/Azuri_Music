@@ -8,6 +8,8 @@
  * 3) respostas com id antigo devem ser descartadas
  */
 
+import { destroyHls } from './hlsPlayback'
+
 let playRequestId = 0
 let streamAbortController: AbortController | null = null
 let registeredAudio: HTMLAudioElement | null = null
@@ -25,6 +27,7 @@ export function getPlaybackAudioElement(): HTMLAudioElement | null {
 export function resetNativeAudioElement(audio?: HTMLAudioElement | null) {
   const el = audio ?? registeredAudio
   if (!el) return
+  destroyHls(el)
   try {
     el.pause()
     el.removeAttribute('src')

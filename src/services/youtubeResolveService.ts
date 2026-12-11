@@ -447,11 +447,50 @@ export async function resolveAudioStream(
   }
 
   const params = buildResolveSearchParams(track, options)
+  const inFlightKey = `${cacheKey(track)}?${params.toString()}`
+  let shared = resolveInFlight.get(inFlightKey)
+  if (!shared) {
+    shared = fetchResolvedMatch(track, options, params).finally(() => {
+      if (resolveInFlight.get(inFlightKey) === shared) {
+        resolveInFlight.delete(inFlightKey)
+      }
+    })
+    resolveInFlight.set(inFlightKey, shared)
+  }
+  return raceWithSignal(shared, options.signal)
+}
 
+/**
+ * Resolve em voo por faixa + opções: prefetch e playTrack (ou duplo clique)
+ * da mesma faixa compartilham um único fetch de /api/stream/resolve.
+ */
+const resolveInFlight = new Map<string, Promise<ResolvedAudioMatch | null>>()
+
+/** O fetch compartilhado não é abortado; quem cancelou só deixa de esperar. */
+function raceWithSignal(
+  promise: Promise<ResolvedAudioMatch | null>,
+  signal?: AbortSignal,
+): Promise<ResolvedAudioMatch | null> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(null)
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then((value) => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(value)
+    })
+  })
+}
+
+async function fetchResolvedMatch(
+  track: YoutubeResolveTrack,
+  options: ResolveYoutubeOptions,
+  params: URLSearchParams,
+): Promise<ResolvedAudioMatch | null> {
   try {
     const response = await fetch(`${RESOLVE_URL}?${params.toString()}`, {
       headers: { Accept: 'application/json' },
-      signal: options.signal,
     })
 
     let data: ResolveResponse | null = null
@@ -464,7 +503,7 @@ export async function resolveAudioStream(
     } else {
       const legacy = await fetch(
         `${STREAM_BASE}?${params.toString()}&resolve=1`,
-        { headers: { Accept: 'application/json' }, signal: options.signal },
+        { headers: { Accept: 'application/json' } },
       )
       if (legacy.status === 404) return null
       if (!legacy.ok) {

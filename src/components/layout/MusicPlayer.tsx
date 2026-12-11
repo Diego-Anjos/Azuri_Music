@@ -58,6 +58,11 @@ import {
   unlockAudioEngineAsync,
 } from '../../services/audioEngine'
 import {
+  attachHlsSource,
+  destroyHls,
+  needsHlsJs,
+} from '../../services/hlsPlayback'
+import {
   isTrackLiked,
   subscribeLibraryUpdates,
   toggleLikedTrack,
@@ -1321,17 +1326,48 @@ function MusicPlayerInner({
       // ignore reset race
     }
 
-    // Garante src da URL resolvida (mode: audio) se o React ainda não aplicou
-    const attrSrc = audio.getAttribute('src') || ''
-    if (attrSrc !== localAudioUrl && audio.currentSrc !== localAudioUrl) {
-      audio.src = localAudioUrl
+    // .m3u8 sem suporte nativo (Chrome/Firefox/Edge) → hls.js; senão src direto
+    const useHlsJs = needsHlsJs(audio, localAudioUrl)
+    if (!useHlsJs) {
+      destroyHls(audio)
+      // Garante src da URL resolvida (mode: audio) se o React ainda não aplicou
+      const attrSrc = audio.getAttribute('src') || ''
+      if (attrSrc !== localAudioUrl && audio.currentSrc !== localAudioUrl) {
+        audio.src = localAudioUrl
+      }
     }
 
     let cancelled = false
+    const isStale = () =>
+      cancelled ||
+      requestId !== playRequestIdRef.current ||
+      requestId !== usePlayerStore.getState().playRequestId
 
     void (async () => {
       try {
-        await waitForAudioCanPlay(audio)
+        if (useHlsJs) {
+          let reachedCanPlay = false
+          let rejectFatal: (error: Error) => void = () => undefined
+          const fatal = new Promise<never>((_, reject) => {
+            rejectFatal = reject
+          })
+          fatal.catch(() => undefined)
+          const attached = await attachHlsSource(audio, localAudioUrl, (detail) => {
+            if (!reachedCanPlay) {
+              rejectFatal(new Error(`hls_fatal:${detail}`))
+              return
+            }
+            if (isStale()) return
+            isLoadingTrackRef.current = false
+            void usePlayerStore.getState().handleStreamLoadFailure()
+          })
+          if (isStale()) return
+          if (!attached) throw new Error('hls_unsupported')
+          await Promise.race([waitForAudioCanPlay(audio), fatal])
+          reachedCanPlay = true
+        } else {
+          await waitForAudioCanPlay(audio)
+        }
         if (
           cancelled ||
           requestId !== playRequestIdRef.current ||
@@ -1783,7 +1819,11 @@ function MusicPlayerInner({
       <audio
         ref={audioRef}
         crossOrigin="anonymous"
-        src={usingLocalAudio ? (localAudioUrl ?? undefined) : undefined}
+        src={
+          usingLocalAudio && !needsHlsJs(audioRef.current, localAudioUrl)
+            ? (localAudioUrl ?? undefined)
+            : undefined
+        }
         preload="auto"
         muted={isMuted}
         className="hidden"

@@ -42,6 +42,9 @@ function unlockEngineOnPlayGesture() {
   unlockAudioEngine(getPlaybackAudioElement())
 }
 
+/** Faixa cujo startPlayback (resolve) ainda está em andamento. */
+let startingTrackId: string | null = null
+
 export type VideoDisplayMode = 'stage' | 'split-lyrics' | 'pip'
 export type RepeatMode = 'off' | 'all' | 'one'
 
@@ -861,6 +864,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // Primeira linha: resume síncrono — não perde o token de gesto do browser
     unlockEngineOnPlayGesture()
 
+    // Mesma faixa ainda resolvendo (duplo clique / Play + prefetch): não reinicia
+    if (
+      startingTrackId === track.id &&
+      get().currentTrack?.id === track.id &&
+      !get().localAudioUrl
+    ) {
+      return
+    }
+
     const { currentTrack } = get()
     const skipHistory = suppressHistoryPush
     suppressHistoryPush = false
@@ -920,7 +932,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     // Stream primeiro — histórico/Appwrite nunca bloqueiam audio.play()
     if (!isPlayRequestCurrent(requestId)) return
-    await startPlayback(track, requestId)
+    startingTrackId = track.id
+    try {
+      await startPlayback(track, requestId)
+    } finally {
+      if (isPlayRequestCurrent(requestId)) startingTrackId = null
+    }
     if (isPlayRequestCurrent(requestId)) notePlaybackStart(track)
   },
   restoreLastPlayed: async (track, progressSeconds = 0) => {

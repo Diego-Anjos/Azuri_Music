@@ -9,6 +9,7 @@ import {
   statSync,
   unlinkSync,
 } from 'node:fs'
+import { open as openFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1964,6 +1965,7 @@ function searchYtDlpCandidates(
       '--dump-json',
       '--no-warnings',
       ...ytDlpIsolationArgs(),
+      ...(source === 'youtube' ? ytDlpYoutubeExtraArgs() : []),
       `${prefix}:${trimmed}`,
     ]
 
@@ -2780,9 +2782,51 @@ async function collectStreamCandidatesOnce(
   }
 }
 
-async function resolveStreamResult(
+/**
+ * Lock in-flight: requisições simultâneas com a mesma chave (query/title/artist)
+ * aguardam a mesma Promise em vez de abrir outro pipe yt-dlp/ffmpeg em paralelo.
+ */
+const streamResolveInFlight = new Map<string, Promise<ResolvedStream | null>>()
+
+function streamResolveInFlightKey(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+): string {
+  return [
+    streamCacheKey(input),
+    quality,
+    input.preferSource ?? '',
+    input.excludeSource ?? '',
+    input.bypassCache ? 'bypass' : '',
+    input.forceTranscode ? 'transcode' : '',
+  ].join('::')
+}
+
+function resolveStreamResult(
   input: StreamResolveInput,
   quality: StreamQuality = 'high',
+  clientKey = 'resolve',
+): Promise<ResolvedStream | null> {
+  const key = streamResolveInFlightKey(input, quality)
+  const pending = streamResolveInFlight.get(key)
+  if (pending) {
+    console.log(`[stream.resolve] reutilizando resolução em andamento → ${key.slice(0, 120)}`)
+    return pending
+  }
+
+  const promise = resolveStreamResultUncached(input, quality, clientKey).finally(() => {
+    if (streamResolveInFlight.get(key) === promise) {
+      streamResolveInFlight.delete(key)
+    }
+  })
+  streamResolveInFlight.set(key, promise)
+  return promise
+}
+
+async function resolveStreamResultUncached(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+  clientKey: string,
 ): Promise<ResolvedStream | null> {
   if (input.bypassCache) {
     clearStreamWinner(input)
@@ -2800,7 +2844,18 @@ async function resolveStreamResult(
     if (cached?.source === 'youtube' && shouldSkipYoutubeDueToBotLock(input)) {
       clearStreamWinner(input)
     } else if (cached) {
-      return cached
+      const cachedIsHls = winner ? winner.isHls : cached.source === 'soundcloud'
+      if (!cachedIsHls) return cached
+      try {
+        await prewarmHlsCandidate(cached, clientKey)
+        return cached
+      } catch (error) {
+        console.warn(
+          `[stream.resolve] HLS em cache não aqueceu — re-resolvendo:`,
+          error instanceof Error ? error.message : error,
+        )
+        clearStreamWinner(input)
+      }
     }
   }
 
@@ -2899,7 +2954,8 @@ async function resolveStreamResult(
           settledKeys.add(attemptKey)
           continue
         }
-        // Match SC forte sem rival confiável — vencedor imediato (pipe no /api/stream)
+        // Match SC forte sem rival confiável — só vence com o MP3 já gerando bytes
+        await prewarmHlsCandidate(candidate, clientKey)
         rememberStreamWinner(input, candidate, true)
         console.log(
           `[stream] Match HLS imediato score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
@@ -2940,6 +2996,15 @@ async function resolveStreamResult(
 
   // Último recurso: candidato HLS adiado (tocável via /api/stream + ffmpeg→mp3)
   for (const candidate of deferredHls) {
+    try {
+      await prewarmHlsCandidate(candidate, clientKey)
+    } catch (error) {
+      console.warn(
+        `[stream] HLS adiado não aqueceu (${candidate.source}) — próximo:`,
+        error instanceof Error ? error.message : error,
+      )
+      continue
+    }
     rememberStreamWinner(input, candidate, true)
     console.log(
       `[stream] Match HLS (último recurso) score=${candidate.score.toFixed(1)} source=${candidate.source} → "${candidate.title}"`,
@@ -3568,6 +3633,142 @@ function hlsTrackKey(mediaUrl: string, source: string): string {
   return createHash('sha1').update(`${source}::${mediaUrl}`).digest('hex')
 }
 
+function hlsMp3OutPath(trackKey: string): string {
+  return join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
+}
+
+/** Fila do slot (até 4s) + primeiro byte do ffmpeg (6s) + folga. */
+const HLS_PREWARM_TIMEOUT_MS = 12000
+
+function hasMp3Bytes(filePath: string): boolean {
+  try {
+    return existsSync(filePath) && statSync(filePath).size > 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Aguarda o pipe HLS→MP3 em andamento gravar os primeiros bytes em disco.
+ * 'bytes' = arquivo já tem áudio (ainda crescendo); 'done' = MP3 completo.
+ * Rejeita se o pipe falhar ou não produzir áudio dentro do prazo.
+ */
+function waitForHlsMp3FirstBytes(
+  outPath: string,
+  job: Promise<string>,
+  timeoutMs = HLS_PREWARM_TIMEOUT_MS,
+): Promise<'bytes' | 'done'> {
+  return new Promise((resolve, reject) => {
+    let finished = false
+    const stop = () => {
+      finished = true
+      clearInterval(poll)
+      clearTimeout(timer)
+    }
+    const poll = setInterval(() => {
+      if (finished || !hasMp3Bytes(outPath)) return
+      stop()
+      resolve('bytes')
+    }, 100)
+    const timer = setTimeout(() => {
+      if (finished) return
+      stop()
+      reject(new Error(`pipe HLS sem bytes MP3 em ${timeoutMs}ms`))
+    }, timeoutMs)
+    job.then(
+      () => {
+        if (finished) return
+        stop()
+        resolve('done')
+      },
+      (error: unknown) => {
+        if (finished) return
+        stop()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      },
+    )
+  })
+}
+
+/**
+ * Pré-aquece o pipe yt-dlp|ffmpeg de um vencedor HLS e só retorna quando o MP3
+ * já tem os primeiros bytes — o /api/stream seguinte serve o arquivo crescendo.
+ */
+async function prewarmHlsCandidate(
+  candidate: ResolvedStream,
+  clientKey: string,
+): Promise<void> {
+  const trackKey = hlsTrackKey(candidate.url, candidate.source)
+  const job = ensureHlsMp3Cached(candidate.url, candidate.source, clientKey)
+  const state = await waitForHlsMp3FirstBytes(hlsMp3OutPath(trackKey), job)
+  console.log(
+    `[stream.resolve] HLS pronto (${state}) key=${trackKey.slice(0, 10)} → "${candidate.title}"`,
+  )
+}
+
+/**
+ * Serve o MP3 enquanto o pipe ainda grava (tail do arquivo), sem esperar o
+ * encode completo. Range no meio do arquivo continua aguardando o MP3 inteiro.
+ */
+async function serveGrowingMp3(
+  req: express.Request,
+  res: express.Response,
+  filePath: string,
+  job: Promise<string>,
+): Promise<void> {
+  setStreamCorsHeaders(res)
+  res.status(200)
+  res.setHeader('Content-Type', 'audio/mpeg')
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('Accept-Ranges', 'bytes')
+  if (req.method === 'HEAD') {
+    res.end()
+    return
+  }
+
+  let jobSettled = false
+  job.then(
+    () => {
+      jobSettled = true
+    },
+    () => {
+      jobSettled = true
+    },
+  )
+
+  let clientGone = false
+  const markGone = () => {
+    clientGone = true
+  }
+  req.on('close', markGone)
+  res.on('close', markGone)
+
+  const handle = await openFile(filePath, 'r')
+  let offset = 0
+  try {
+    while (!clientGone) {
+      const settledBeforeRead = jobSettled
+      const chunk = Buffer.alloc(64 * 1024)
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset)
+      if (bytesRead > 0) {
+        offset += bytesRead
+        if (!res.write(chunk.subarray(0, bytesRead))) {
+          await new Promise<void>((resolve) => {
+            res.once('drain', resolve)
+            res.once('close', resolve)
+          })
+        }
+        continue
+      }
+      if (settledBeforeRead) break
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+  } finally {
+    await handle.close().catch(() => undefined)
+    res.end()
+  }
+}
+
 function cleanupExpiredHlsMp3Files() {
   const now = Date.now()
   for (const [key, entry] of hlsMp3Ready) {
@@ -4034,7 +4235,7 @@ async function downloadHlsToMp3File(
   trackKey: string,
   clientKey: string,
 ): Promise<string> {
-  const outPath = join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
+  const outPath = hlsMp3OutPath(trackKey)
   console.log(
     `[stream] HLS→mp3 (yt-dlp|ffmpeg) source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
   )
@@ -4120,7 +4321,7 @@ function streamHlsMp3ProgressiveWithLease(
       return
     }
 
-    const outPath = join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
+    const outPath = hlsMp3OutPath(trackKey)
     console.log(
       `[stream] HLS→mp3 progressivo source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
     )
@@ -4514,8 +4715,21 @@ async function proxyAudioViaYtDlpPipe(
   const wantsMidRange =
     Boolean(rangeMatch) && Number.isFinite(rangeStart) && rangeStart > 0
 
+  // Pipe já em andamento (ex.: pré-aquecido pelo /resolve): serve o arquivo crescendo
+  const inflight = hlsMp3InFlight.get(trackKey)
+  if (inflight && !wantsMidRange) {
+    const outPath = hlsMp3OutPath(trackKey)
+    const state = await waitForHlsMp3FirstBytes(outPath, inflight)
+    if (state === 'done') {
+      serveLocalMp3WithRange(req, res, await inflight)
+    } else {
+      await serveGrowingMp3(req, res, outPath, inflight)
+    }
+    return
+  }
+
   // Range no meio do arquivo: espera o MP3 completar no disco
-  if (wantsMidRange || hlsMp3InFlight.has(trackKey)) {
+  if (wantsMidRange || inflight) {
     const filePath = await ensureHlsMp3Cached(
       mediaUrl,
       source,
@@ -4638,7 +4852,11 @@ app.get('/api/stream/resolve', async (req, res) => {
     input.mode = 'audio'
 
     const quality = parseStreamQuality(req.query.quality)
-    const resolved = await resolveStreamResult(input, quality)
+    const resolved = await resolveStreamResult(
+      input,
+      quality,
+      mediaPipeClientKey(req),
+    )
     if (!resolved) {
       // Log resumo detalhado já emitido em resolveStreamResult ([stream.resolve] 404)
       console.warn('[stream.resolve] HTTP 404', {
@@ -4703,7 +4921,11 @@ async function handleStreamRequest(
         !req.headers.accept.includes('audio/'))
 
     if (wantsJson) {
-      const resolved = await resolveStreamResult(input, quality)
+      const resolved = await resolveStreamResult(
+        input,
+        quality,
+        mediaPipeClientKey(req),
+      )
       if (!resolved) {
         res.status(404).json({ error: 'Vídeo não encontrado' })
         return
