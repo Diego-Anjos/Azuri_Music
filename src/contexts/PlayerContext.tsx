@@ -701,7 +701,7 @@ export function PlayerProvider({
       if (playable) return
 
       // Travado em 0:00 — handleStreamLoadFailure respeita manualSelection
-      void state.handleStreamLoadFailure()
+      void state.handleStreamLoadFailure({ requestId: requestIdAtStart })
     }, 7000)
 
     return () => window.clearTimeout(timerId)

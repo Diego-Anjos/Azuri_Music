@@ -33,14 +33,20 @@ import {
   isPlayRequestCurrent,
   resetNativeAudioElement,
 } from '../services/playbackGuard'
+import {
+  playYoutubeEmbed,
+  preinitYoutubeEmbedPlayer,
+} from '../services/youtubeEmbedPlayer'
 import { showToast } from './useToastStore'
 
 /**
  * 1ª linha síncrona de playTrack / togglePlay —
- * cria/resume AudioContext sem await (antes de fetch /api/stream/resolve).
+ * cria/resume AudioContext e o iframe do YT.Player sem await
+ * (antes de fetch /api/stream/resolve).
  */
 function unlockEngineOnPlayGesture() {
   unlockAudioEngine(getPlaybackAudioElement())
+  preinitYoutubeEmbedPlayer()
 }
 
 /** Faixa cujo startPlayback (resolve) ainda está em andamento. */
@@ -288,8 +294,10 @@ interface PlayerState {
    * Falha de stream (resolve / onError / travado em 0:00).
    * Manual SC: 1º forceTranscode; 2º excludeSource=soundcloud; senão pausa + toast.
    * Manual YT: 1× recovery com excludeSource; Automático: nextTrack.
+   * Fonte desconhecida: recovery só com bypassCache (sem excludeSource).
+   * `requestId` da faixa que falhou: se já trocou de faixa, ignora (cancelamento).
    */
-  handleStreamLoadFailure: () => Promise<void>
+  handleStreamLoadFailure: (options?: { requestId?: number }) => Promise<void>
   /**
    * Erro do player YouTube IFrame (fallback youtube-embed): tenta o próximo
    * videoId alternativo; sem alternativas cai em handleStreamLoadFailure.
@@ -443,10 +451,20 @@ async function startPlayback(
   const resolved = await resolveAudioStream(track, getStreamAbortSignal())
   if (!isPlayRequestCurrent(requestId)) return
 
+  // youtube-embed: videoId direto ao YT.Player — sem recovery nem proxy /api/stream
+  if (resolved?.mode === 'youtube-embed') {
+    consecutiveAutoSkipFails = 0
+    applyYoutubeEmbedPlayback(resolved, {
+      autoplay,
+      durationFallback: track.duration_ms ? track.duration_ms / 1000 : 0,
+    })
+    return
+  }
+
   if (!resolved?.videoId && autoplay) {
     // Clique manual: NUNCA handleNextTrack — recovery SC ou pausa na faixa
     if (manualSelection) {
-      await usePlayerStore.getState().handleStreamLoadFailure()
+      await usePlayerStore.getState().handleStreamLoadFailure({ requestId })
       return
     }
 
@@ -459,15 +477,6 @@ async function startPlayback(
 
     // Somente falhas da reprodução contínua da fila
     await usePlayerStore.getState().handleNextTrack()
-    return
-  }
-
-  if (resolved?.mode === 'youtube-embed') {
-    consecutiveAutoSkipFails = 0
-    applyYoutubeEmbedPlayback(resolved, {
-      autoplay,
-      durationFallback: track.duration_ms ? track.duration_ms / 1000 : 0,
-    })
     return
   }
 
@@ -520,7 +529,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   streamScForceTranscodeAttempted: false,
   lastStreamSource: null,
   setEqActive: (active) => set({ isEqActive: active }),
-  handleStreamLoadFailure: async () => {
+  handleStreamLoadFailure: async (options) => {
+    // Falha de uma play request já substituída (troca de faixa) não é falha da fonte
+    if (
+      options?.requestId != null &&
+      !isPlayRequestCurrent(options.requestId)
+    ) {
+      return
+    }
     if (streamFailureInFlight) return
     streamFailureInFlight = true
     try {
@@ -583,28 +599,29 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           // Resolve forceTranscode falhou → cai no exclude abaixo
         }
 
-        // 2ª falha SC (ou 1ª falha YT/desconhecida): excludeSource da fonte que falhou
+        // 2ª falha SC (ou 1ª falha YT): excludeSource só da fonte que realmente falhou.
+        // Desconhecida (ex.: resolve vazio, nada chegou a tocar): só bypassCache.
         if (!state.streamRecoveryAttempted) {
           set({ streamRecoveryAttempted: true })
 
-          const recovery =
+          const recovery: {
+            preferSource?: 'youtube' | 'soundcloud'
+            excludeSource?: 'youtube' | 'soundcloud'
+            bypassCache: true
+          } =
             failedSource === 'soundcloud'
               ? {
-                  preferSource: 'youtube' as const,
-                  excludeSource: 'soundcloud' as const,
+                  preferSource: 'youtube',
+                  excludeSource: 'soundcloud',
                   bypassCache: true,
                 }
               : failedSource === 'youtube'
                 ? {
-                    preferSource: 'soundcloud' as const,
-                    excludeSource: 'youtube' as const,
+                    preferSource: 'soundcloud',
+                    excludeSource: 'youtube',
                     bypassCache: true,
                   }
-                : {
-                    preferSource: 'youtube' as const,
-                    excludeSource: 'soundcloud' as const,
-                    bypassCache: true,
-                  }
+                : { bypassCache: true }
 
           const resolved = await resolveAudioStream(track, {
             signal: getStreamAbortSignal(),
@@ -622,7 +639,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
             const nextSource =
               resolved.source === 'soundcloud' || resolved.source === 'youtube'
                 ? resolved.source
-                : recovery.preferSource
+                : (recovery.preferSource ?? null)
             const proxyUrl = buildStreamProxyUrl({
               ...trackStreamParams(track),
               preferSource: recovery.preferSource,
@@ -1117,6 +1134,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const prev = get()
     const nextPlaying = !prev.isPlaying
     set({ isPlaying: nextPlaying })
+    // playVideo ainda dentro do gesto (o efeito do hook só roda após o render)
+    if (
+      nextPlaying &&
+      prev.youtubeVideoId &&
+      !prev.localAudioUrl &&
+      !prev.isVideoMode
+    ) {
+      playYoutubeEmbed()
+    }
 
     // Pause → flush da posição atual; play da mesma faixa → espelha progresso
     if (prev.currentTrack) {

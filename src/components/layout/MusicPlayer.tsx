@@ -25,7 +25,6 @@ import {
   type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
-import ReactPlayer from 'react-player/youtube'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import {
@@ -33,6 +32,9 @@ import {
   usePlayerAudio,
 } from '../../contexts/PlayerContext'
 import { useExternalPiP } from '../../hooks/useExternalPiP'
+import { useYoutubeEmbedPlayback } from '../../hooks/useYoutubeEmbedPlayback'
+import { seekYoutubeEmbed } from '../../services/youtubeEmbedPlayer'
+import { YoutubeEmbedHost } from './YoutubeEmbedHost'
 import { formatHandle } from '../../utils/userIdentity'
 import {
   addTrackReaction,
@@ -616,7 +618,6 @@ function MusicPlayerInner({
     isSupported: isExternalPipSupported,
     toggle: toggleExternalPip,
   } = useExternalPiP()
-  const playerRef = useRef<ReactPlayer | null>(null)
   /**
    * Espelha playRequestId do store (AbortController + resolve).
    * Respostas/efeitos com id antigo são descartados ao trocar de faixa.
@@ -697,10 +698,10 @@ function MusicPlayerInner({
   }, [audioRef])
 
   const markUnavailableAndPause = useCallback(
-    (_reason: string) => {
+    (_reason: string, requestId: number) => {
       isLoadingTrackRef.current = false
       // Delega ao fluxo unificado: SC → forceTranscode antes de excludeSource
-      void usePlayerStore.getState().handleStreamLoadFailure()
+      void usePlayerStore.getState().handleStreamLoadFailure({ requestId })
     },
     [],
   )
@@ -725,7 +726,7 @@ function MusicPlayerInner({
 
       const src = (audio.currentSrc || audio.src || '').trim()
       if (!src || src === window.location.href) {
-        markUnavailableAndPause('Nenhuma fonte de áudio resolvida')
+        markUnavailableAndPause('Nenhuma fonte de áudio resolvida', requestId)
         return
       }
 
@@ -734,7 +735,7 @@ function MusicPlayerInner({
         audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE ||
         audio.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
       ) {
-        markUnavailableAndPause('Fonte de áudio não suportada ou 404')
+        markUnavailableAndPause('Fonte de áudio não suportada ou 404', requestId)
         return
       }
 
@@ -797,7 +798,7 @@ function MusicPlayerInner({
                   audio.error?.code ===
                     MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
                 ) {
-                  markUnavailableAndPause('Fonte de áudio indisponível')
+                  markUnavailableAndPause('Fonte de áudio indisponível', requestId)
                   return
                 }
                 unlockEngineForPlayback()
@@ -821,7 +822,7 @@ function MusicPlayerInner({
                   retryName === 'NotSupportedError' ||
                   audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE
                 ) {
-                  markUnavailableAndPause('Fonte de áudio indisponível')
+                  markUnavailableAndPause('Fonte de áudio indisponível', requestId)
                   return
                 }
                 console.error(
@@ -854,7 +855,7 @@ function MusicPlayerInner({
           name === 'NotSupportedError' ||
           audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE
         ) {
-          markUnavailableAndPause('Fonte de áudio indisponível')
+          markUnavailableAndPause('Fonte de áudio indisponível', requestId)
           return
         }
 
@@ -1251,32 +1252,17 @@ function MusicPlayerInner({
     0,
   )
 
-  const unlockYoutubeInternalPlayer = useCallback(() => {
-    const internal = playerRef.current?.getInternalPlayer?.() as
-      | {
-          mute?: () => void
-          unMute?: () => void
-          setVolume?: (value: number) => void
-        }
-      | undefined
-    try {
-      if (isMuted || effectiveVolume <= 0) {
-        internal?.mute?.()
-        internal?.setVolume?.(0)
-        return
-      }
-      internal?.unMute?.()
-      internal?.setVolume?.(Math.round(effectiveVolume * 100))
-    } catch {
-      // player YouTube ainda não pronto
-    }
-  }, [effectiveVolume, isMuted])
+  const youtubeEmbedActive =
+    !usingLocalAudio && Boolean(youtubeVideoId) && !isVideoMode
 
-  // Restaura volume/mute no ReactPlayer assim que as prefs hidratam
-  useEffect(() => {
-    if (usingLocalAudio) return
-    unlockYoutubeInternalPlayer()
-  }, [usingLocalAudio, unlockYoutubeInternalPlayer, volume, storeMuted])
+  useYoutubeEmbedPlayback({
+    active: youtubeEmbedActive,
+    videoId: youtubeVideoId,
+    isPlaying,
+    volume: effectiveVolume,
+    muted: isMuted,
+    onEnded: handleNextTrack,
+  })
 
   useEffect(() => {
     if (seekRequest == null) return
@@ -1292,15 +1278,15 @@ function MusicPlayerInner({
       return
     }
 
-    if (!playerRef.current) return
-    playerRef.current.seekTo(seekRequest, 'fraction')
-    clearSeekRequest()
+    if (!youtubeEmbedActive) return
+    if (seekYoutubeEmbed(seekRequest)) clearSeekRequest()
   }, [
     seekRequest,
     clearSeekRequest,
     usingLocalAudio,
     isVideoMode,
     currentVideoId,
+    youtubeEmbedActive,
   ])
 
   // Troca de faixa: pause/reset → espera canplay → play (sem corrida com isPlaying)
@@ -1363,7 +1349,7 @@ function MusicPlayerInner({
             }
             if (isStale()) return
             isLoadingTrackRef.current = false
-            void usePlayerStore.getState().handleStreamLoadFailure()
+            void usePlayerStore.getState().handleStreamLoadFailure({ requestId })
           })
           if (isStale()) return
           if (!attached) throw new Error('hls_unsupported')
@@ -1420,7 +1406,7 @@ function MusicPlayerInner({
         }
         isLoadingTrackRef.current = false
         // timeout 7s em readyState < 2 → recovery (SC: forceTranscode antes de exclude)
-        void usePlayerStore.getState().handleStreamLoadFailure()
+        void usePlayerStore.getState().handleStreamLoadFailure({ requestId })
       }
     })()
 
@@ -1811,9 +1797,9 @@ function MusicPlayerInner({
     togglePlay()
   }
 
-  async function handleAudioError() {
+  async function handleAudioError(requestId = playRequestIdRef.current) {
     markExternalFallback()
-    await handleStreamLoadFailure()
+    await handleStreamLoadFailure({ requestId })
   }
 
   // <audio> permanece montado (estável para MediaElementSource / StrictMode).
@@ -1891,68 +1877,24 @@ function MusicPlayerInner({
             void handleNextTrack()
           })
         }}
-        onError={() => {
+        onError={(event) => {
           if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
+          const el = event.currentTarget
+          const src = (el.currentSrc || el.getAttribute('src') || '').trim()
+          // Abort / src limpo pelo reset da troca de faixa: cancelamento, não falha da fonte
+          if (el.error?.code === MediaError.MEDIA_ERR_ABORTED || !src) return
+          const requestId = playRequestIdRef.current
           isLoadingTrackRef.current = false
           // Erro de <audio> → handleStreamLoadFailure:
           // SC 1º forceTranscode (sem excludeSource); só exclui SC na 2ª falha.
           // NUNCA nextTrack em manualSelection.
           queueMicrotask(() => {
-            void handleAudioError()
+            void handleAudioError(requestId)
           })
         }}
       />
-      {!usingLocalAudio && youtubeVideoId && !isVideoMode ? (
-        // YouTube IFrame API (fallback youtube-embed): 1×1px fora da tela —
-        // display:none faz o browser pausar/estrangular o iframe.
-        <div
-          aria-hidden
-          className="pointer-events-none fixed -left-[9999px] top-0 h-px w-px overflow-hidden opacity-0"
-        >
-          <ReactPlayer
-            ref={playerRef}
-            url={`https://www.youtube.com/watch?v=${youtubeVideoId}`}
-            playing={isPlaying}
-            muted={isMuted}
-            volume={isMuted ? 0 : effectiveVolume}
-            config={{ playerVars: { playsinline: 1, controls: 0, disablekb: 1 } }}
-            onReady={unlockYoutubeInternalPlayer}
-            onPlay={() => {
-              unlockYoutubeInternalPlayer()
-              if (!usePlayerStore.getState().isPlaying) {
-                queueMicrotask(() => usePlayerStore.setState({ isPlaying: true }))
-              }
-            }}
-            onPause={() => {
-              // Pause vindo do próprio YouTube (ex.: autoplay bloqueado) → botão reflete
-              if (usePlayerStore.getState().isPlaying) {
-                queueMicrotask(() => usePlayerStore.setState({ isPlaying: false }))
-              }
-            }}
-            onError={() => {
-              // 101/150 (embed desativado), 100 (removido), 5 (HTML5) → próxima alternativa
-              void usePlayerStore.getState().handleYoutubeEmbedError()
-            }}
-            onProgress={(state) => {
-              // Adia o setProgress para fora do ciclo de render do MusicPlayerInner
-              // (ReactPlayer pode sincronizar volume/progress durante o update do pai).
-              const next = state.played
-              queueMicrotask(() => {
-                const prev = usePlayerStore.getState().progress
-                if (Math.abs(prev - next) < 0.0005) return
-                setProgress(next)
-              })
-            }}
-            onDuration={(dur) => {
-              queueMicrotask(() => setDuration(dur))
-            }}
-            onEnded={handleNextTrack}
-            width="1px"
-            height="1px"
-            progressInterval={50}
-          />
-        </div>
-      ) : null}
+      {/* YT.Player do fallback youtube-embed: sempre montado (pré-init no 1º gesto) */}
+      <YoutubeEmbedHost />
     </>
   )
 

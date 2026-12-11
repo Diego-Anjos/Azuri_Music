@@ -1,0 +1,293 @@
+/**
+ * Player YouTube IFrame (fallback `mode: 'youtube-embed'`) — instância única.
+ *
+ * O iframe é criado no 1º gesto do usuário (antes de qualquer fetch de resolve)
+ * com allow="autoplay; encrypted-media", e depois só recebe loadVideoById.
+ * O host precisa continuar "visível" para o Chrome: nada de display:none / 1×1px.
+ */
+
+const IFRAME_API_SRC = 'https://www.youtube.com/iframe_api'
+const IFRAME_ALLOW = 'autoplay; encrypted-media'
+
+export const YT_STATE = {
+  UNSTARTED: -1,
+  ENDED: 0,
+  PLAYING: 1,
+  PAUSED: 2,
+  BUFFERING: 3,
+  CUED: 5,
+} as const
+
+interface YTPlayer {
+  loadVideoById: (videoId: string) => void
+  cueVideoById: (videoId: string) => void
+  playVideo: () => void
+  pauseVideo: () => void
+  stopVideo: () => void
+  mute: () => void
+  unMute: () => void
+  setVolume: (volume: number) => void
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void
+  getCurrentTime: () => number
+  getDuration: () => number
+}
+
+interface YTPlayerOptions {
+  events: {
+    onReady?: () => void
+    onStateChange?: (event: { data: number }) => void
+    onError?: (event: { data: number }) => void
+  }
+}
+
+interface YTNamespace {
+  Player: new (element: HTMLElement, options: YTPlayerOptions) => YTPlayer
+}
+
+type YoutubeWindow = Window & {
+  YT?: Partial<YTNamespace>
+  onYouTubeIframeAPIReady?: () => void
+}
+
+export type YoutubeEmbedHandlers = {
+  onStateChange?: (state: number) => void
+  onError?: (code: number) => void
+}
+
+let host: HTMLDivElement | null = null
+let iframe: HTMLIFrameElement | null = null
+let player: YTPlayer | null = null
+let playerReady = false
+let preinitRequested = false
+let apiPromise: Promise<YTNamespace> | null = null
+let currentVideoId: string | null = null
+let pending: { videoId: string; autoplay: boolean } | null = null
+let volumeState = { volume: 1, muted: false }
+let handlers: YoutubeEmbedHandlers = {}
+
+function ytWindow(): YoutubeWindow {
+  return window as YoutubeWindow
+}
+
+/** Carrega a IFrame API uma vez (compatível com o loader do react-player). */
+export function loadYoutubeIframeApi(): Promise<YTNamespace> {
+  if (apiPromise) return apiPromise
+  apiPromise = new Promise<YTNamespace>((resolve) => {
+    const w = ytWindow()
+    const ready = () => {
+      if (typeof w.YT?.Player === 'function') {
+        resolve(w.YT as YTNamespace)
+        return true
+      }
+      return false
+    }
+    if (ready()) return
+
+    const previous = w.onYouTubeIframeAPIReady
+    w.onYouTubeIframeAPIReady = () => {
+      previous?.()
+      ready()
+    }
+    // Outro loader pode sobrescrever o callback global — polling de segurança
+    const poll = window.setInterval(() => {
+      if (ready()) window.clearInterval(poll)
+    }, 250)
+
+    if (!document.querySelector(`script[src="${IFRAME_API_SRC}"]`)) {
+      const script = document.createElement('script')
+      script.src = IFRAME_API_SRC
+      script.async = true
+      document.head.appendChild(script)
+    }
+  })
+  return apiPromise
+}
+
+function embedSrc(): string {
+  const params = new URLSearchParams({
+    enablejsapi: '1',
+    playsinline: '1',
+    controls: '0',
+    disablekb: '1',
+    origin: window.location.origin,
+  })
+  return `https://www.youtube.com/embed/?${params.toString()}`
+}
+
+function createIframe(): void {
+  if (iframe || !host) return
+  const el = document.createElement('iframe')
+  el.setAttribute('allow', IFRAME_ALLOW)
+  el.setAttribute('title', 'Azuri YouTube audio')
+  el.setAttribute('aria-hidden', 'true')
+  el.setAttribute('frameborder', '0')
+  el.tabIndex = -1
+  el.style.width = '100%'
+  el.style.height = '100%'
+  el.style.border = '0'
+  el.src = embedSrc()
+  host.appendChild(el)
+  iframe = el
+
+  void loadYoutubeIframeApi().then((YT) => {
+    if (iframe !== el || player) return
+    player = new YT.Player(el, {
+      events: {
+        onReady: () => {
+          playerReady = true
+          applyVolume()
+          applyPending()
+        },
+        onStateChange: (event) => {
+          if (!currentVideoId) return
+          handlers.onStateChange?.(event.data)
+        },
+        onError: (event) => {
+          if (!currentVideoId) return
+          handlers.onError?.(event.data)
+        },
+      },
+    })
+  })
+}
+
+/** Container visível (renderizado pelo React) onde o iframe é anexado. */
+export function registerYoutubeEmbedHost(el: HTMLDivElement | null): void {
+  host = el
+  if (el && preinitRequested) createIframe()
+}
+
+/**
+ * Chamar de forma síncrona dentro do 1º gesto (pointerdown/keydown):
+ * cria o iframe já desbloqueado antes das chamadas de rede assíncronas.
+ */
+export function preinitYoutubeEmbedPlayer(): void {
+  preinitRequested = true
+  void loadYoutubeIframeApi()
+  createIframe()
+}
+
+export function setYoutubeEmbedHandlers(next: YoutubeEmbedHandlers): void {
+  handlers = next
+}
+
+function applyVolume(): void {
+  if (!player || !playerReady) return
+  try {
+    if (volumeState.muted || volumeState.volume <= 0) {
+      player.mute()
+      player.setVolume(0)
+      return
+    }
+    player.unMute()
+    player.setVolume(Math.round(volumeState.volume * 100))
+  } catch {
+    // player ainda inicializando
+  }
+}
+
+function applyPending(): void {
+  if (!player || !playerReady || !pending) return
+  const { videoId, autoplay } = pending
+  pending = null
+  try {
+    if (autoplay) {
+      player.loadVideoById(videoId)
+      applyVolume()
+      player.playVideo()
+    } else {
+      player.cueVideoById(videoId)
+      applyVolume()
+    }
+  } catch (error) {
+    console.warn('[Azuri] YouTube embed: falha ao carregar vídeo', error)
+  }
+}
+
+/** Carrega o videoId do fallback: unMute + setVolume + playVideo (se autoplay). */
+export function loadYoutubeEmbedVideo(
+  videoId: string,
+  options: { autoplay: boolean },
+): void {
+  if (currentVideoId === videoId && !pending) {
+    if (options.autoplay) playYoutubeEmbed()
+    return
+  }
+  currentVideoId = videoId
+  pending = { videoId, autoplay: options.autoplay }
+  if (!iframe) preinitYoutubeEmbedPlayer()
+  applyPending()
+}
+
+export function playYoutubeEmbed(): void {
+  if (pending) {
+    pending.autoplay = true
+    return
+  }
+  if (!player || !playerReady || !currentVideoId) return
+  try {
+    applyVolume()
+    player.playVideo()
+  } catch {
+    // ignore
+  }
+}
+
+export function pauseYoutubeEmbed(): void {
+  if (pending) {
+    pending.autoplay = false
+    return
+  }
+  if (!player || !playerReady || !currentVideoId) return
+  try {
+    player.pauseVideo()
+  } catch {
+    // ignore
+  }
+}
+
+export function stopYoutubeEmbed(): void {
+  pending = null
+  if (!currentVideoId) return
+  currentVideoId = null
+  if (!player || !playerReady) return
+  try {
+    player.stopVideo()
+  } catch {
+    // ignore
+  }
+}
+
+export function setYoutubeEmbedVolume(volume: number, muted: boolean): void {
+  volumeState = { volume, muted }
+  applyVolume()
+}
+
+export function seekYoutubeEmbed(fraction: number): boolean {
+  if (!player || !playerReady || !currentVideoId) return false
+  try {
+    const duration = player.getDuration()
+    if (!Number.isFinite(duration) || duration <= 0) return false
+    player.seekTo(Math.max(0, Math.min(1, fraction)) * duration, true)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function getYoutubeEmbedProgress(): {
+  currentTime: number
+  duration: number
+} {
+  if (!player || !playerReady || !currentVideoId || pending) {
+    return { currentTime: 0, duration: 0 }
+  }
+  try {
+    return {
+      currentTime: Number(player.getCurrentTime()) || 0,
+      duration: Number(player.getDuration()) || 0,
+    }
+  } catch {
+    return { currentTime: 0, duration: 0 }
+  }
+}

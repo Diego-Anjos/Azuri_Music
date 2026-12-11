@@ -25,8 +25,24 @@ type ResolveResponse = {
   source?: string
   score?: number
   mode?: string
+  /** Pode vir como `youtube-embed://<videoId>` no fallback embed. */
+  url?: string
   /** mode === 'youtube-embed': outros videoIds rankeados (embed bloqueado). */
   alternatives?: string[]
+}
+
+const YOUTUBE_EMBED_SCHEME = 'youtube-embed://'
+const YOUTUBE_VIDEO_ID_RE = /^[\w-]{6,20}$/
+
+/** videoId do fallback embed (`mode` ou `url: youtube-embed://…`), senão null. */
+function extractYoutubeEmbedVideoId(data: ResolveResponse): string | null {
+  const url = typeof data.url === 'string' ? data.url.trim() : ''
+  const fromUrl = url.toLowerCase().startsWith(YOUTUBE_EMBED_SCHEME)
+    ? url.slice(YOUTUBE_EMBED_SCHEME.length).split(/[/?#&]/)[0]
+    : ''
+  if (!fromUrl && data.mode !== 'youtube-embed') return null
+  const videoId = (fromUrl || data.videoId || '').trim()
+  return YOUTUBE_VIDEO_ID_RE.test(videoId) ? videoId : null
 }
 
 type CacheEntry = {
@@ -530,6 +546,25 @@ async function fetchResolvedMatch(
       data = (await legacy.json()) as ResolveResponse
     }
 
+    // Embed: backend já escolheu o vídeo — vai direto ao YT.Player, sem
+    // validação HTTP/heurística (que geraria retries e chamadas ao proxy)
+    const embedVideoId = data ? extractYoutubeEmbedVideoId(data) : null
+    if (data && embedVideoId) {
+      // Estado transitório (cooldown anti-bot no servidor) — nunca vai ao cache local
+      return {
+        videoId: embedVideoId,
+        title: data.title,
+        duration: data.duration,
+        source: 'youtube',
+        mode: 'youtube-embed',
+        alternatives: Array.isArray(data.alternatives)
+          ? data.alternatives.filter(
+              (id) => typeof id === 'string' && id && id !== embedVideoId,
+            )
+          : [],
+      }
+    }
+
     if (!data?.videoId) return null
 
     if (!isValidResolveMatch(track, data)) {
@@ -560,20 +595,6 @@ async function fetchResolvedMatch(
           data.title,
           data.source,
         )
-      }
-    }
-
-    if (data.mode === 'youtube-embed') {
-      // Estado transitório (cooldown anti-bot no servidor) — nunca vai ao cache local
-      return {
-        videoId: data.videoId,
-        title: data.title,
-        duration: data.duration,
-        source: 'youtube',
-        mode: 'youtube-embed',
-        alternatives: Array.isArray(data.alternatives)
-          ? data.alternatives.filter((id) => typeof id === 'string' && id)
-          : [],
       }
     }
 
