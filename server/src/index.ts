@@ -26,6 +26,11 @@ import {
   safePlayDlYoutubeSearch,
   ytDlpCookieArgs,
 } from './youtubeGuard.js'
+import {
+  type MediaPipeLease,
+  acquireMediaPipeSlot,
+  getMediaPipeLimit,
+} from './mediaPipeLimiter.js'
 
 /** Binário ffmpeg: ffmpeg-static primeiro; fallback para PATH. */
 function resolveFfmpegBinaryPath(): string {
@@ -3617,18 +3622,51 @@ function guessAudioMimeFromChunk(buf: Buffer): string {
  * YouTube: pipe direto yt-dlp → res (evita fetch 403 em googlevideo assinado).
  * Resolve assim que os primeiros bytes fluem (não espera o download inteiro).
  */
-function proxyYoutubeAudioViaYtDlp(
+function mediaPipeClientKey(req: express.Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown'
+}
+
+/** Slot de pipe (limite de memória); aborta se o cliente sumiu durante a fila. */
+async function withMediaPipeSlot<T>(
+  clientKey: string,
+  mediaKey: string,
+  run: (lease: MediaPipeLease) => Promise<T>,
+  req?: express.Request,
+): Promise<T> {
+  const lease = await acquireMediaPipeSlot(clientKey, mediaKey)
+  if (req && (req.destroyed || req.socket.destroyed)) {
+    lease.release()
+    throw new Error('Cliente desconectou enquanto aguardava slot de pipe')
+  }
+  try {
+    return await run(lease)
+  } catch (error) {
+    lease.release()
+    throw error
+  }
+}
+
+async function proxyYoutubeAudioViaYtDlp(
   req: express.Request,
   res: express.Response,
   webpageUrl: string,
 ): Promise<void> {
+  assertTrustedMediaUrl(webpageUrl, 'yt-dlp youtube pipe')
+  await withMediaPipeSlot(
+    mediaPipeClientKey(req),
+    webpageUrl,
+    (lease) => runYoutubeAudioPipe(req, res, webpageUrl, lease),
+    req,
+  )
+}
+
+function runYoutubeAudioPipe(
+  req: express.Request,
+  res: express.Response,
+  webpageUrl: string,
+  lease: MediaPipeLease,
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    try {
-      assertTrustedMediaUrl(webpageUrl, 'yt-dlp youtube pipe')
-    } catch (error) {
-      reject(error)
-      return
-    }
     const ytArgs = [
       '-m',
       'yt_dlp',
@@ -3701,6 +3739,15 @@ function proxyYoutubeAudioViaYtDlp(
       }
     })
 
+    lease.onAbort((error) => {
+      try {
+        yt.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      finish(error)
+    })
+
     yt.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8')
       stderr += text
@@ -3745,8 +3792,12 @@ function proxyYoutubeAudioViaYtDlp(
       yt.stdout?.resume()
     })
 
-    yt.on('error', (error) => finish(error))
+    yt.on('error', (error) => {
+      lease.release()
+      finish(error)
+    })
     yt.on('close', (code) => {
+      lease.release()
       if (!gotBytes) {
         finish(
           new Error(
@@ -3774,6 +3825,18 @@ function runYtDlpFfmpegPipeToMp3(
   mediaUrl: string,
   source: 'youtube' | 'soundcloud',
   outPath: string,
+  clientKey: string,
+): Promise<string> {
+  return withMediaPipeSlot(clientKey, mediaUrl, (lease) =>
+    runYtDlpFfmpegPipeToMp3WithLease(mediaUrl, source, outPath, lease),
+  )
+}
+
+function runYtDlpFfmpegPipeToMp3WithLease(
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+  outPath: string,
+  lease: MediaPipeLease,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!isFfmpegAvailable()) {
@@ -3860,6 +3923,7 @@ function runYtDlpFfmpegPipeToMp3(
       settled = true
       clearTimeout(firstByteTimer)
       killChildren()
+      lease.release()
       if (error) {
         try {
           if (existsSync(outPath)) unlinkSync(outPath)
@@ -3885,6 +3949,8 @@ function runYtDlpFfmpegPipeToMp3(
         )
       }
     }, HLS_FIRST_BYTE_TIMEOUT_MS)
+
+    lease.onAbort((error) => finish(error))
 
     yt.stdout.pipe(ff.stdin)
     ff.stdout.pipe(out)
@@ -3966,18 +4032,20 @@ async function downloadHlsToMp3File(
   mediaUrl: string,
   source: 'youtube' | 'soundcloud',
   trackKey: string,
+  clientKey: string,
 ): Promise<string> {
   const outPath = join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
   console.log(
     `[stream] HLS→mp3 (yt-dlp|ffmpeg) source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
   )
   // Sem ffmpeg / sem bytes: rejeita — NÃO envia AAC/TS cru ao <audio>
-  return runYtDlpFfmpegPipeToMp3(mediaUrl, source, outPath)
+  return runYtDlpFfmpegPipeToMp3(mediaUrl, source, outPath, clientKey)
 }
 
 async function ensureHlsMp3Cached(
   mediaUrl: string,
   source: 'youtube' | 'soundcloud',
+  clientKey: string,
 ): Promise<string> {
   cleanupExpiredHlsMp3Files()
   const trackKey = hlsTrackKey(mediaUrl, source)
@@ -3995,7 +4063,7 @@ async function ensureHlsMp3Cached(
   const inflight = hlsMp3InFlight.get(trackKey)
   if (inflight) return inflight
 
-  const job = downloadHlsToMp3File(mediaUrl, source, trackKey)
+  const job = downloadHlsToMp3File(mediaUrl, source, trackKey, clientKey)
     .then((filePath) => {
       hlsMp3Ready.set(trackKey, { path: filePath, at: Date.now() })
       return filePath
@@ -4021,6 +4089,23 @@ function streamHlsMp3Progressive(
   mediaUrl: string,
   source: 'youtube' | 'soundcloud',
   trackKey: string,
+): Promise<void> {
+  return withMediaPipeSlot(
+    mediaPipeClientKey(req),
+    mediaUrl,
+    (lease) =>
+      streamHlsMp3ProgressiveWithLease(req, res, mediaUrl, source, trackKey, lease),
+    req,
+  )
+}
+
+function streamHlsMp3ProgressiveWithLease(
+  req: express.Request,
+  res: express.Response,
+  mediaUrl: string,
+  source: 'youtube' | 'soundcloud',
+  trackKey: string,
+  lease: MediaPipeLease,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!isFfmpegAvailable()) {
@@ -4149,6 +4234,7 @@ function streamHlsMp3Progressive(
     const failBeforeBytes = (error: Error) => {
       clearTimeout(firstByteTimer)
       killChildren()
+      lease.release()
       try {
         out.destroy()
       } catch {
@@ -4173,7 +4259,29 @@ function streamHlsMp3Progressive(
 
     req.on('close', () => {
       clientGone = true
-      // Mantém encode → arquivo para Ranges posteriores
+      // Mantém encode → arquivo para Ranges posteriores (despejável se faltar slot)
+      lease.markIdle()
+    })
+
+    lease.onAbort((error) => {
+      if (!gotBytes) {
+        failBeforeBytes(error)
+        return
+      }
+      killChildren()
+      try {
+        out.destroy()
+      } catch {
+        // ignore
+      }
+      settleFileErr(error)
+      if (!clientGone && !res.writableEnded) {
+        try {
+          res.end()
+        } catch {
+          // ignore
+        }
+      }
     })
 
     yt.stdout.pipe(ff.stdin)
@@ -4266,6 +4374,7 @@ function streamHlsMp3Progressive(
     })
 
     ff.on('close', (code) => {
+      lease.release()
       if (code !== 0 && code !== null) {
         const err = new Error(
           `ffmpeg falhou (code=${code}): ${ffStderr.trim().slice(0, 160) || 'sem saída'}`,
@@ -4407,7 +4516,11 @@ async function proxyAudioViaYtDlpPipe(
 
   // Range no meio do arquivo: espera o MP3 completar no disco
   if (wantsMidRange || hlsMp3InFlight.has(trackKey)) {
-    const filePath = await ensureHlsMp3Cached(mediaUrl, source)
+    const filePath = await ensureHlsMp3Cached(
+      mediaUrl,
+      source,
+      mediaPipeClientKey(req),
+    )
     serveLocalMp3WithRange(req, res, filePath)
     return
   }
@@ -8397,5 +8510,6 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(
     `🔒 CORS (${isProduction() ? 'produção' : 'dev'}): ${getAllowedOriginsSummary()}${isProduction() ? '' : ' + localhost:*'}`,
   )
+  console.log(`🎧 Pipes yt-dlp|ffmpeg simultâneos: máx. ${getMediaPipeLimit()}`)
 })
 

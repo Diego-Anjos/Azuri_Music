@@ -18,6 +18,18 @@ function normalizeOrigin(value: string): string {
   return value.trim().replace(/\/+$/, '').toLowerCase()
 }
 
+/** Item de ALLOWED_ORIGINS: aceita "app.vercel.app" (→ https://), aspas e barra/caminho final. */
+function normalizeConfiguredOrigin(value: string): string {
+  let origin = value.trim().replace(/^["']+|["']+$/g, '').trim()
+  if (!origin) return ''
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(origin)) origin = `https://${origin}`
+  try {
+    return normalizeOrigin(new URL(origin).origin)
+  } catch {
+    return normalizeOrigin(origin)
+  }
+}
+
 /** Lido sob demanda: os imports ESM rodam antes do loadDotenv() do index.ts. */
 let allowedOriginsCache: Set<string> | null = null
 
@@ -25,7 +37,7 @@ function getAllowedOrigins(): Set<string> {
   if (allowedOriginsCache) return allowedOriginsCache
   const raw = (process.env.ALLOWED_ORIGINS || '').trim()
   const list = raw
-    ? raw.split(',').map(normalizeOrigin).filter(Boolean)
+    ? raw.split(',').map(normalizeConfiguredOrigin).filter(Boolean)
     : DEFAULT_ALLOWED_ORIGINS
   allowedOriginsCache = new Set(list)
   return allowedOriginsCache
@@ -53,7 +65,7 @@ export function isOriginAllowed(origin: string | undefined | null): boolean {
 }
 
 export function getAllowedOriginsSummary(): string {
-  return [...getAllowedOrigins()].join(', ')
+  return [...getAllowedOrigins(), VERCEL_ORIGIN_PATTERN.source].join(', ')
 }
 
 export const corsOptions: CorsOptions = {
