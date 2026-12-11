@@ -16,6 +16,7 @@ import { searchTracksByQuery } from '../services/spotify'
 import {
   resolveAudioStream,
   resolveYoutubeVideoId,
+  type ResolvedAudioMatch,
 } from '../services/youtubeResolveService'
 import {
   extractYoutubeVideoId,
@@ -44,6 +45,34 @@ function unlockEngineOnPlayGesture() {
 
 /** Faixa cujo startPlayback (resolve) ainda está em andamento. */
 let startingTrackId: string | null = null
+
+/** videoIds restantes do fallback youtube-embed da faixa atual. */
+let youtubeEmbedAlternatives: string[] = []
+
+/**
+ * Servidor sob anti-bot do YouTube: toca o videoId pelo player YouTube IFrame
+ * (ReactPlayer oculto no MusicPlayer) em vez do <audio> + /api/stream.
+ */
+function applyYoutubeEmbedPlayback(
+  match: ResolvedAudioMatch,
+  options: { autoplay: boolean; durationFallback?: number },
+) {
+  youtubeEmbedAlternatives = [...(match.alternatives ?? [])]
+  resetNativeAudioElement()
+  const duration =
+    match.duration && match.duration > 0
+      ? match.duration
+      : (options.durationFallback ?? 0)
+  usePlayerStore.setState({
+    localAudioUrl: null,
+    youtubeVideoId: match.videoId,
+    isEqActive: false,
+    isPlaying: options.autoplay,
+    progress: 0,
+    duration,
+    lastStreamSource: 'youtube',
+  })
+}
 
 export type VideoDisplayMode = 'stage' | 'split-lyrics' | 'pip'
 export type RepeatMode = 'off' | 'all' | 'one'
@@ -262,6 +291,11 @@ interface PlayerState {
    */
   handleStreamLoadFailure: () => Promise<void>
   /**
+   * Erro do player YouTube IFrame (fallback youtube-embed): tenta o próximo
+   * videoId alternativo; sem alternativas cai em handleStreamLoadFailure.
+   */
+  handleYoutubeEmbedError: () => Promise<void>
+  /**
    * Restaura a última faixa (F5 / boot) em estado pausado, com progresso
    * na barra — sem autoplay.
    */
@@ -428,6 +462,15 @@ async function startPlayback(
     return
   }
 
+  if (resolved?.mode === 'youtube-embed') {
+    consecutiveAutoSkipFails = 0
+    applyYoutubeEmbedPlayback(resolved, {
+      autoplay,
+      durationFallback: track.duration_ms ? track.duration_ms / 1000 : 0,
+    })
+    return
+  }
+
   const resolvedSource =
     resolved?.source === 'soundcloud' || resolved?.source === 'youtube'
       ? resolved.source
@@ -514,6 +557,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           if (!isPlayRequestCurrent(requestId)) return
           if (get().currentTrack?.id !== trackId) return
 
+          if (resolved?.mode === 'youtube-embed') {
+            applyYoutubeEmbedPlayback(resolved, { autoplay: true })
+            return
+          }
           if (resolved?.videoId) {
             const proxyUrl = buildStreamProxyUrl({
               ...trackStreamParams(track),
@@ -567,6 +614,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           if (!isPlayRequestCurrent(requestId)) return
           if (get().currentTrack?.id !== trackId) return
 
+          if (resolved?.mode === 'youtube-embed') {
+            applyYoutubeEmbedPlayback(resolved, { autoplay: true })
+            return
+          }
           if (resolved?.videoId) {
             const nextSource =
               resolved.source === 'soundcloud' || resolved.source === 'youtube'
@@ -610,6 +661,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     } finally {
       streamFailureInFlight = false
     }
+  },
+  handleYoutubeEmbedError: async () => {
+    const state = get()
+    if (!state.youtubeVideoId || state.localAudioUrl) return
+    const next = youtubeEmbedAlternatives.shift()
+    if (next) {
+      console.warn(
+        `[Azuri] YouTube embed ${state.youtubeVideoId} falhou — alternativa ${next}`,
+      )
+      set({ youtubeVideoId: next, progress: 0, isPlaying: true })
+      return
+    }
+    await get().handleStreamLoadFailure()
   },
   setRepeatMode: (mode) => {
     set({ repeatMode: mode })
@@ -1296,6 +1360,47 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     if (isPlayRequestCurrent(requestId)) notePlaybackStart(nextTrack)
   },
 }))
+
+/** Próxima faixa determinística da fila (mesma regra de handleNextTrack). */
+function peekUpcomingTrack(state: PlayerState): PlayerTrack | null {
+  const { queue, currentTrack, repeatMode, shuffle } = state
+  if (!currentTrack || queue.length === 0) return null
+  // Shuffle sorteia na hora da troca — não há como prever a próxima
+  if (shuffle && queue.length > 1) return null
+
+  const currentIndex = queue.findIndex((item) => item.id === currentTrack.id)
+  const next =
+    currentIndex >= 0
+      ? queue[currentIndex + 1]
+      : queue.find((item) => item.id !== currentTrack.id)
+  if (next) return next
+  if (repeatMode === 'all') {
+    const context = repeatContext.length > 0 ? repeatContext : queue
+    return context[0] ?? null
+  }
+  return null
+}
+
+/** Uma pré-carga por play request (evita repetir a cada evento `playing`). */
+let prefetchedForRequestId = -1
+
+/**
+ * Pré-carrega o resolve da próxima faixa da fila com &prefetch=1.
+ * Chamar só quando a faixa atual já está reproduzindo (evento `playing`).
+ */
+export function prefetchUpcomingTrack(): void {
+  const state = usePlayerStore.getState()
+  const requestId = state.playRequestId
+  if (prefetchedForRequestId === requestId) return
+  if (!state.localAudioUrl) return
+
+  const upcoming = peekUpcomingTrack(state)
+  if (!upcoming || upcoming.id === state.currentTrack?.id) return
+  if (upcoming.audioUrl?.trim()) return
+
+  prefetchedForRequestId = requestId
+  void resolveAudioStream(upcoming, { prefetch: true }).catch(() => undefined)
+}
 
 /** Aplica preferências externas (user_last_played / local) no store + localStorage. */
 export function applyPlayerPreferencesToStore(prefs: PlayerPreferences) {

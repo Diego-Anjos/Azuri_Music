@@ -60,12 +60,16 @@ export async function resolveGuestStream(
 
   const urls: string[] = []
 
+  // Prévia usa só <audio> — youtube-embed (anti-bot) não tem URL de /api/stream
+  const isProxyable = (match: Awaited<ReturnType<typeof resolveAudioStream>>) =>
+    Boolean(match?.videoId) && match?.mode !== 'youtube-embed'
+
   const primary = await resolveAudioStream(resolveTrack, { signal }).catch(() => null)
   if (signal.aborted) return null
 
-  if (primary?.videoId) {
+  if (isProxyable(primary)) {
     urls.push(proxyUrl())
-    if (primary.source === 'soundcloud') {
+    if (primary?.source === 'soundcloud') {
       urls.push(proxyUrl(SOUNDCLOUD_TRANSCODE), proxyUrl(YOUTUBE_RECOVERY))
     } else {
       urls.push(proxyUrl(SOUNDCLOUD_RECOVERY))
@@ -77,7 +81,7 @@ export async function resolveGuestStream(
       ...YOUTUBE_RECOVERY,
     }).catch(() => null)
     if (signal.aborted) return null
-    if (recovery?.videoId) {
+    if (isProxyable(recovery)) {
       urls.push(proxyUrl(YOUTUBE_RECOVERY), proxyUrl(SOUNDCLOUD_RECOVERY))
     }
   }

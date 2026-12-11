@@ -2,9 +2,10 @@
  * Limite de pipes yt-dlp | ffmpeg simultâneos (Render 512 MB).
  * STREAM_MAX_PIPES=1|2 (padrão 2). Ao pedir um slot:
  *  1. encerra pipes anteriores do mesmo cliente com outra mídia (troca de faixa);
- *  2. encerra pipes ociosos (cliente desconectou, encode só para cache);
+ *  2. encerra pipes de prefetch e depois pipes ociosos;
  *  3. espera na fila até MEDIA_PIPE_QUEUE_WAIT_MS;
  *  4. encerra o pipe mais antigo.
+ * Prefetch (prefetch=1) nunca encerra nada: sem slot livre, é recusado.
  */
 const MEDIA_PIPE_QUEUE_WAIT_MS = 4000
 
@@ -20,9 +21,19 @@ export class MediaPipeEvictedError extends Error {
   }
 }
 
+/** Prefetch recusado: já existe pipe em execução (nunca despeja reprodução). */
+export class MediaPipeBusyError extends Error {
+  constructor() {
+    super('Pipe ocupado — prefetch ignorado')
+    this.name = 'MediaPipeBusyError'
+  }
+}
+
 export class MediaPipeLease {
   idle = false
   released = false
+  /** Pipe de prefetch — primeiro a ser despejado quando a reprodução precisa de slot. */
+  prefetch = false
   readonly startedAt = Date.now()
   private abortHandler: ((error: MediaPipeEvictedError) => void) | null = null
 
@@ -90,10 +101,34 @@ function oldestLease(predicate: (lease: MediaPipeLease) => boolean) {
   return oldest
 }
 
+export function hasActiveMediaPipes(): boolean {
+  return activeLeases.size > 0
+}
+
+/** Reprodução passou a consumir um pipe iniciado por prefetch. */
+export function promoteMediaPipe(mediaKey: string): void {
+  for (const lease of activeLeases.values()) {
+    if (lease.mediaKey === mediaKey) lease.prefetch = false
+  }
+}
+
 export async function acquireMediaPipeSlot(
   clientKey: string,
   mediaKey: string,
+  options?: { prefetch?: boolean },
 ): Promise<MediaPipeLease> {
+  // Prefetch nunca encerra nem espera por outro pipe: ou há slot livre, ou é ignorado
+  if (options?.prefetch) {
+    if (activeLeases.size > 0) throw new MediaPipeBusyError()
+    const lease = new MediaPipeLease(nextLeaseId++, clientKey, mediaKey)
+    lease.prefetch = true
+    activeLeases.set(lease.id, lease)
+    console.log(
+      `[stream] Pipe #${lease.id} (prefetch) iniciado (${activeLeases.size}/${getMediaPipeLimit()}) → ${mediaKey.slice(0, 80)}`,
+    )
+    return lease
+  }
+
   for (const lease of [...activeLeases.values()]) {
     if (lease.clientKey === clientKey && lease.mediaKey !== mediaKey) {
       lease.abort('cliente trocou de faixa')
@@ -103,6 +138,11 @@ export async function acquireMediaPipeSlot(
   const limit = getMediaPipeLimit()
   const deadline = Date.now() + MEDIA_PIPE_QUEUE_WAIT_MS
   while (activeLeases.size >= limit) {
+    const prefetch = oldestLease((lease) => lease.prefetch)
+    if (prefetch) {
+      prefetch.abort('prefetch cede slot à reprodução')
+      continue
+    }
     const idle = oldestLease((lease) => lease.idle)
     if (idle) {
       idle.abort('pipe ocioso — liberando memória')

@@ -29,8 +29,11 @@ import {
 } from './youtubeGuard.js'
 import {
   type MediaPipeLease,
+  MediaPipeBusyError,
   acquireMediaPipeSlot,
   getMediaPipeLimit,
+  hasActiveMediaPipes,
+  promoteMediaPipe,
 } from './mediaPipeLimiter.js'
 
 /** Binário ffmpeg: ffmpeg-static primeiro; fallback para PATH. */
@@ -753,6 +756,11 @@ type ResolvedStream = {
   duration: number
   source: 'youtube' | 'soundcloud'
   score: number
+  /**
+   * Fallback anti-bot: yt-dlp bloqueado no servidor → o cliente toca via
+   * YouTube IFrame API. `alternatives` = outros videoIds rankeados (embed bloqueado).
+   */
+  youtubeEmbed?: { alternatives: string[] }
 }
 
 type MediaResolveMode = 'audio' | 'video'
@@ -2786,7 +2794,10 @@ async function collectStreamCandidatesOnce(
  * Lock in-flight: requisições simultâneas com a mesma chave (query/title/artist)
  * aguardam a mesma Promise em vez de abrir outro pipe yt-dlp/ffmpeg em paralelo.
  */
-const streamResolveInFlight = new Map<string, Promise<ResolvedStream | null>>()
+const streamResolveInFlight = new Map<
+  string,
+  { promise: Promise<ResolvedStream | null>; prefetch: boolean }
+>()
 
 function streamResolveInFlightKey(
   input: StreamResolveInput,
@@ -2802,24 +2813,47 @@ function streamResolveInFlightKey(
   ].join('::')
 }
 
-function resolveStreamResult(
+async function resolveStreamResult(
   input: StreamResolveInput,
   quality: StreamQuality = 'high',
   clientKey = 'resolve',
+  prefetch = false,
 ): Promise<ResolvedStream | null> {
   const key = streamResolveInFlightKey(input, quality)
   const pending = streamResolveInFlight.get(key)
   if (pending) {
     console.log(`[stream.resolve] reutilizando resolução em andamento → ${key.slice(0, 120)}`)
-    return pending
+    const result = await pending.promise
+    // Reprodução pegou carona num prefetch (sem aquecimento garantido): aquece agora
+    if (!prefetch && pending.prefetch && result) {
+      const isHls = readStreamWinner(input)?.isHls ?? result.source === 'soundcloud'
+      if (isHls) {
+        try {
+          await prewarmHlsCandidate(result, clientKey)
+        } catch (error) {
+          console.warn(
+            '[stream.resolve] HLS do prefetch não aqueceu — re-resolvendo:',
+            error instanceof Error ? error.message : error,
+          )
+          clearStreamWinner(input)
+          return resolveStreamResult(input, quality, clientKey)
+        }
+      }
+    }
+    return result
   }
 
-  const promise = resolveStreamResultUncached(input, quality, clientKey).finally(() => {
-    if (streamResolveInFlight.get(key) === promise) {
+  const promise = resolveStreamResultUncached(
+    input,
+    quality,
+    clientKey,
+    prefetch,
+  ).finally(() => {
+    if (streamResolveInFlight.get(key)?.promise === promise) {
       streamResolveInFlight.delete(key)
     }
   })
-  streamResolveInFlight.set(key, promise)
+  streamResolveInFlight.set(key, { promise, prefetch })
   return promise
 }
 
@@ -2827,6 +2861,7 @@ async function resolveStreamResultUncached(
   input: StreamResolveInput,
   quality: StreamQuality,
   clientKey: string,
+  prefetch: boolean,
 ): Promise<ResolvedStream | null> {
   if (input.bypassCache) {
     clearStreamWinner(input)
@@ -2847,7 +2882,7 @@ async function resolveStreamResultUncached(
       const cachedIsHls = winner ? winner.isHls : cached.source === 'soundcloud'
       if (!cachedIsHls) return cached
       try {
-        await prewarmHlsCandidate(cached, clientKey)
+        await prewarmHlsCandidate(cached, clientKey, prefetch)
         return cached
       } catch (error) {
         console.warn(
@@ -2904,6 +2939,7 @@ async function resolveStreamResultUncached(
     excludeSource: input.excludeSource,
     hasSoundCloudCandidate,
   }
+  let youtubeBotFailure = false
 
   for (let i = 0; i < attempts.length; i += 1) {
     applyBotLockToAttemptQueue(attempts, i, ranked, botLockOpts)
@@ -2925,6 +2961,7 @@ async function resolveStreamResultUncached(
       console.warn(
         `[stream] Resolve pulando YouTube (anti-bot) → "${attemptTitle}"`,
       )
+      youtubeBotFailure = true
       settledKeys.add(attemptKey)
       continue
     }
@@ -2955,7 +2992,7 @@ async function resolveStreamResultUncached(
           continue
         }
         // Match SC forte sem rival confiável — só vence com o MP3 já gerando bytes
-        await prewarmHlsCandidate(candidate, clientKey)
+        await prewarmHlsCandidate(candidate, clientKey, prefetch)
         rememberStreamWinner(input, candidate, true)
         console.log(
           `[stream] Match HLS imediato score=${attemptScore.toFixed(1)} source=${attemptSource} → "${attemptTitle}"`,
@@ -2987,6 +3024,9 @@ async function resolveStreamResultUncached(
       return candidate
     } catch (error) {
       settledKeys.add(attemptKey)
+      if (attemptSource === 'youtube' && isYoutubeBotBlockError(error)) {
+        youtubeBotFailure = true
+      }
       console.warn(
         `[stream] Resolve candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
@@ -2997,7 +3037,7 @@ async function resolveStreamResultUncached(
   // Último recurso: candidato HLS adiado (tocável via /api/stream + ffmpeg→mp3)
   for (const candidate of deferredHls) {
     try {
-      await prewarmHlsCandidate(candidate, clientKey)
+      await prewarmHlsCandidate(candidate, clientKey, prefetch)
     } catch (error) {
       console.warn(
         `[stream] HLS adiado não aqueceu (${candidate.source}) — próximo:`,
@@ -3012,10 +3052,72 @@ async function resolveStreamResultUncached(
     return candidate
   }
 
+  // yt-dlp bloqueado (anti-bot/429) mas há YouTube rankeado → embed no cliente
+  if (
+    (youtubeBotFailure || isYoutubeBotBlocked()) &&
+    input.excludeSource !== 'youtube'
+  ) {
+    const embed = buildYoutubeEmbedFallback(ranked)
+    if (embed) {
+      console.warn(
+        `[stream] Fallback youtube-embed (anti-bot) score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
+      )
+      return embed
+    }
+  }
+
   console.warn(
     `[stream] Todos os ${attempts.length} candidatos falharam no resolve para "${primaryQuery}"`,
   )
   return null
+}
+
+const YOUTUBE_EMBED_ID_RE = /^[A-Za-z0-9_-]{11}$/
+
+/** Melhor YouTube rankeado com videoId válido + até 3 alternativas. */
+function buildYoutubeEmbedFallback(
+  ranked: ResolvedStream[],
+): ResolvedStream | null {
+  const youtube = dedupeResolvedStreams(ranked).filter(
+    (item) => item.source === 'youtube' && YOUTUBE_EMBED_ID_RE.test(item.videoId),
+  )
+  const [best, ...rest] = youtube
+  if (!best) return null
+  return {
+    ...best,
+    youtubeEmbed: { alternatives: rest.slice(0, 3).map((item) => item.videoId) },
+  }
+}
+
+/** JSON de /api/stream/resolve (e /api/stream?resolve=1). */
+function buildStreamResolveResponse(
+  resolved: ResolvedStream,
+  input: StreamResolveInput,
+  quality: StreamQuality,
+) {
+  if (resolved.youtubeEmbed) {
+    return {
+      mode: 'youtube-embed' as const,
+      videoId: resolved.videoId,
+      title: resolved.title,
+      artist: input.artist ?? null,
+      duration: resolved.duration,
+      source: 'youtube' as const,
+      score: resolved.score,
+      quality,
+      alternatives: resolved.youtubeEmbed.alternatives,
+    }
+  }
+  return {
+    videoId: resolved.videoId,
+    title: resolved.title,
+    duration: resolved.duration,
+    source: resolved.source,
+    score: resolved.score,
+    quality,
+    mode: 'audio' as const,
+    streamUrl: buildStreamProxyPath(input, quality),
+  }
 }
 
 /**
@@ -3177,6 +3279,7 @@ async function resolveAndProxyPlayableStream(
               rememberStreamWinner(input, candidate, false)
               return 'ok'
             } catch (pipeError) {
+              if (pipeError instanceof MediaPipeBusyError) throw pipeError
               console.warn(
                 `[stream] Pipe yt-dlp YouTube falhou:`,
                 pipeError instanceof Error ? pipeError.message : pipeError,
@@ -3192,6 +3295,8 @@ async function resolveAndProxyPlayableStream(
         throw proxyError
       }
     } catch (error) {
+      // Prefetch recusado por pipe ocupado não é falha da fonte (não limpa vencedor)
+      if (error instanceof MediaPipeBusyError) throw error
       console.warn(
         `[stream] Candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
@@ -3352,6 +3457,7 @@ async function resolveAndProxyPlayableStream(
               rememberStreamWinner(input, attempt, false)
               return true
             } catch (pipeError) {
+              if (pipeError instanceof MediaPipeBusyError) throw pipeError
               console.warn(
                 `[stream] Pipe yt-dlp YouTube falhou:`,
                 pipeError instanceof Error ? pipeError.message : pipeError,
@@ -3369,6 +3475,7 @@ async function resolveAndProxyPlayableStream(
         throw proxyError
       }
     } catch (error) {
+      if (error instanceof MediaPipeBusyError) throw error
       settledKeys.add(attemptKey)
       console.warn(
         `[stream] Candidato direto falhou (${attempt.source}):`,
@@ -3601,7 +3708,7 @@ async function resolveDirectAudioUrl(
 /** Cache HLS→MP3 em os.tmpdir(); TTL 15 min; lock in-flight por trackKey. */
 const HLS_MP3_TTL_MS = 15 * 60 * 1000
 /** Sem primeiros bytes MP3 neste prazo → aborta e passa ao próximo candidato. */
-const HLS_FIRST_BYTE_TIMEOUT_MS = 6000
+const HLS_FIRST_BYTE_TIMEOUT_MS = 18000
 const hlsMp3InFlight = new Map<string, Promise<string>>()
 const hlsMp3Ready = new Map<string, { path: string; at: number }>()
 
@@ -3637,8 +3744,8 @@ function hlsMp3OutPath(trackKey: string): string {
   return join(YT_DLP_TMP_DIR, `azuri-hls-${trackKey}.mp3`)
 }
 
-/** Fila do slot (até 4s) + primeiro byte do ffmpeg (6s) + folga. */
-const HLS_PREWARM_TIMEOUT_MS = 12000
+/** Fila do slot (até 4s) + primeiro byte do ffmpeg + folga. */
+const HLS_PREWARM_TIMEOUT_MS = HLS_FIRST_BYTE_TIMEOUT_MS + 6000
 
 function hasMp3Bytes(filePath: string): boolean {
   try {
@@ -3697,8 +3804,30 @@ function waitForHlsMp3FirstBytes(
 async function prewarmHlsCandidate(
   candidate: ResolvedStream,
   clientKey: string,
+  prefetch = false,
 ): Promise<void> {
   const trackKey = hlsTrackKey(candidate.url, candidate.source)
+
+  // Prefetch: aquece em background só com slot livre; nunca bloqueia nem despeja
+  if (prefetch) {
+    if (hasActiveMediaPipes()) {
+      console.log(
+        `[stream.resolve] prefetch sem aquecimento (pipe ativo) → "${candidate.title}"`,
+      )
+      return
+    }
+    void ensureHlsMp3Cached(candidate.url, candidate.source, clientKey, true).catch(
+      (error: unknown) => {
+        if (error instanceof MediaPipeBusyError) return
+        console.warn(
+          `[stream.resolve] prefetch HLS falhou → "${candidate.title}":`,
+          error instanceof Error ? error.message : error,
+        )
+      },
+    )
+    return
+  }
+
   const job = ensureHlsMp3Cached(candidate.url, candidate.source, clientKey)
   const state = await waitForHlsMp3FirstBytes(hlsMp3OutPath(trackKey), job)
   console.log(
@@ -3827,14 +3956,23 @@ function mediaPipeClientKey(req: express.Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown'
 }
 
-/** Slot de pipe (limite de memória); aborta se o cliente sumiu durante a fila. */
+function isPrefetchRequest(req?: express.Request): boolean {
+  const value = req?.query.prefetch
+  return value === '1' || value === 'true'
+}
+
+/**
+ * Slot de pipe (limite de memória); aborta se o cliente sumiu durante a fila.
+ * Prefetch (explícito ou ?prefetch=1) nunca despeja reprodução — lança MediaPipeBusyError.
+ */
 async function withMediaPipeSlot<T>(
   clientKey: string,
   mediaKey: string,
   run: (lease: MediaPipeLease) => Promise<T>,
   req?: express.Request,
+  prefetch = isPrefetchRequest(req),
 ): Promise<T> {
-  const lease = await acquireMediaPipeSlot(clientKey, mediaKey)
+  const lease = await acquireMediaPipeSlot(clientKey, mediaKey, { prefetch })
   if (req && (req.destroyed || req.socket.destroyed)) {
     lease.release()
     throw new Error('Cliente desconectou enquanto aguardava slot de pipe')
@@ -4027,9 +4165,14 @@ function runYtDlpFfmpegPipeToMp3(
   source: 'youtube' | 'soundcloud',
   outPath: string,
   clientKey: string,
+  prefetch = false,
 ): Promise<string> {
-  return withMediaPipeSlot(clientKey, mediaUrl, (lease) =>
-    runYtDlpFfmpegPipeToMp3WithLease(mediaUrl, source, outPath, lease),
+  return withMediaPipeSlot(
+    clientKey,
+    mediaUrl,
+    (lease) => runYtDlpFfmpegPipeToMp3WithLease(mediaUrl, source, outPath, lease),
+    undefined,
+    prefetch,
   )
 }
 
@@ -4234,19 +4377,21 @@ async function downloadHlsToMp3File(
   source: 'youtube' | 'soundcloud',
   trackKey: string,
   clientKey: string,
+  prefetch = false,
 ): Promise<string> {
   const outPath = hlsMp3OutPath(trackKey)
   console.log(
-    `[stream] HLS→mp3 (yt-dlp|ffmpeg) source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
+    `[stream] HLS→mp3 (yt-dlp|ffmpeg)${prefetch ? ' [prefetch]' : ''} source=${source} key=${trackKey.slice(0, 10)} → ${mediaUrl.slice(0, 100)}`,
   )
   // Sem ffmpeg / sem bytes: rejeita — NÃO envia AAC/TS cru ao <audio>
-  return runYtDlpFfmpegPipeToMp3(mediaUrl, source, outPath, clientKey)
+  return runYtDlpFfmpegPipeToMp3(mediaUrl, source, outPath, clientKey, prefetch)
 }
 
 async function ensureHlsMp3Cached(
   mediaUrl: string,
   source: 'youtube' | 'soundcloud',
   clientKey: string,
+  prefetch = false,
 ): Promise<string> {
   cleanupExpiredHlsMp3Files()
   const trackKey = hlsTrackKey(mediaUrl, source)
@@ -4262,9 +4407,12 @@ async function ensureHlsMp3Cached(
   }
 
   const inflight = hlsMp3InFlight.get(trackKey)
-  if (inflight) return inflight
+  if (inflight) {
+    if (!prefetch) promoteMediaPipe(mediaUrl)
+    return inflight
+  }
 
-  const job = downloadHlsToMp3File(mediaUrl, source, trackKey, clientKey)
+  const job = downloadHlsToMp3File(mediaUrl, source, trackKey, clientKey, prefetch)
     .then((filePath) => {
       hlsMp3Ready.set(trackKey, { path: filePath, at: Date.now() })
       return filePath
@@ -4718,6 +4866,7 @@ async function proxyAudioViaYtDlpPipe(
   // Pipe já em andamento (ex.: pré-aquecido pelo /resolve): serve o arquivo crescendo
   const inflight = hlsMp3InFlight.get(trackKey)
   if (inflight && !wantsMidRange) {
+    if (!isPrefetchRequest(req)) promoteMediaPipe(mediaUrl)
     const outPath = hlsMp3OutPath(trackKey)
     const state = await waitForHlsMp3FirstBytes(outPath, inflight)
     if (state === 'done') {
@@ -4734,6 +4883,7 @@ async function proxyAudioViaYtDlpPipe(
       mediaUrl,
       source,
       mediaPipeClientKey(req),
+      isPrefetchRequest(req),
     )
     serveLocalMp3WithRange(req, res, filePath)
     return
@@ -4856,6 +5006,7 @@ app.get('/api/stream/resolve', async (req, res) => {
       input,
       quality,
       mediaPipeClientKey(req),
+      isPrefetchRequest(req),
     )
     if (!resolved) {
       // Log resumo detalhado já emitido em resolveStreamResult ([stream.resolve] 404)
@@ -4870,16 +5021,7 @@ app.get('/api/stream/resolve', async (req, res) => {
     }
 
     setStreamCorsHeaders(res)
-    res.json({
-      videoId: resolved.videoId,
-      title: resolved.title,
-      duration: resolved.duration,
-      source: resolved.source,
-      score: resolved.score,
-      quality,
-      mode: 'audio',
-      streamUrl: buildStreamProxyPath(input, quality),
-    })
+    res.json(buildStreamResolveResponse(resolved, input, quality))
   } catch (error) {
     console.error('Erro ao resolver stream:', error)
     if (!res.headersSent) {
@@ -4925,22 +5067,21 @@ async function handleStreamRequest(
         input,
         quality,
         mediaPipeClientKey(req),
+        isPrefetchRequest(req),
       )
       if (!resolved) {
         res.status(404).json({ error: 'Vídeo não encontrado' })
         return
       }
       setStreamCorsHeaders(res)
-      res.json({
-        videoId: resolved.videoId,
-        title: resolved.title,
-        duration: resolved.duration,
-        source: resolved.source,
-        score: resolved.score,
-        quality,
-        mode: 'audio',
-        streamUrl: buildStreamProxyPath(input, quality),
-      })
+      res.json(buildStreamResolveResponse(resolved, input, quality))
+      return
+    }
+
+    // Prefetch de áudio com pipe ativo: ignora (nunca derruba a faixa tocando)
+    if (isPrefetchRequest(req) && hasActiveMediaPipes()) {
+      res.setHeader('X-Azuri-Prefetch', 'skipped-busy')
+      res.status(204).end()
       return
     }
 
@@ -4950,6 +5091,13 @@ async function handleStreamRequest(
       res.status(404).json({ error: 'Stream de áudio indisponível' })
     }
   } catch (error) {
+    if (error instanceof MediaPipeBusyError) {
+      if (!res.headersSent) {
+        res.setHeader('X-Azuri-Prefetch', 'skipped-busy')
+        res.status(204).end()
+      }
+      return
+    }
     console.error('Erro detalhado:', error)
     if (!res.headersSent) {
       setStreamCorsHeaders(res)

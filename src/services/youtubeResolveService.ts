@@ -25,6 +25,8 @@ type ResolveResponse = {
   source?: string
   score?: number
   mode?: string
+  /** mode === 'youtube-embed': outros videoIds rankeados (embed bloqueado). */
+  alternatives?: string[]
 }
 
 type CacheEntry = {
@@ -342,6 +344,8 @@ export type ResolveYoutubeOptions = {
   bypassCache?: boolean
   /** Força pipe yt-dlp|ffmpeg→mp3 (1ª recovery SC, sem excludeSource). */
   forceTranscode?: boolean
+  /** Pré-carga da próxima faixa (&prefetch=1): backend nunca derruba o pipe tocando. */
+  prefetch?: boolean
 }
 
 export type ResolvedAudioMatch = {
@@ -349,13 +353,19 @@ export type ResolvedAudioMatch = {
   title?: string
   duration?: number
   source?: 'youtube' | 'soundcloud' | string
+  /**
+   * 'youtube-embed': servidor sob anti-bot do YouTube — tocar o videoId via
+   * YouTube IFrame API no cliente (não há /api/stream utilizável).
+   */
+  mode?: 'audio' | 'youtube-embed'
+  alternatives?: string[]
 }
 
 function buildResolveSearchParams(
   track: YoutubeResolveTrack,
   options?: Pick<
     ResolveYoutubeOptions,
-    'preferSource' | 'excludeSource' | 'bypassCache' | 'forceTranscode'
+    'preferSource' | 'excludeSource' | 'bypassCache' | 'forceTranscode' | 'prefetch'
   >,
 ): URLSearchParams {
   const artist = track.artists?.[0]?.name ?? ''
@@ -389,6 +399,9 @@ function buildResolveSearchParams(
   }
   if (options?.forceTranscode) {
     params.set('forceTranscode', '1')
+  }
+  if (options?.prefetch) {
+    params.set('prefetch', '1')
   }
   return params
 }
@@ -550,18 +563,37 @@ async function fetchResolvedMatch(
       }
     }
 
-    writeCache(track, {
-      videoId: data.videoId,
-      title: data.title,
-      duration: data.duration,
-      source: data.source,
-    })
+    if (data.mode === 'youtube-embed') {
+      // Estado transitório (cooldown anti-bot no servidor) — nunca vai ao cache local
+      return {
+        videoId: data.videoId,
+        title: data.title,
+        duration: data.duration,
+        source: 'youtube',
+        mode: 'youtube-embed',
+        alternatives: Array.isArray(data.alternatives)
+          ? data.alternatives.filter((id) => typeof id === 'string' && id)
+          : [],
+      }
+    }
+
+    // Prefetch só aquece o cache do backend: o play real ainda passa pelo
+    // /resolve, que garante o HLS com bytes antes de responder.
+    if (!options.prefetch) {
+      writeCache(track, {
+        videoId: data.videoId,
+        title: data.title,
+        duration: data.duration,
+        source: data.source,
+      })
+    }
 
     return {
       videoId: data.videoId,
       title: data.title,
       duration: data.duration,
       source: data.source,
+      mode: 'audio',
     }
   } catch (error) {
     if ((error as { name?: string })?.name === 'AbortError') return null

@@ -67,7 +67,11 @@ import {
   subscribeLibraryUpdates,
   toggleLikedTrack,
 } from '../../services/libraryStorage'
-import { clampVolume, usePlayerStore } from '../../store/usePlayerStore'
+import {
+  clampVolume,
+  prefetchUpcomingTrack,
+  usePlayerStore,
+} from '../../store/usePlayerStore'
 import { showToast } from '../AzuriToast'
 import { TrackWaveform } from '../TrackWaveform'
 
@@ -1851,6 +1855,8 @@ function MusicPlayerInner({
               usePlayerStore.setState({ isPlaying: true })
             })
           }
+          // Faixa atual já tocando → só agora pré-carrega a próxima (&prefetch=1)
+          prefetchUpcomingTrack()
         }}
         onPause={() => {
           if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
@@ -1897,33 +1903,55 @@ function MusicPlayerInner({
         }}
       />
       {!usingLocalAudio && youtubeVideoId && !isVideoMode ? (
-        <ReactPlayer
-          ref={playerRef}
-          url={`https://www.youtube.com/watch?v=${youtubeVideoId}`}
-          playing={isPlaying}
-          muted={isMuted}
-          volume={isMuted ? 0 : effectiveVolume}
-          onReady={unlockYoutubeInternalPlayer}
-          onPlay={unlockYoutubeInternalPlayer}
-          onProgress={(state) => {
-            // Adia o setProgress para fora do ciclo de render do MusicPlayerInner
-            // (ReactPlayer pode sincronizar volume/progress durante o update do pai).
-            const next = state.played
-            queueMicrotask(() => {
-              const prev = usePlayerStore.getState().progress
-              if (Math.abs(prev - next) < 0.0005) return
-              setProgress(next)
-            })
-          }}
-          onDuration={(dur) => {
-            queueMicrotask(() => setDuration(dur))
-          }}
-          onEnded={handleNextTrack}
-          width="0"
-          height="0"
-          className="hidden"
-          progressInterval={50}
-        />
+        // YouTube IFrame API (fallback youtube-embed): 1×1px fora da tela —
+        // display:none faz o browser pausar/estrangular o iframe.
+        <div
+          aria-hidden
+          className="pointer-events-none fixed -left-[9999px] top-0 h-px w-px overflow-hidden opacity-0"
+        >
+          <ReactPlayer
+            ref={playerRef}
+            url={`https://www.youtube.com/watch?v=${youtubeVideoId}`}
+            playing={isPlaying}
+            muted={isMuted}
+            volume={isMuted ? 0 : effectiveVolume}
+            config={{ playerVars: { playsinline: 1, controls: 0, disablekb: 1 } }}
+            onReady={unlockYoutubeInternalPlayer}
+            onPlay={() => {
+              unlockYoutubeInternalPlayer()
+              if (!usePlayerStore.getState().isPlaying) {
+                queueMicrotask(() => usePlayerStore.setState({ isPlaying: true }))
+              }
+            }}
+            onPause={() => {
+              // Pause vindo do próprio YouTube (ex.: autoplay bloqueado) → botão reflete
+              if (usePlayerStore.getState().isPlaying) {
+                queueMicrotask(() => usePlayerStore.setState({ isPlaying: false }))
+              }
+            }}
+            onError={() => {
+              // 101/150 (embed desativado), 100 (removido), 5 (HTML5) → próxima alternativa
+              void usePlayerStore.getState().handleYoutubeEmbedError()
+            }}
+            onProgress={(state) => {
+              // Adia o setProgress para fora do ciclo de render do MusicPlayerInner
+              // (ReactPlayer pode sincronizar volume/progress durante o update do pai).
+              const next = state.played
+              queueMicrotask(() => {
+                const prev = usePlayerStore.getState().progress
+                if (Math.abs(prev - next) < 0.0005) return
+                setProgress(next)
+              })
+            }}
+            onDuration={(dur) => {
+              queueMicrotask(() => setDuration(dur))
+            }}
+            onEnded={handleNextTrack}
+            width="1px"
+            height="1px"
+            progressInterval={50}
+          />
+        </div>
       ) : null}
     </>
   )
