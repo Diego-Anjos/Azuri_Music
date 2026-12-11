@@ -16,7 +16,16 @@ import { config as loadDotenv } from 'dotenv'
 import cors from 'cors'
 import express from 'express'
 import ffmpegStaticImport from 'ffmpeg-static'
-import play from 'play-dl'
+import {
+  YoutubeBotBlockError,
+  initYtDlpCookiesFromEnv,
+  isYoutubeBotBlockError,
+  isYoutubeBotBlockMessage,
+  isYoutubeBotBlocked,
+  markYoutubeBotBlocked,
+  safePlayDlYoutubeSearch,
+  ytDlpCookieArgs,
+} from './youtubeGuard.js'
 
 /** Binário ffmpeg: ffmpeg-static primeiro; fallback para PATH. */
 function resolveFfmpegBinaryPath(): string {
@@ -149,27 +158,7 @@ function ytDlpSpawnOptions(): {
   }
 }
 
-/**
- * Anti-bot YouTube ("Sign in to confirm you’re not a bot"):
- * após detectar, prioriza SoundCloud por 10 minutos —
- * salvo excludeSource=soundcloud / preferSource=youtube (recovery).
- */
-let youtubeBotBlockedUntil = 0
-
-function isYoutubeBotBlocked(): boolean {
-  return Date.now() < youtubeBotBlockedUntil
-}
-
-function markYoutubeBotBlocked(): void {
-  youtubeBotBlockedUntil = Date.now() + 10 * 60 * 1000
-  console.warn(
-    `[stream] YouTube anti-bot ativo até ${new Date(youtubeBotBlockedUntil).toISOString()} — priorizando SoundCloud`,
-  )
-}
-
-function isYoutubeBotBlockMessage(text: string): boolean {
-  return /not a bot|Sign in to confirm/i.test(text)
-}
+initYtDlpCookiesFromEnv()
 
 /** Recovery: cliente pediu YouTube (ou excluiu SC) → ignora trava temporária. */
 function shouldBypassYoutubeBotLock(opts?: {
@@ -195,30 +184,48 @@ function shouldSkipYoutubeDueToBotLock(opts?: {
   return true
 }
 
-class YoutubeBotBlockError extends Error {
-  constructor(detail: string) {
-    super(`YouTube anti-bot: ${detail.slice(0, 200)}`)
-    this.name = 'YoutubeBotBlockError'
-  }
+/**
+ * Com a trava anti-bot ativa: remove YouTube restante da fila (a partir de `fromIndex`)
+ * e enfileira os melhores SoundCloud do ranked que ainda não estão nela.
+ */
+function applyBotLockToAttemptQueue(
+  attempts: ResolvedStream[],
+  fromIndex: number,
+  ranked: ResolvedStream[],
+  opts: {
+    preferSource?: 'youtube' | 'soundcloud'
+    excludeSource?: 'youtube' | 'soundcloud'
+    hasSoundCloudCandidate?: boolean
+  },
+  limit = 4,
+): void {
+  if (!shouldSkipYoutubeDueToBotLock(opts)) return
+  const remaining = attempts
+    .slice(fromIndex)
+    .filter((item) => item.source !== 'youtube')
+  const queuedKeys = new Set(attempts.map(normalizeStreamCandidateKey))
+  const extraSoundCloud = dedupeResolvedStreams(ranked)
+    .filter(
+      (item) =>
+        item.source === 'soundcloud' &&
+        !queuedKeys.has(normalizeStreamCandidateKey(item)),
+    )
+    .slice(0, Math.max(0, limit - remaining.length))
+  attempts.splice(
+    fromIndex,
+    attempts.length - fromIndex,
+    ...remaining,
+    ...extraSoundCloud,
+  )
 }
 
-/**
- * Args YouTube para yt-dlp: player_client + cookies opcionais (.env).
- * YTDLP_COOKIES_FROM_BROWSER=chrome|edge|…  ou  YTDLP_COOKIES_FILE=caminho
- */
+/** Args YouTube para yt-dlp: player_client + cookies opcionais (ver ytDlpCookieArgs). */
 function ytDlpYoutubeExtraArgs(): string[] {
-  const args: string[] = [
+  return [
     '--extractor-args',
     'youtube:player_client=default,-android_sdkless',
+    ...ytDlpCookieArgs(),
   ]
-  const cookiesFile = (process.env.YTDLP_COOKIES_FILE || '').trim()
-  const cookiesBrowser = (process.env.YTDLP_COOKIES_FROM_BROWSER || '').trim()
-  if (cookiesFile) {
-    args.push('--cookies', cookiesFile)
-  } else if (cookiesBrowser) {
-    args.push('--cookies-from-browser', cookiesBrowser)
-  }
-  return args
 }
 
 const SC_HEADERS = {
@@ -1880,14 +1887,14 @@ function orderStreamAttempts(
   )
   const top = deduped.slice(0, Math.max(1, limit))
 
-  // Bloqueio anti-bot: SC primeiro — NÃO aplica em recovery YouTube
+  // Bloqueio anti-bot: só SoundCloud (melhores do ranked) — NÃO aplica em recovery YouTube
   if (
     shouldSkipYoutubeDueToBotLock({ preferSource, excludeSource })
   ) {
-    return [
-      ...top.filter((item) => item.source === 'soundcloud'),
-      ...top.filter((item) => item.source !== 'soundcloud'),
-    ]
+    const soundCloudOnly = deduped
+      .filter((item) => item.source === 'soundcloud')
+      .slice(0, Math.max(1, limit))
+    if (soundCloudOnly.length > 0) return soundCloudOnly
   }
 
   if (preferSource === 'soundcloud' || preferSource === 'youtube') {
@@ -1911,30 +1918,20 @@ type YoutubeSearchResult = {
 async function searchYoutubeCandidates(
   searchQuery: string,
 ): Promise<YoutubeSearchResult> {
-  try {
-    const results = await play.search(searchQuery, {
-      limit: 5,
-      source: { youtube: 'video' },
-    })
-    if (!Array.isArray(results) || results.length === 0) {
-      return { candidates: [], failed: false }
-    }
-    return {
-      candidates: results
-        .filter((item) => item?.id)
-        .map((item) => ({
-          id: String(item.id),
-          title: item.title ?? '',
-          url: `https://www.youtube.com/watch?v=${item.id}`,
-          duration: Number(item.durationInSec) || 0,
-          channel: item.channel?.name ?? undefined,
-          source: 'youtube' as const,
-        })),
-      failed: false,
-    }
-  } catch (error) {
-    console.warn(`[stream] play-dl ytsearch falhou para "${searchQuery}":`, error)
-    return { candidates: [], failed: true }
+  const results = await safePlayDlYoutubeSearch(searchQuery, 5)
+  if (results == null) return { candidates: [], failed: true }
+  return {
+    candidates: results
+      .filter((item) => item?.id)
+      .map((item) => ({
+        id: String(item.id),
+        title: item.title ?? '',
+        url: `https://www.youtube.com/watch?v=${item.id}`,
+        duration: Number(item.durationInSec) || 0,
+        channel: item.channel?.name ?? undefined,
+        source: 'youtube' as const,
+      })),
+    failed: false,
   }
 }
 
@@ -2785,12 +2782,20 @@ async function resolveStreamResult(
   if (input.bypassCache) {
     clearStreamWinner(input)
   } else {
-    const winner = readStreamWinner(input)
-    if (winner) return winner.candidate
     const cacheKey = streamCacheKey(input)
-    const cached = streamResolveCache.get(cacheKey)
-    if (cached && Date.now() - cached.at < STREAM_RESOLVE_CACHE_TTL_MS) {
-      return cached.value
+    const winner = readStreamWinner(input)
+    const cached = winner
+      ? winner.candidate
+      : (() => {
+          const entry = streamResolveCache.get(cacheKey)
+          return entry && Date.now() - entry.at < STREAM_RESOLVE_CACHE_TTL_MS
+            ? entry.value
+            : null
+        })()
+    if (cached?.source === 'youtube' && shouldSkipYoutubeDueToBotLock(input)) {
+      clearStreamWinner(input)
+    } else if (cached) {
+      return cached
     }
   }
 
@@ -2834,8 +2839,16 @@ async function resolveStreamResult(
   )
   const deferredHls: ResolvedStream[] = []
   const settledKeys = new Set<string>()
+  const botLockOpts = {
+    preferSource: input.preferSource,
+    excludeSource: input.excludeSource,
+    hasSoundCloudCandidate,
+  }
 
-  for (const candidate of attempts) {
+  for (let i = 0; i < attempts.length; i += 1) {
+    applyBotLockToAttemptQueue(attempts, i, ranked, botLockOpts)
+    const candidate = attempts[i]
+    if (!candidate) break
     const attemptSource = candidate.source
     const attemptUrl = candidate.url
     const attemptTitle = candidate.title
@@ -2947,7 +2960,11 @@ async function resolvePlayableStream(
     clearStreamWinner(input)
   } else {
     const winner = readStreamWinner(input)
-    if (winner && !winner.isHls) {
+    if (
+      winner &&
+      !winner.isHls &&
+      !(winner.source === 'youtube' && shouldSkipYoutubeDueToBotLock(input))
+    ) {
       try {
         const directUrl = await resolveDirectAudioUrl(
           winner.candidateUrl,
@@ -2976,7 +2993,15 @@ async function resolvePlayableStream(
     4,
     input.excludeSource,
   )
-  for (const candidate of attempts) {
+  const botLockOpts = {
+    preferSource: input.preferSource,
+    excludeSource: input.excludeSource,
+    hasSoundCloudCandidate: ranked.some((item) => item.source === 'soundcloud'),
+  }
+  for (let i = 0; i < attempts.length; i += 1) {
+    applyBotLockToAttemptQueue(attempts, i, ranked, botLockOpts)
+    const candidate = attempts[i]
+    if (!candidate) break
     const attemptSource = candidate.source
     const attemptUrl = candidate.url
     const attemptTitle = candidate.title
@@ -3110,7 +3135,12 @@ async function resolveAndProxyPlayableStream(
   } else {
     // Reusa vencedor de /api/stream/resolve — sem play-dl / ytsearch / scsearch
     const winner = readStreamWinner(input)
-    if (winner) {
+    if (winner?.source === 'youtube' && shouldSkipYoutubeDueToBotLock(input)) {
+      console.warn(
+        `[stream] Ignorando vencedor YouTube em cache (anti-bot) → "${winner.title}"`,
+      )
+      clearStreamWinner(input)
+    } else if (winner) {
       console.log(
         `[stream] Reusando vencedor do resolve (${winner.source} hls=${winner.isHls}) → "${winner.title}"`,
       )
@@ -3122,7 +3152,14 @@ async function resolveAndProxyPlayableStream(
       }
     } else {
       const legacy = streamResolveCache.get(cacheKey)
-      if (legacy && Date.now() - legacy.at < STREAM_RESOLVE_CACHE_TTL_MS) {
+      if (
+        legacy &&
+        Date.now() - legacy.at < STREAM_RESOLVE_CACHE_TTL_MS &&
+        !(
+          legacy.value.source === 'youtube' &&
+          shouldSkipYoutubeDueToBotLock(input)
+        )
+      ) {
         const cachedResult = await tryProxyCandidate(legacy.value)
         if (cachedResult === 'ok') return true
         if (cachedResult === 'forbidden' || cachedResult === 'failed') {
@@ -3153,6 +3190,12 @@ async function resolveAndProxyPlayableStream(
 
   for (let i = 0; i < attempts.length; i += 1) {
     if (res.headersSent) return false
+    applyBotLockToAttemptQueue(attempts, i, ranked, {
+      preferSource: input.preferSource,
+      excludeSource: input.excludeSource,
+      hasSoundCloudCandidate,
+    })
+    if (!attempts[i]) break
     // Snapshot imutável por iteração (sem compartilhar refs mutáveis)
     const attempt = { ...attempts[i]! }
     const attemptKey = normalizeStreamCandidateKey(attempt)
@@ -3417,55 +3460,6 @@ function runYtDlpGetAudioUrl(
 }
 
 /**
- * Fallback anti-bot: play.stream → URL HTTP de áudio (video_info / url privada).
- */
-async function tryPlayDlYoutubeAudioUrl(
-  videoUrl: string,
-): Promise<string | null> {
-  try {
-    const streamed = await play.stream(videoUrl, {
-      discordPlayerCompatibility: true,
-    })
-    try {
-      streamed.stream?.destroy?.()
-    } catch {
-      // ignore
-    }
-
-    const privateUrl = (streamed as unknown as { url?: string }).url
-    if (typeof privateUrl === 'string' && /^https?:\/\//i.test(privateUrl)) {
-      console.log(
-        `[stream] play-dl stream URL YouTube → ${privateUrl.slice(0, 100)}`,
-      )
-      return privateUrl
-    }
-
-    const info = await play.video_info(videoUrl)
-    const formats = Array.isArray(info.format) ? info.format : []
-    const withUrl = formats.filter(
-      (f): f is (typeof formats)[number] & { url: string } =>
-        typeof f.url === 'string' && /^https?:\/\//i.test(f.url),
-    )
-    const audio =
-      withUrl.find((f) => /audio\//i.test(String(f.mimeType || ''))) ||
-      withUrl[0]
-    if (audio?.url) {
-      console.log(
-        `[stream] play-dl video_info URL YouTube → ${audio.url.slice(0, 100)}`,
-      )
-      return audio.url
-    }
-    return null
-  } catch (error) {
-    console.warn(
-      `[stream] play-dl fallback YouTube falhou:`,
-      error instanceof Error ? error.message : error,
-    )
-    return null
-  }
-}
-
-/**
  * Resolve fonte de áudio com yt-dlp.
  * YouTube: bestaudio/best + player_client=default,-android_sdkless.
  * SoundCloud: SEMPRE pipe yt-dlp|ffmpeg→mp3 (nunca CDN .opus/.m3u8/.aac no <audio>).
@@ -3498,21 +3492,11 @@ async function resolveDirectAudioSource(
     return { kind: 'url', url, source: 'youtube' }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    // Anti-bot: tenta play-dl antes de desistir do candidato
-    if (
-      error instanceof YoutubeBotBlockError ||
-      isYoutubeBotBlockMessage(message)
-    ) {
-      if (!(error instanceof YoutubeBotBlockError)) markYoutubeBotBlocked()
+    // Anti-bot/429: sem play-dl — o caller pula direto para SoundCloud
+    if (isYoutubeBotBlockError(error)) {
+      markYoutubeBotBlocked()
       console.warn(
-        `[stream] YouTube anti-bot — tentando play-dl: ${message.slice(0, 160)}`,
-      )
-      const playDlUrl = await tryPlayDlYoutubeAudioUrl(mediaUrl)
-      if (playDlUrl) {
-        return { kind: 'url', url: playDlUrl, source: 'youtube' }
-      }
-      console.warn(
-        `[stream] YouTube anti-bot — abortando candidato (play-dl sem URL)`,
+        `[stream] YouTube anti-bot/429 — abortando candidato: ${message.slice(0, 160)}`,
       )
       throw error instanceof YoutubeBotBlockError
         ? error
@@ -4199,7 +4183,9 @@ function streamHlsMp3Progressive(
       ytStderr += text
       const line = text.trim()
       if (line) console.warn(`[stream] yt-dlp stderr: ${line.slice(0, 300)}`)
-      if (isYoutubeBotBlockMessage(text)) markYoutubeBotBlocked()
+      if (source === 'youtube' && isYoutubeBotBlockMessage(text)) {
+        markYoutubeBotBlocked()
+      }
     })
     ff.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8')
@@ -4968,21 +4954,11 @@ async function searchYoutubeVideoCandidates(
   limit = 5,
 ): Promise<OfficialVideoCandidate[]> {
   try {
-    const results = await play.search(searchQuery, {
-      limit,
-      source: { youtube: 'video' },
-    })
-    if (!Array.isArray(results)) return []
+    const results = await safePlayDlYoutubeSearch(searchQuery, limit)
+    if (!results) return []
     return results
       .filter((item) => item?.id)
-      .map((item) => {
-        const raw = item as {
-          id?: string
-          title?: string | null
-          durationInSec?: number
-          channel?: { name?: string | null } | null
-          description?: string | null
-        }
+      .map((raw) => {
         const videoId = String(raw.id)
         return {
           videoId,

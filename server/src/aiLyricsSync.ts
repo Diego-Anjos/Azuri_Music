@@ -4,7 +4,14 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GoogleGenAI, Type } from '@google/genai'
 import type { Request, Response } from 'express'
-import play from 'play-dl'
+import {
+  YoutubeBotBlockError,
+  isYoutubeBotBlockMessage,
+  isYoutubeBotBlocked,
+  markYoutubeBotBlocked,
+  safePlayDlYoutubeSearch,
+  ytDlpCookieArgs,
+} from './youtubeGuard.js'
 
 const SERVER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CACHE_DIR = resolve(SERVER_ROOT, 'cache')
@@ -367,6 +374,7 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
       '--no-warnings',
       '--extractor-args',
       'youtube:player_client=android,web_safari,web',
+      ...ytDlpCookieArgs(),
       videoUrl,
     ]
 
@@ -391,6 +399,11 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
         .find((line) => /^https?:\/\//i.test(line))
       if (url) {
         resolvePromise(url)
+        return
+      }
+      if (isYoutubeBotBlockMessage(`${stderr}\n${stdout}`)) {
+        markYoutubeBotBlocked('ai-sync yt-dlp')
+        reject(new YoutubeBotBlockError(stderr.trim() || stdout.trim()))
         return
       }
       reject(
@@ -451,12 +464,13 @@ async function fetchInternalTrackAudio(
 
   for (const variant of searchVariants) {
     if (signal?.aborted) return null
+    if (isYoutubeBotBlocked()) {
+      console.warn('[AI-Sync] YouTube anti-bot/429 ativo — pulando fallback YouTube')
+      break
+    }
     try {
-      const results = await play.search(variant, {
-        limit: 1,
-        source: { youtube: 'video' },
-      })
-      const first = Array.isArray(results) ? results[0] : undefined
+      const results = await safePlayDlYoutubeSearch(variant, 1)
+      const first = results?.[0]
       if (!first?.id) continue
 
       const videoUrl = `https://www.youtube.com/watch?v=${first.id}`
