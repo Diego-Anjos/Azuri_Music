@@ -768,6 +768,8 @@ type StreamCandidate = {
   duration: number
   channel?: string
   source: 'youtube' | 'soundcloud'
+  /** SoundCloud API: false = só HLS (exige transcode); undefined = desconhecido. */
+  progressive?: boolean
 }
 
 type ResolvedStream = {
@@ -777,6 +779,7 @@ type ResolvedStream = {
   duration: number
   source: 'youtube' | 'soundcloud'
   score: number
+  progressive?: boolean
   /**
    * Fallback anti-bot: yt-dlp bloqueado no servidor → o cliente toca via
    * YouTube IFrame API. `alternatives` = outros videoIds rankeados (embed bloqueado).
@@ -2000,6 +2003,8 @@ async function searchYoutubeCandidates(
 
 /** Orçamento das buscas HTTP no cooldown anti-bot (resposta embed < 1s). */
 const LIGHT_SEARCH_BUDGET_MS = 780
+/** Score mínimo para aceitar candidato da busca leve (barra homônimos de outro artista). */
+const LIGHT_MIN_ACCEPT_SCORE = 120
 
 const YOUTUBE_WEB_SEARCH_HEADERS = {
   'User-Agent': SC_HEADERS['User-Agent'],
@@ -2274,23 +2279,32 @@ async function searchSoundCloudCandidates(
         permalink_url?: string
         policy?: string
         streamable?: boolean
-        media?: { transcodings?: unknown[] }
+        media?: {
+          transcodings?: Array<{ format?: { protocol?: string } }>
+        }
         user?: { username?: string }
       }> | null
     }
     return (data.collection ?? [])
       .filter((track) => isPlayableSoundCloudTrack(track))
-      .map((track) => ({
-        id: `sc-${track.id ?? track.permalink_url}`,
-        title: track.title ?? '',
-        url: track.permalink_url as string,
-        duration:
-          typeof track.duration === 'number' && track.duration > 0
-            ? Math.round(track.duration / 1000)
-            : 0,
-        channel: track.user?.username,
-        source: 'soundcloud' as const,
-      }))
+      .map((track) => {
+        const transcodings = track.media?.transcodings ?? []
+        return {
+          id: `sc-${track.id ?? track.permalink_url}`,
+          title: track.title ?? '',
+          url: track.permalink_url as string,
+          duration:
+            typeof track.duration === 'number' && track.duration > 0
+              ? Math.round(track.duration / 1000)
+              : 0,
+          channel: track.user?.username,
+          source: 'soundcloud' as const,
+          progressive:
+            transcodings.length > 0
+              ? transcodings.some((t) => t?.format?.protocol === 'progressive')
+              : undefined,
+        }
+      })
   } catch (error) {
     console.warn(`[stream] SoundCloud search falhou para "${searchQuery}":`, error)
     return []
@@ -2308,6 +2322,9 @@ function toResolvedStream(
     duration: candidate.duration,
     source: candidate.source,
     score,
+    ...(candidate.progressive !== undefined
+      ? { progressive: candidate.progressive }
+      : {}),
   }
 }
 
@@ -2436,7 +2453,7 @@ async function collectStreamCandidates(
   input: StreamResolveInput,
 ): Promise<CollectedStreamCandidates> {
   const first = await collectStreamCandidatesOnce(input)
-  // No cooldown o título base já entrou nas queries leves da 1ª passada
+  // No cooldown a busca leve já tem seu próprio fallback (só título) — resposta < 1s
   if (first.ranked.length > 0 || isYoutubeBotBlocked()) return first
 
   const originalTitle = (input.title ?? input.query).trim()
@@ -2568,53 +2585,80 @@ async function collectStreamCandidatesOnce(
   // Cooldown anti-bot: só HTTP leve (SoundCloud API + HTML do YouTube),
   // nenhum spawn de yt-dlp (ytsearch/scsearch) nem play-dl
   if (isYoutubeBotBlocked()) {
-    const relaxedTitle = relaxStreamTitle(cleanTitle)
-    const lightQueries = [
-      primaryQuery,
-      uniqueQueries.find((q) => q !== primaryQuery),
-      relaxedTitle && relaxedTitle.toLowerCase() !== cleanTitle.toLowerCase()
-        ? [primaryArtist, relaxedTitle].filter(Boolean).join(' ')
-        : null,
-      expectedArtist && hasNonLatinScript(expectedArtist) && cleanTitle
-        ? `${cleanTitle} official audio`
-        : null,
-    ].filter((q): q is string => Boolean(q?.trim()))
-    const uniqueLight = [...new Set(lightQueries)].slice(0, 3)
+    // Artista sempre na query: sem ele o YouTube devolve homônimos ("Ari Lennox - Slide")
+    const uniqueLight = [...new Set([primaryQuery, `${primaryQuery} topic`])]
 
-    const batches = await Promise.all([
-      ...uniqueLight.map((q) => searchYoutubeWebLight(q, 6)),
-      withBudget(
-        searchSoundCloudCandidates(primaryQuery),
-        LIGHT_SEARCH_BUDGET_MS,
-        [] as StreamCandidate[],
-      ),
-    ])
-    for (const batch of batches) pushUniqueCandidates(candidates, seenIds, batch)
+    const searchLight = async (queries: string[], scQuery: string) => {
+      const batches = await Promise.all([
+        ...queries.map((q) => searchYoutubeWebLight(q, 6)),
+        withBudget(
+          searchSoundCloudCandidates(scQuery),
+          LIGHT_SEARCH_BUDGET_MS,
+          [] as StreamCandidate[],
+        ),
+      ])
+      for (const batch of batches) {
+        pushUniqueCandidates(candidates, seenIds, batch)
+      }
+    }
 
-    let ranked = rankStreamCandidates(
-      candidates,
-      expectedTitle,
-      expectedArtist,
-      expectedDuration,
-      false,
-      false,
-      discardReasons,
-    )
-    if (ranked.length === 0 && candidates.length > 0) {
-      ranked = rankStreamCandidates(
+    const rankLight = (): ResolvedStream[] => {
+      let pool = rankStreamCandidates(
         candidates,
         expectedTitle,
         expectedArtist,
         expectedDuration,
-        true,
+        false,
         false,
         discardReasons,
       )
+      if (pool.length === 0 && candidates.length > 0) {
+        pool = rankStreamCandidates(
+          candidates,
+          expectedTitle,
+          expectedArtist,
+          expectedDuration,
+          true,
+          false,
+          discardReasons,
+        )
+      }
+      return pool.filter((item) => {
+        if (item.score >= LIGHT_MIN_ACCEPT_SCORE) return true
+        discardReasons.push({
+          soft: false,
+          title: item.title,
+          duration: item.duration,
+          source: item.source,
+          channel: null,
+          reason: `score ${item.score.toFixed(1)} < ${LIGHT_MIN_ACCEPT_SCORE} (busca leve)`,
+        })
+        return false
+      })
     }
+
+    await searchLight(uniqueLight, primaryQuery)
+
+    // Título longo e distintivo: busca com artista vazia → tenta só o título limpo
+    let titleOnlyQuery: string | null = null
+    if (
+      candidates.length === 0 &&
+      primaryArtist &&
+      cleanTitle.split(/\s+/).filter(Boolean).length >= 3
+    ) {
+      titleOnlyQuery = cleanTitle
+      console.log(
+        `[stream] Busca leve sem resultados com artista — fallback só título "${cleanTitle}"`,
+      )
+      await searchLight([cleanTitle], cleanTitle)
+    }
+
+    const ranked = rankLight()
     console.log('[stream.debug]', {
       event: 'light_candidates',
       query: primaryQuery,
-      queries: uniqueLight,
+      queries: titleOnlyQuery ? [...uniqueLight, titleOnlyQuery] : uniqueLight,
+      minScore: LIGHT_MIN_ACCEPT_SCORE,
       uniqueTotal: candidates.length,
       rankedCount: ranked.length,
       top: ranked.slice(0, 3).map((r) => ({
@@ -3062,7 +3106,11 @@ async function resolveStreamResult(
     // Reprodução pegou carona num prefetch (sem aquecimento garantido): aquece agora
     if (!prefetch && pending.prefetch && result) {
       const isHls = readStreamWinner(input)?.isHls ?? result.source === 'soundcloud'
-      if (isHls) {
+      if (
+        isHls &&
+        !result.youtubeEmbed &&
+        !(shouldSkipSoundCloudTranscode(input) && !isHlsMp3AlreadyWarm(result))
+      ) {
         try {
           await prewarmHlsCandidate(result, clientKey)
         } catch (error) {
@@ -3128,15 +3176,21 @@ async function resolveStreamResultUncached(
     } else if (cached) {
       const cachedIsHls = winner ? winner.isHls : cached.source === 'soundcloud'
       if (!cachedIsHls) return cached
-      try {
-        await prewarmHlsCandidate(cached, clientKey, prefetch)
-        return cached
-      } catch (error) {
+      if (shouldSkipSoundCloudTranscode(input) && !isHlsMp3AlreadyWarm(cached)) {
         console.warn(
-          `[stream.resolve] HLS em cache não aqueceu — re-resolvendo:`,
-          error instanceof Error ? error.message : error,
+          `[stream] Anti-bot: winner HLS SoundCloud sem MP3 pronto — sem transcode, re-resolvendo → "${cached.title}"`,
         )
-        clearStreamWinner(input)
+      } else {
+        try {
+          await prewarmHlsCandidate(cached, clientKey, prefetch)
+          return cached
+        } catch (error) {
+          console.warn(
+            `[stream.resolve] HLS em cache não aqueceu — re-resolvendo:`,
+            error instanceof Error ? error.message : error,
+          )
+          clearStreamWinner(input)
+        }
       }
     }
   }
@@ -3192,36 +3246,38 @@ async function resolveStreamResultUncached(
     (item) => item.source === 'soundcloud',
   )
 
-  // Anti-bot ativo + YouTube rankeado: embed já (< 1s), salvo MP3 direto SC
-  // sem DRM obtido dentro do orçamento — nunca espera pipes HLS lentos.
-  if (isYoutubeBotBlocked() && input.excludeSource !== 'youtube') {
+  // Anti-bot ativo: embed já (< 1s), salvo MP3 direto SC (HTTP, sem DRM) obtido
+  // dentro do orçamento. Nunca inicia pipes yt-dlp|ffmpeg (~18s na CPU do Render).
+  if (shouldSkipSoundCloudTranscode(input)) {
     const scUsable = hasSoundCloudCandidate && input.excludeSource !== 'soundcloud'
     const embed =
       buildYoutubeEmbedFallback(ranked) ??
-      (scUsable
-        ? null
-        : buildYoutubeEmbedFallback(
-            rankYoutubeByTitleAndDuration(collected, input),
-          ))
+      buildYoutubeEmbedFallback(rankYoutubeByTitleAndDuration(collected, input))
+    // Sem embed possível, o MP3 direto SC é a única saída: dá o prazo inteiro do `-g`
+    const probeBudget = embed
+      ? BOT_LOCK_RESPONSE_BUDGET_MS - (Date.now() - startedAt)
+      : SOUNDCLOUD_EXTRACT_TIMEOUT_MS
+    const scDirect =
+      scUsable && probeBudget >= BOT_LOCK_MIN_PROBE_MS
+        ? await probeDirectSoundCloudMp3(ranked, quality, probeBudget)
+        : null
+    if (scDirect) {
+      rememberStreamWinner(input, scDirect, false)
+      console.log(
+        `[stream] Anti-bot: MP3 direto SoundCloud score=${scDirect.score.toFixed(1)} → "${scDirect.title}"`,
+      )
+      return scDirect
+    }
     if (embed) {
-      const probeBudget =
-        BOT_LOCK_RESPONSE_BUDGET_MS - (Date.now() - startedAt)
-      const scDirect =
-        scUsable && probeBudget >= BOT_LOCK_MIN_PROBE_MS
-          ? await probeDirectSoundCloudMp3(ranked, quality, probeBudget)
-          : null
-      if (scDirect) {
-        rememberStreamWinner(input, scDirect, false)
-        console.log(
-          `[stream] Anti-bot: MP3 direto SoundCloud score=${scDirect.score.toFixed(1)} → "${scDirect.title}"`,
-        )
-        return scDirect
-      }
       console.warn(
         `[stream] Fallback youtube-embed imediato (anti-bot ativo) score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
       )
       return embed
     }
+    console.warn(
+      `[stream] Anti-bot: sem YouTube para embed nem MP3 direto SoundCloud — transcode pulado para "${primaryQuery}"`,
+    )
+    return null
   }
 
   const attempts = orderStreamAttempts(
@@ -3389,6 +3445,18 @@ function buildYoutubeEmbedFallback(
   }
 }
 
+/**
+ * Cooldown anti-bot do YouTube: sem pipes SoundCloud yt-dlp|ffmpeg — só HTTP
+ * direto ou youtube-embed. Exceções: embed vetado pelo cliente / transcode forçado.
+ */
+function shouldSkipSoundCloudTranscode(input: StreamResolveInput): boolean {
+  return (
+    isYoutubeBotBlocked() &&
+    input.excludeSource !== 'youtube' &&
+    !input.forceTranscode
+  )
+}
+
 /** Resposta total no anti-bot (busca leve + probe SC) precisa sair em < 1s. */
 const BOT_LOCK_RESPONSE_BUDGET_MS = 950
 /** Abaixo disso o probe SC nem é iniciado (não abre yt-dlp à toa). */
@@ -3403,9 +3471,12 @@ async function probeDirectSoundCloudMp3(
   quality: StreamQuality,
   budgetMs: number,
 ): Promise<ResolvedStream | null> {
+  // progressive=false (API só lista HLS) nem abre o yt-dlp: daria transcode
   const candidate = dedupeResolvedStreams(ranked).find(
     (item) =>
-      item.source === 'soundcloud' && !(item.duration > 0 && item.duration <= 35),
+      item.source === 'soundcloud' &&
+      item.progressive !== false &&
+      !(item.duration > 0 && item.duration <= 35),
   )
   if (!candidate) return null
   const probe = resolveDirectAudioSource(candidate.url, quality, 'soundcloud')
@@ -3693,6 +3764,17 @@ async function resolveAndProxyPlayableStreamInner(
         quality,
         attemptSource,
       )
+
+      if (
+        resolved.kind === 'pipe' &&
+        shouldSkipSoundCloudTranscode(input) &&
+        !isHlsMp3AlreadyWarm(candidate)
+      ) {
+        console.warn(
+          `[stream] Proxy: anti-bot ativo — transcode ${attemptSource} pulado → "${attemptTitle}"`,
+        )
+        return 'failed'
+      }
 
       try {
         if (resolved.kind === 'pipe') {
@@ -4314,6 +4396,12 @@ function waitForHlsMp3FirstBytes(
       },
     )
   })
+}
+
+/** MP3 HLS já pronto ou em gravação — servir não exige abrir novo pipe. */
+function isHlsMp3AlreadyWarm(candidate: ResolvedStream): boolean {
+  const trackKey = hlsTrackKey(candidate.url, candidate.source)
+  return hlsMp3InFlight.has(trackKey) || hasMp3Bytes(hlsMp3OutPath(trackKey))
 }
 
 /**
@@ -5420,6 +5508,16 @@ function readCachedStreamResolve(
     !hit.resolved.youtubeEmbed &&
     isYoutubeBotBlocked()
   ) {
+    streamResolveResponseCache.delete(key)
+    return null
+  }
+  if (
+    hit.isHls &&
+    !hit.resolved.youtubeEmbed &&
+    shouldSkipSoundCloudTranscode(input) &&
+    !isHlsMp3AlreadyWarm(hit.resolved)
+  ) {
+    // Servir este HIT abriria o pipe HLS no /api/stream — re-resolve (embed / MP3 direto)
     streamResolveResponseCache.delete(key)
     return null
   }
@@ -6561,6 +6659,102 @@ app.get('/api/spotify/token', async (_req, res) => {
   })
 })
 
+const SPOTIFY_ALBUM_PROXY_QUERY_KEYS = [
+  'market',
+  'limit',
+  'offset',
+  'include_groups',
+] as const
+
+/**
+ * Álbuns do Spotify via servidor: token client-credentials + cache JSON de
+ * 30 min do middleware `/api/spotify` (o navegador não bate mais na api.spotify.com).
+ */
+async function proxySpotifyAlbumRequest(
+  req: express.Request,
+  res: express.Response,
+  upstreamPath: string,
+): Promise<void> {
+  if (!readSpotifyClientCredentials()) {
+    res.status(503).json({ error: 'Spotify não configurado no servidor' })
+    return
+  }
+  const sendCooldown = () => {
+    const retryAfter = Math.max(
+      1,
+      Math.ceil((serverSpotifyCooldownUntil - Date.now()) / 1000),
+    )
+    res.setHeader('Retry-After', String(retryAfter))
+    res.status(429).json({ error: 'Spotify temporariamente indisponível', retryAfter })
+  }
+  if (isServerSpotifyCoolingDown()) {
+    sendCooldown()
+    return
+  }
+  const token = await getServerSpotifyAccessToken()
+  if (!token) {
+    if (isServerSpotifyCoolingDown()) sendCooldown()
+    else res.status(502).json({ error: 'Não foi possível obter token do Spotify' })
+    return
+  }
+
+  const params = new URLSearchParams()
+  for (const key of SPOTIFY_ALBUM_PROXY_QUERY_KEYS) {
+    const value = req.query[key]
+    if (typeof value === 'string' && value.trim()) params.set(key, value.trim())
+  }
+  const search = params.toString()
+  try {
+    const upstream = await fetch(
+      `https://api.spotify.com/v1${upstreamPath}${search ? `?${search}` : ''}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10_000),
+      },
+    )
+    if (upstream.status === 429) {
+      tripServerSpotifyCooldown(upstream.headers.get('Retry-After'))
+      sendCooldown()
+      return
+    }
+    if (upstream.status === 401) serverSpotifyAccessToken = null
+    const body = (await upstream.json().catch(() => null)) as unknown
+    res.status(upstream.ok ? 200 : upstream.status).json(
+      body ?? { error: `Spotify HTTP ${upstream.status}` },
+    )
+  } catch (error) {
+    console.warn(
+      `[spotify] proxy ${upstreamPath} falhou:`,
+      error instanceof Error ? error.message : error,
+    )
+    res.status(502).json({ error: 'Falha ao consultar o Spotify' })
+  }
+}
+
+app.get('/api/spotify/albums/:id', (req, res) => {
+  if (!isSpotifyArtistId(req.params.id)) {
+    res.status(400).json({ error: 'albumId inválido' })
+    return
+  }
+  void proxySpotifyAlbumRequest(req, res, `/albums/${req.params.id}`)
+})
+
+app.get('/api/spotify/albums/:id/tracks', (req, res) => {
+  if (!isSpotifyArtistId(req.params.id)) {
+    res.status(400).json({ error: 'albumId inválido' })
+    return
+  }
+  void proxySpotifyAlbumRequest(req, res, `/albums/${req.params.id}/tracks`)
+})
+
+app.get('/api/spotify/artists/:id/albums', (req, res) => {
+  if (!isSpotifyArtistId(req.params.id)) {
+    res.status(400).json({ error: 'artistId inválido' })
+    return
+  }
+  void proxySpotifyAlbumRequest(req, res, `/artists/${req.params.id}/albums`)
+})
+
 function isSpotifyArtistId(id: string | null | undefined): boolean {
   return Boolean(id && /^[a-zA-Z0-9]{22}$/.test(id.trim()))
 }
@@ -7360,6 +7554,14 @@ function parseDurationQuery(value: unknown): number | null {
     return Math.round(value)
   }
   return null
+}
+
+/** Título sem pontuação especial (! ? . e parênteses) para a 2ª tentativa no LRCLIB. */
+function stripLrclibPunctuation(title: string): string {
+  return title
+    .replace(/[!?.¡¿()[\]]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
 }
 
 /** Camada 1 — LRCLIB /api/get (match exato com duração). */
@@ -8333,6 +8535,23 @@ async function aggregateLyrics(
     return null
   }
 
+  // "get back !" não casa no LRCLIB; "get back" sim
+  const plainLrclibTitle = stripLrclibPunctuation(lrclibTitle)
+  const hasPlainLrclibTitle =
+    Boolean(plainLrclibTitle) &&
+    plainLrclibTitle.toLowerCase() !== lrclibTitle.toLowerCase()
+  const fuzzyVariants =
+    hasPlainLrclibTitle && expectedArtist
+      ? [
+          ...variants,
+          {
+            title: plainLrclibTitle,
+            artist: expectedArtist,
+            query: `${expectedArtist} ${plainLrclibTitle}`,
+          },
+        ]
+      : variants
+
   // —— 1) LRCLIB primeiro (exact → fuzzy → busca aberta): timestamps reais ——
   const syncedLrclib = await (async () => {
     if (expectedArtist) {
@@ -8341,18 +8560,35 @@ async function aggregateLyrics(
         await fetchLrclibExact(lrclibTitle, expectedArtist, durationSec),
       )
       if (exact) return exact
+      if (hasPlainLrclibTitle) {
+        const plainExact = acceptLrclib(
+          'lrclib.exact-plain',
+          await fetchLrclibExact(plainLrclibTitle, expectedArtist, durationSec),
+        )
+        if (plainExact) return plainExact
+      }
     }
     const fuzzy = acceptLrclib(
       'lrclib.fuzzy',
-      await fetchLrclibFuzzy(variants, expectedArtist, durationSec),
+      await fetchLrclibFuzzy(fuzzyVariants, expectedArtist, durationSec),
     )
     if (fuzzy) return fuzzy
-    return acceptLrclib(
+    const open = acceptLrclib(
       'lrclib.open-search',
       await fetchLrclibOpenSearch(
         title.trim(),
         expectedArtist,
         resolvedCleanTitle,
+        durationSec,
+      ),
+    )
+    if (open || !hasPlainLrclibTitle) return open
+    return acceptLrclib(
+      'lrclib.open-search-plain',
+      await fetchLrclibOpenSearch(
+        plainLrclibTitle,
+        expectedArtist,
+        plainLrclibTitle,
         durationSec,
       ),
     )

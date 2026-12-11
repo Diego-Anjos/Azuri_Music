@@ -15,7 +15,11 @@ import {
   type CSSProperties,
 } from 'react'
 import { getPlayerAudioElement } from '../contexts/PlayerContext'
-import { getYoutubeEmbedProgress } from '../services/youtubeEmbedPlayer'
+import {
+  YOUTUBE_EMBED_METADATA_EVENT,
+  type YoutubeEmbedMetadataDetail,
+  getYoutubeEmbedProgress,
+} from '../services/youtubeEmbedPlayer'
 import {
   buildExternalLyricsSearchUrl,
   buildLyricsTrackKey,
@@ -1402,6 +1406,21 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     localAudioUrl,
     aiSyncRetryTick,
   ])
+
+  // YT.Player revelou a duração real: letra só proporcional → novo AI-Sync com ela
+  useEffect(() => {
+    const onMetadata = (event: Event) => {
+      const { videoId } = (event as CustomEvent<YoutubeEmbedMetadataDetail>).detail
+      if (videoId !== usePlayerStore.getState().youtubeVideoId) return
+      const current = lyricsRef.current
+      if (!current || current.isAiSynced || isExactSync) return
+      if (!current.isEstimated && !current.needsGeminiSync) return
+      autoAiKeyRef.current = null
+      setAiSyncRetryTick((n) => n + 1)
+    }
+    window.addEventListener(YOUTUBE_EMBED_METADATA_EVENT, onMetadata)
+    return () => window.removeEventListener(YOUTUBE_EMBED_METADATA_EVENT, onMetadata)
+  }, [isExactSync])
 
   function markTapAtCurrentTime() {
     const current = lyricsRef.current

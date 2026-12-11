@@ -9,6 +9,11 @@
 const IFRAME_API_SRC = 'https://www.youtube.com/iframe_api'
 const IFRAME_ALLOW = 'autoplay; encrypted-media'
 
+/** window CustomEvent<{ videoId, duration }>: 1º getDuration() > 0 de cada vídeo. */
+export const YOUTUBE_EMBED_METADATA_EVENT = 'azuri:youtube-embed-metadata'
+
+export type YoutubeEmbedMetadataDetail = { videoId: string; duration: number }
+
 export const YT_STATE = {
   UNSTARTED: -1,
   ENDED: 0,
@@ -30,9 +35,11 @@ interface YTPlayer {
   seekTo: (seconds: number, allowSeekAhead: boolean) => void
   getCurrentTime: () => number
   getDuration: () => number
+  getVideoData?: () => { video_id?: string }
 }
 
 interface YTPlayerOptions {
+  playerVars?: Record<string, string | number>
   events: {
     onReady?: () => void
     onStateChange?: (event: { data: number }) => void
@@ -64,6 +71,7 @@ let currentVideoId: string | null = null
 let pending: { videoId: string; autoplay: boolean } | null = null
 let volumeState = { volume: 1, muted: false }
 let handlers: YoutubeEmbedHandlers = {}
+let playerState: number = YT_STATE.UNSTARTED
 
 function ytWindow(): YoutubeWindow {
   return window as YoutubeWindow
@@ -132,6 +140,8 @@ function createIframe(): void {
   void loadYoutubeIframeApi().then((YT) => {
     if (iframe !== el || player) return
     player = new YT.Player(el, {
+      // Sem origin o postMessage da IFrame API mira youtube.com e o navegador bloqueia
+      playerVars: { origin: window.location.origin },
       events: {
         onReady: () => {
           playerReady = true
@@ -139,6 +149,7 @@ function createIframe(): void {
           applyPending()
         },
         onStateChange: (event) => {
+          playerState = event.data
           if (!currentVideoId) return
           handlers.onStateChange?.(event.data)
         },
@@ -214,6 +225,7 @@ export function loadYoutubeEmbedVideo(
     return
   }
   currentVideoId = videoId
+  playerState = YT_STATE.UNSTARTED
   pending = { videoId, autoplay: options.autoplay }
   if (!iframe) preinitYoutubeEmbedPlayer()
   applyPending()
@@ -250,6 +262,7 @@ export function stopYoutubeEmbed(): void {
   pending = null
   if (!currentVideoId) return
   currentVideoId = null
+  playerState = YT_STATE.UNSTARTED
   if (!player || !playerReady) return
   try {
     player.stopVideo()
@@ -275,19 +288,27 @@ export function seekYoutubeEmbed(fraction: number): boolean {
   }
 }
 
+/** YT.Player em reprodução (state === 1) com um vídeo do fallback carregado. */
+export function isYoutubeEmbedPlaying(): boolean {
+  return Boolean(currentVideoId) && !pending && playerState === YT_STATE.PLAYING
+}
+
 export function getYoutubeEmbedProgress(): {
   currentTime: number
   duration: number
+  /** Vídeo que o YT.Player de fato carregou (null = API não informou). */
+  loadedVideoId: string | null
 } {
   if (!player || !playerReady || !currentVideoId || pending) {
-    return { currentTime: 0, duration: 0 }
+    return { currentTime: 0, duration: 0, loadedVideoId: null }
   }
   try {
     return {
       currentTime: Number(player.getCurrentTime()) || 0,
       duration: Number(player.getDuration()) || 0,
+      loadedVideoId: player.getVideoData?.()?.video_id || null,
     }
   } catch {
-    return { currentTime: 0, duration: 0 }
+    return { currentTime: 0, duration: 0, loadedVideoId: null }
   }
 }

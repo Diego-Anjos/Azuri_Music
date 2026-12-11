@@ -1,7 +1,10 @@
 import { useEffect, useRef } from 'react'
 import {
+  YOUTUBE_EMBED_METADATA_EVENT,
   YT_STATE,
+  type YoutubeEmbedMetadataDetail,
   getYoutubeEmbedProgress,
+  isYoutubeEmbedPlaying,
   loadYoutubeEmbedVideo,
   pauseYoutubeEmbed,
   playYoutubeEmbed,
@@ -11,7 +14,10 @@ import {
 } from '../services/youtubeEmbedPlayer'
 import { usePlayerStore } from '../store/usePlayerStore'
 
-const PROGRESS_POLL_MS = 250
+/** state === PLAYING: destaque da letra acompanha a voz. */
+const PLAYING_POLL_MS = 100
+const IDLE_POLL_MS = 500
+const PROGRESS_MIN_DELTA_SEC = 0.03
 
 type Options = {
   /** Embed é a fonte de áudio atual (sem <audio> local e sem clipe no Modo Vídeo). */
@@ -83,15 +89,35 @@ export function useYoutubeEmbedPlayback({
   }, [volume, muted])
 
   useEffect(() => {
-    if (!active) return
-    const id = window.setInterval(() => {
-      const { currentTime, duration } = getYoutubeEmbedProgress()
-      if (duration <= 0) return
-      const store = usePlayerStore.getState()
-      if (Math.abs(store.duration - duration) > 0.5) store.setDuration(duration)
-      const next = Math.min(1, Math.max(0, currentTime / duration))
-      if (Math.abs(store.progress - next) >= 0.0005) store.setProgress(next)
-    }, PROGRESS_POLL_MS)
-    return () => window.clearInterval(id)
-  }, [active])
+    if (!active || !videoId) return
+    let timer = 0
+    let metadataSent = false
+    const tick = () => {
+      const { currentTime, duration, loadedVideoId } = getYoutubeEmbedProgress()
+      // Logo após loadVideoById o player ainda reporta a duração do vídeo anterior
+      if (duration > 0 && (!loadedVideoId || loadedVideoId === videoId)) {
+        const store = usePlayerStore.getState()
+        if (Math.abs(store.duration - duration) > 0.5) store.setDuration(duration)
+        if (!metadataSent) {
+          metadataSent = true
+          window.dispatchEvent(
+            new CustomEvent<YoutubeEmbedMetadataDetail>(
+              YOUTUBE_EMBED_METADATA_EVENT,
+              { detail: { videoId, duration } },
+            ),
+          )
+        }
+        const next = Math.min(1, Math.max(0, currentTime / duration))
+        if (Math.abs(store.progress - next) * duration >= PROGRESS_MIN_DELTA_SEC) {
+          store.setProgress(next)
+        }
+      }
+      timer = window.setTimeout(
+        tick,
+        isYoutubeEmbedPlaying() ? PLAYING_POLL_MS : IDLE_POLL_MS,
+      )
+    }
+    tick()
+    return () => window.clearTimeout(timer)
+  }, [active, videoId])
 }

@@ -664,6 +664,7 @@ function VideoFrame({
           height="100%"
           className="absolute inset-0"
           controls={!isPip}
+          config={{ playerVars: { origin: window.location.origin } }}
           progressInterval={200}
           onReady={handleReady}
           onProgress={(state) => setProgress(state.played)}

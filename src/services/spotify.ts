@@ -436,6 +436,25 @@ function matchSpotifyEntityCache(
   return null
 }
 
+const SPOTIFY_ALBUM_PATH_RE =
+  /^\/v1\/(albums\/[a-zA-Z0-9]{22}(?:\/tracks)?|artists\/[a-zA-Z0-9]{22}\/albums)$/
+
+/**
+ * Álbuns (/v1/albums/{id}[/tracks], /v1/artists/{id}/albums) passam pelo backend,
+ * que usa o próprio token e cacheia 30 min em memória — evita 429 no navegador.
+ */
+function toBackendAlbumUrl(url: string, init?: RequestInit): string | null {
+  if ((init?.method ?? 'GET').toUpperCase() !== 'GET') return null
+  try {
+    const parsed = new URL(url)
+    if (parsed.hostname !== 'api.spotify.com') return null
+    if (!SPOTIFY_ALBUM_PATH_RE.test(parsed.pathname)) return null
+    return `${STREAM_API_URL}/api/spotify${parsed.pathname.slice('/v1'.length)}${parsed.search}`
+  } catch {
+    return null
+  }
+}
+
 function jsonAsOkResponse(data: unknown): Response {
   return new Response(JSON.stringify(data), {
     status: 200,
@@ -499,19 +518,25 @@ async function spotifyApiFetch(
     })
   }
 
+  // Álbuns via backend: o cache do servidor ainda responde durante o cooldown local
+  const backendUrl = toBackendAlbumUrl(url, init)
+
   // Cooldown: sem nova HTTP — enricher / navegação usam cache ou null
-  if (isSpotifyCoolingDown()) {
+  if (!backendUrl && isSpotifyCoolingDown()) {
     return null
   }
 
   const existing = inFlightSpotifyRequests.get(flightKey)
   if (existing) return takeSpotifyResponse(existing)
 
-  const flight = enqueueSpotifyRequest(async (): Promise<Response | null> => {
+  const fetchDirect = async (): Promise<Response | null> => {
     if (isSpotifyCoolingDown()) return null
+    return handleSpotifyResponse(await fetch(url, init))
+  }
 
-    const response = await fetch(url, init)
-
+  const handleSpotifyResponse = async (
+    response: Response,
+  ): Promise<Response | null> => {
     if (response.status === 429) {
       const retryAfter = response.headers.get('Retry-After')
       tripSpotifyCooldown(retryAfter)
@@ -545,7 +570,24 @@ async function spotifyApiFetch(
     }
 
     return response
-  }).finally(() => {
+  }
+
+  const fetchViaBackend = async (proxyUrl: string): Promise<Response | null> => {
+    let response: Response
+    try {
+      response = await fetch(proxyUrl)
+    } catch {
+      // Backend offline (dev): cai para a api.spotify.com na fila sequencial
+      return enqueueSpotifyRequest(fetchDirect)
+    }
+    // Servidor sem credenciais Spotify: mantém o caminho direto com o token do cliente
+    if (response.status === 503) return enqueueSpotifyRequest(fetchDirect)
+    return handleSpotifyResponse(response)
+  }
+
+  const flight = (
+    backendUrl ? fetchViaBackend(backendUrl) : enqueueSpotifyRequest(fetchDirect)
+  ).finally(() => {
     inFlightSpotifyRequests.delete(flightKey)
   })
 

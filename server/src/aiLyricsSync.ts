@@ -39,11 +39,10 @@ const GEMINI_AUDIO_SYNC_TIMEOUT_MS = 35_000
 /** Orçamento rígido: download/preparo de áudio para análise. */
 const AUDIO_CAPTURE_TIMEOUT_MS = 15_000
 const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000
-const GEMINI_PRIMARY_MODEL = 'gemini-2.5-flash'
-const GEMINI_FALLBACK_MODELS = [
-  'gemini-2.0-flash',
-  'gemini-2.5-flash-lite',
-] as const
+/** gemini-2.0-flash foi descontinuado (404) — não reintroduzir. */
+const GEMINI_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const
+/** 503/429: espera antes da única retentativa no mesmo modelo. */
+const GEMINI_RETRY_DELAY_MS = 800
 /** yt-dlp: leve para AI-Sync, com fallback flexível (evita "format is not available"). */
 const AI_SYNC_YTDLP_FORMAT = 'bestaudio[abr<=64]/worstaudio/bestaudio/best'
 
@@ -807,7 +806,19 @@ function stretchTimestampsToDuration(
   return normalizeAiTimestamps(stretched, durationSeconds)
 }
 
-/** gemini-2.5-flash → em 503/429 tenta 2.0-flash / 2.5-flash-lite uma vez. */
+function isGeminiModelNotFoundError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  const status =
+    err && typeof err === 'object' && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN
+  return status === 404 || /\b404\b|NOT_FOUND|is not found/i.test(message)
+}
+
+/**
+ * gemini-2.5-flash → gemini-2.5-flash-lite. Em 503/429 cada modelo tem 1
+ * retentativa após 800ms; 404 (modelo indisponível) passa direto ao próximo.
+ */
 async function generateContentWithModelFallback(
   apiKey: string,
   params: {
@@ -816,32 +827,44 @@ async function generateContentWithModelFallback(
   },
   label: string,
 ): Promise<{ text?: string | null }> {
-  const models = [GEMINI_PRIMARY_MODEL, ...GEMINI_FALLBACK_MODELS]
+  const models = GEMINI_MODEL_CHAIN
+  const ai = new GoogleGenAI({ apiKey })
   let lastError: unknown = null
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i]
-    try {
-      const ai = new GoogleGenAI({ apiKey })
-      const response = await ai.models.generateContent({
-        model,
-        contents: params.contents as never,
-        config: params.config as never,
-      })
-      if (i > 0) {
-        console.warn(`[AI-Sync] ${label} ok via fallback model=${model}`)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: params.contents as never,
+          config: params.config as never,
+        })
+        if (i > 0 || attempt > 0) {
+          console.warn(
+            `[AI-Sync] ${label} ok via model=${model} (tentativa ${attempt + 1})`,
+          )
+        }
+        return response
+      } catch (err) {
+        lastError = err
+        const message = err instanceof Error ? err.message : String(err)
+        console.warn(`[AI-Sync] ${label} model=${model} failed:`, message)
+        const unavailable = isGeminiUnavailableError(err)
+        if (unavailable && attempt === 0) {
+          console.warn(
+            `[AI-Sync] ${label} 503/429 → retentando ${model} em ${GEMINI_RETRY_DELAY_MS}ms`,
+          )
+          await new Promise((resolve) => setTimeout(resolve, GEMINI_RETRY_DELAY_MS))
+          continue
+        }
+        const hasNext = i < models.length - 1
+        if (!hasNext || !(unavailable || isGeminiModelNotFoundError(err))) {
+          throw err
+        }
+        console.warn(`[AI-Sync] ${label} → tentando ${models[i + 1]}`)
+        break
       }
-      return response
-    } catch (err) {
-      lastError = err
-      const message = err instanceof Error ? err.message : String(err)
-      console.warn(`[AI-Sync] ${label} model=${model} failed:`, message)
-      const canFallback =
-        isGeminiUnavailableError(err) && i < models.length - 1
-      if (!canFallback) throw err
-      console.warn(
-        `[AI-Sync] ${label} 503/429 → tentando ${models[i + 1]}`,
-      )
     }
   }
 
