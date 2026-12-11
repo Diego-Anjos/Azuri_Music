@@ -15,6 +15,7 @@ import {
   type CSSProperties,
 } from 'react'
 import { getPlayerAudioElement } from '../contexts/PlayerContext'
+import { getYoutubeEmbedProgress } from '../services/youtubeEmbedPlayer'
 import {
   buildExternalLyricsSearchUrl,
   buildLyricsTrackKey,
@@ -1186,6 +1187,43 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     return ''
   }
 
+  /**
+   * Fonte que está tocando agora: audioUrl só para stream HTTP no <audio>,
+   * videoId para youtube-embed (ou clipe no Modo Vídeo) e a duração real do player.
+   */
+  function resolveAiSyncContext(): {
+    audioUrl: string
+    videoId: string | null
+    durationSec: number
+  } {
+    const state = usePlayerStore.getState()
+    const clipActive = state.isVideoMode && Boolean(state.currentVideoId)
+    const embedActive = Boolean(state.youtubeVideoId) && !state.localAudioUrl
+    const audio = getPlayerAudioElement()
+
+    const src = !clipActive && !embedActive ? resolveCurrentAudioSrc() ?? '' : ''
+    const audioUrl = /^https?:\/\//i.test(src) ? src : ''
+    const videoId = clipActive
+      ? state.currentVideoId
+      : embedActive
+        ? state.youtubeVideoId
+        : null
+
+    let liveDuration = 0
+    if (embedActive && !clipActive) {
+      liveDuration = getYoutubeEmbedProgress().duration
+    } else if (audioUrl && audio && Number.isFinite(audio.duration)) {
+      liveDuration = audio.duration
+    }
+    if (!(liveDuration > 0) && state.duration > 0) liveDuration = state.duration
+
+    return {
+      audioUrl,
+      videoId,
+      durationSec: liveDuration > 0 ? liveDuration : resolveTrackDurationSec(),
+    }
+  }
+
   /** Dispara AI-Sync em background; atualiza UI + cache v7 ao concluir. */
   async function runAiSync(
     options?: { force?: boolean },
@@ -1207,12 +1245,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       return 'failed'
     }
 
-    const audioSrc = resolveCurrentAudioSrc()
-    const playerState = usePlayerStore.getState()
-    const playerVideoId =
-      playerState.currentVideoId ||
-      playerState.youtubeVideoId ||
-      null
+    const syncContext = resolveAiSyncContext()
     aiSyncInFlightRef.current = true
     setIsAiSyncing(true)
     setAiSyncStatus('listening')
@@ -1223,11 +1256,12 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       const outcome = await syncLyricsWithGemini(
         currentTrack,
         plainLines,
-        audioSrc,
+        syncContext.audioUrl,
         {
           force: options?.force === true || staleAi,
-          durationSec: trackDurationSec > 0 ? trackDurationSec : undefined,
-          videoId: playerVideoId,
+          durationSec:
+            syncContext.durationSec > 0 ? syncContext.durationSec : undefined,
+          videoId: syncContext.videoId,
         },
       )
 

@@ -14,6 +14,11 @@ export function isYoutubeBotBlocked(): boolean {
   return Date.now() < youtubeBotBlockedUntil
 }
 
+/** ms restantes do cooldown anti-bot (0 = liberado). */
+export function youtubeBotBlockRemainingMs(): number {
+  return Math.max(0, youtubeBotBlockedUntil - Date.now())
+}
+
 export function markYoutubeBotBlocked(origin = 'yt-dlp'): void {
   const wasBlocked = isYoutubeBotBlocked()
   youtubeBotBlockedUntil = Date.now() + YOUTUBE_BOT_COOLDOWN_MS

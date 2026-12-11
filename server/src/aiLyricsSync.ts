@@ -284,6 +284,24 @@ function resolveAudioFetchUrl(audioUrl: string): string {
   return `${origin}/${trimmed}`
 }
 
+/**
+ * URL de mídia baixável sem passar pelo próprio servidor (CDN SoundCloud,
+ * Storage…). Proxy /api/stream, localhost e youtube-embed:// não contam.
+ */
+function isDirectHttpAudioUrl(audioUrl: string | undefined): boolean {
+  const trimmed = audioUrl?.trim() ?? ''
+  if (!/^https?:\/\//i.test(trimmed)) return false
+  try {
+    const url = new URL(trimmed)
+    if (/^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i.test(url.hostname)) {
+      return false
+    }
+    return !url.pathname.startsWith('/api/stream')
+  } catch {
+    return false
+  }
+}
+
 function detectMimeType(contentType: string | null, url: string): string {
   const ct = (contentType ?? '').split(';')[0]?.trim().toLowerCase()
   if (ct === 'audio/mp3') return 'audio/mpeg'
@@ -525,7 +543,7 @@ async function captureAudio(options: {
 
   // Mesmo videoId do player atual (Clipe / resolução YT) antes de nova busca
   const videoId = options.videoId?.trim()
-  if (videoId && /^[\w-]{6,20}$/.test(videoId)) {
+  if (videoId && /^[\w-]{6,20}$/.test(videoId) && !isYoutubeBotBlocked()) {
     try {
       console.log(
         `[AI-Sync] Reutilizando videoId do player: ${videoId}`,
@@ -1035,6 +1053,87 @@ function inferGenreAndLanguage(
   return 'Pop / Geral'
 }
 
+type LyricStanza = {
+  start: number
+  end: number
+  kind: 'refrão' | 'verso'
+  words: number
+  suggestedStart: number
+}
+
+const STANZA_GAP_SEC = 2.5
+const MAX_STANZA_LINES = 8
+const VERSE_SPLIT_LINES = 4
+
+function normalizeLyricLine(line: string): string {
+  return line
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function lineWordWeight(line: string): number {
+  return Math.max(2, line.split(/\s+/).filter(Boolean).length)
+}
+
+/**
+ * Estrofes inferidas da letra plana: linhas repetidas = refrão; blocos longos
+ * de verso quebrados a cada 4 linhas. Início sugerido proporcional às palavras
+ * dentro da janela cantada (intro → fim − outro), com pausas entre estrofes.
+ */
+function buildStanzaCadence(
+  lines: string[],
+  durationSeconds: number,
+): LyricStanza[] {
+  const counts = new Map<string, number>()
+  const normalized = lines.map(normalizeLyricLine)
+  for (const key of normalized) {
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  const isChorus = normalized.map((key) => Boolean(key) && (counts.get(key) ?? 0) >= 2)
+
+  const stanzas: Omit<LyricStanza, 'suggestedStart'>[] = []
+  let runStart = 0
+  for (let i = 1; i <= lines.length; i++) {
+    if (i < lines.length && isChorus[i] === isChorus[runStart]) continue
+    const kind = isChorus[runStart] ? 'refrão' : 'verso'
+    const size = i - runStart
+    const chunk = kind === 'verso' && size > MAX_STANZA_LINES ? VERSE_SPLIT_LINES : size
+    for (let s = runStart; s < i; s += chunk) {
+      const end = Math.min(i, s + chunk) - 1
+      let words = 0
+      for (let k = s; k <= end; k++) words += lineWordWeight(lines[k] ?? '')
+      stanzas.push({ start: s, end, kind, words })
+    }
+    runStart = i
+  }
+
+  const intro = resolveIntroSeconds(durationSeconds, lines.length)
+  const vocalEnd = durationSeconds - resolveOutroLeadSeconds(durationSeconds)
+  const gaps = Math.max(0, stanzas.length - 1) * STANZA_GAP_SEC
+  const singable = Math.max(lines.length * MIN_GAP_SEC, vocalEnd - intro - gaps)
+  const totalWords = stanzas.reduce((sum, s) => sum + s.words, 0) || 1
+
+  let cursor = intro
+  return stanzas.map((stanza) => {
+    const suggestedStart = cursor
+    cursor += (stanza.words / totalWords) * singable + STANZA_GAP_SEC
+    return { ...stanza, suggestedStart }
+  })
+}
+
+function formatStanzaCadence(stanzas: LyricStanza[]): string {
+  return stanzas
+    .map(
+      (s, i) =>
+        `- Estrofe ${i + 1} [${s.kind}] linhas ${s.start}–${s.end} (${s.words} palavras) → início ~${s.suggestedStart.toFixed(1)}s`,
+    )
+    .join('\n')
+}
+
 function buildDurationSyncPrompt(options: {
   title: string
   artist: string
@@ -1049,6 +1148,7 @@ function buildDurationSyncPrompt(options: {
   const introHint = resolveIntroSeconds(durationSeconds, lines.length)
   const outroHint = resolveOutroLeadSeconds(durationSeconds)
   const lastCap = Math.max(0, durationSeconds - HARD_CAP_TAIL_SEC)
+  const cadence = formatStanzaCadence(buildStanzaCadence(lines, durationSeconds))
 
   return `Você é um sincronizador de letras LRC profissional (NÃO distribua linearmente de 0:00 ao fim).
 
@@ -1067,6 +1167,11 @@ ESTRUTURA TEMPORAL OBRIGATÓRIA:
 
 NÃO faça distribuição uniforme 0→${durationSeconds}. Siga intro → versos → refrões → ponte → refrão final → outro.
 Preserve TODAS as ${lines.length} linhas (índices 0…${lines.length - 1}). Não invente nem omita texto.
+
+CADÊNCIA DAS ESTROFES (âncoras calculadas pela duração exata e pelo nº de palavras):
+${cadence}
+- Use essas âncoras como ponto de partida (±4s): dentro de cada estrofe, o tempo de cada linha é proporcional ao nº de palavras.
+- Refrões repetidos têm a mesma duração interna em todas as ocorrências.
 
 Versos:
 ${numbered}
@@ -1354,6 +1459,22 @@ export async function trySyncPlainLyricsWithGemini(input: {
         durationSeconds,
       }
     }
+  }
+
+  // youtube-embed (só videoId, sem MP3/CDN direto): yt-dlp e /api/stream caem
+  // no anti-bot e só estourariam o orçamento de 15s → sync estruturado direto
+  if (input.videoId?.trim() && !isDirectHttpAudioUrl(input.audioUrl)) {
+    console.log(
+      `[AI-Sync] videoId ${input.videoId.trim()} sem áudio HTTP direto — pulando download, sync estruturado por duração (${durationSeconds ?? 'n/a'}s)`,
+    )
+    return trySyncPlainLyricsByDuration({
+      apiKey,
+      title,
+      artist,
+      lines,
+      durationSeconds,
+      trackId,
+    })
   }
 
   // Sem exigir áudio e sem URL → sync rápido por duração

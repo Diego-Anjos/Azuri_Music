@@ -2350,15 +2350,17 @@ export async function syncLyricsWithGemini(
   }
 
   const flight = (async (): Promise<GeminiSyncOutcome> => {
-    // Preferir stream já ativo no player (PlayerContext / localAudioUrl)
-    const rawAudioUrl = (
-      currentAudioSrc?.trim() ||
-      track.streamUrl?.trim() ||
-      track.previewUrl?.trim() ||
-      track.audioUrl?.trim() ||
-      ''
-    )
-    const audioUrl = /^blob:/i.test(rawAudioUrl) ? '' : rawAudioUrl
+    // Preferir stream já ativo no player (PlayerContext / localAudioUrl).
+    // Com videoId (youtube-embed / clipe) nunca cai na prévia/URL da faixa.
+    const playerVideoId = options?.videoId?.trim()
+    const rawAudioUrl = playerVideoId
+      ? currentAudioSrc?.trim() || ''
+      : currentAudioSrc?.trim() ||
+        track.streamUrl?.trim() ||
+        track.previewUrl?.trim() ||
+        track.audioUrl?.trim() ||
+        ''
+    const audioUrl = /^(https?:\/\/|\/(?!\/))/i.test(rawAudioUrl) ? rawAudioUrl : ''
 
     const durationSec =
       options?.durationSec && options.durationSec > 0

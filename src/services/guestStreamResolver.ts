@@ -67,7 +67,9 @@ export async function resolveGuestStream(
   const primary = await resolveAudioStream(resolveTrack, { signal }).catch(() => null)
   if (signal.aborted) return null
 
-  if (isProxyable(primary)) {
+  if (primary?.mode === 'youtube-embed') {
+    // Sem /api/stream nem recovery SoundCloud — só a prévia do Spotify
+  } else if (isProxyable(primary)) {
     urls.push(proxyUrl())
     if (primary?.source === 'soundcloud') {
       urls.push(proxyUrl(SOUNDCLOUD_TRANSCODE), proxyUrl(YOUTUBE_RECOVERY))

@@ -26,8 +26,14 @@ import {
   isYoutubeBotBlocked,
   markYoutubeBotBlocked,
   safePlayDlYoutubeSearch,
+  youtubeBotBlockRemainingMs,
   ytDlpCookieArgs,
 } from './youtubeGuard.js'
+import {
+  MEMORY_CACHE_TTL_MS,
+  TtlCache,
+  cacheJsonGetResponses,
+} from './memoryCache.js'
 import {
   type MediaPipeLease,
   MediaPipeBusyError,
@@ -150,6 +156,18 @@ app.use(originGuard)
 app.use(cors(corsOptions))
 app.use('/api/stream', streamRateLimiter)
 app.use('/api/spotify', spotifyRateLimiter)
+// Respostas repetidas do Spotify saem da memória (evita 429 no upstream)
+app.use(
+  '/api/spotify',
+  cacheJsonGetResponses({
+    ttlForBody: (body) => {
+      const expiresIn = (body as { expires_in?: unknown } | null)?.expires_in
+      return typeof expiresIn === 'number'
+        ? expiresIn * 1000 - 60_000
+        : MEMORY_CACHE_TTL_MS
+    },
+  }),
+)
 app.use(express.json({ limit: '2mb' }))
 
 /** Pasta temporária do SO — yt-dlp nunca grava .part/.frag dentro do projeto. */
@@ -1980,6 +1998,110 @@ async function searchYoutubeCandidates(
   }
 }
 
+/** Orçamento das buscas HTTP no cooldown anti-bot (resposta embed < 1s). */
+const LIGHT_SEARCH_BUDGET_MS = 780
+
+const YOUTUBE_WEB_SEARCH_HEADERS = {
+  'User-Agent': SC_HEADERS['User-Agent'],
+  Accept: 'text/html,application/xhtml+xml',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Cookie: 'CONSENT=YES+1',
+}
+
+function parseClockDuration(text: string | undefined): number {
+  if (!text) return 0
+  const parts = text.trim().split(':').map((part) => Number(part))
+  if (parts.length === 0 || parts.some((n) => !Number.isFinite(n))) return 0
+  return parts.reduce((total, n) => total * 60 + n, 0)
+}
+
+type YoutubeVideoRenderer = {
+  videoId?: string
+  title?: { runs?: Array<{ text?: string }>; simpleText?: string }
+  lengthText?: { simpleText?: string }
+  ownerText?: { runs?: Array<{ text?: string }> }
+}
+
+function collectVideoRenderers(
+  node: unknown,
+  out: YoutubeVideoRenderer[],
+  limit: number,
+): void {
+  if (out.length >= limit || !node || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (const item of node) collectVideoRenderers(item, out, limit)
+    return
+  }
+  const record = node as Record<string, unknown>
+  const renderer = record.videoRenderer as YoutubeVideoRenderer | undefined
+  if (renderer?.videoId) {
+    out.push(renderer)
+    return
+  }
+  for (const value of Object.values(record)) {
+    collectVideoRenderers(value, out, limit)
+  }
+}
+
+/**
+ * Busca YouTube só via HTTP (HTML de /results + ytInitialData), sem play-dl
+ * nem yt-dlp — usada durante o cooldown anti-bot.
+ */
+async function searchYoutubeWebLight(
+  searchQuery: string,
+  limit = 6,
+  timeoutMs = LIGHT_SEARCH_BUDGET_MS,
+): Promise<StreamCandidate[]> {
+  const trimmed = searchQuery.trim()
+  if (!trimmed) return []
+  try {
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}&sp=EgIQAQ%253D%253D`
+    const res = await fetch(url, {
+      headers: YOUTUBE_WEB_SEARCH_HEADERS,
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) return []
+    const html = await res.text()
+    const match = html.match(/var ytInitialData\s*=\s*(\{.+?\});\s*<\/script>/s)
+    if (!match?.[1]) return []
+    const renderers: YoutubeVideoRenderer[] = []
+    collectVideoRenderers(JSON.parse(match[1]), renderers, limit)
+    return renderers
+      .filter((item) => item.videoId && YOUTUBE_EMBED_ID_RE.test(item.videoId))
+      .map((item) => ({
+        id: item.videoId as string,
+        title:
+          item.title?.runs?.map((run) => run.text ?? '').join('') ??
+          item.title?.simpleText ??
+          '',
+        url: `https://www.youtube.com/watch?v=${item.videoId}`,
+        duration: parseClockDuration(item.lengthText?.simpleText),
+        channel: item.ownerText?.runs?.[0]?.text ?? undefined,
+        source: 'youtube' as const,
+      }))
+  } catch (error) {
+    const name = (error as { name?: string })?.name
+    if (name !== 'TimeoutError' && name !== 'AbortError') {
+      console.warn(
+        `[stream] busca leve YouTube falhou para "${trimmed}":`,
+        error instanceof Error ? error.message : error,
+      )
+    }
+    return []
+  }
+}
+
+/** Resolve com fallback após `ms` — nunca rejeita. */
+function withBudget<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const budget = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms)
+  })
+  return Promise.race([promise.catch(() => fallback), budget]).finally(() =>
+    clearTimeout(timer),
+  )
+}
+
 /**
  * Fallback de busca via yt-dlp (ytsearchN: / scsearchN:) quando play-dl
  * retorna vazio ou falha — cobre artistas independentes / SoundCloud.
@@ -2314,7 +2436,8 @@ async function collectStreamCandidates(
   input: StreamResolveInput,
 ): Promise<CollectedStreamCandidates> {
   const first = await collectStreamCandidatesOnce(input)
-  if (first.ranked.length > 0) return first
+  // No cooldown o título base já entrou nas queries leves da 1ª passada
+  if (first.ranked.length > 0 || isYoutubeBotBlocked()) return first
 
   const originalTitle = (input.title ?? input.query).trim()
   const relaxedTitle = relaxStreamTitle(originalTitle)
@@ -2441,6 +2564,74 @@ async function collectStreamCandidatesOnce(
   const uniqueQueries = [...new Set(searchVariants)]
   const seenIds = new Set<string>()
   const candidates: StreamCandidate[] = []
+
+  // Cooldown anti-bot: só HTTP leve (SoundCloud API + HTML do YouTube),
+  // nenhum spawn de yt-dlp (ytsearch/scsearch) nem play-dl
+  if (isYoutubeBotBlocked()) {
+    const relaxedTitle = relaxStreamTitle(cleanTitle)
+    const lightQueries = [
+      primaryQuery,
+      uniqueQueries.find((q) => q !== primaryQuery),
+      relaxedTitle && relaxedTitle.toLowerCase() !== cleanTitle.toLowerCase()
+        ? [primaryArtist, relaxedTitle].filter(Boolean).join(' ')
+        : null,
+      expectedArtist && hasNonLatinScript(expectedArtist) && cleanTitle
+        ? `${cleanTitle} official audio`
+        : null,
+    ].filter((q): q is string => Boolean(q?.trim()))
+    const uniqueLight = [...new Set(lightQueries)].slice(0, 3)
+
+    const batches = await Promise.all([
+      ...uniqueLight.map((q) => searchYoutubeWebLight(q, 6)),
+      withBudget(
+        searchSoundCloudCandidates(primaryQuery),
+        LIGHT_SEARCH_BUDGET_MS,
+        [] as StreamCandidate[],
+      ),
+    ])
+    for (const batch of batches) pushUniqueCandidates(candidates, seenIds, batch)
+
+    let ranked = rankStreamCandidates(
+      candidates,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+      false,
+      false,
+      discardReasons,
+    )
+    if (ranked.length === 0 && candidates.length > 0) {
+      ranked = rankStreamCandidates(
+        candidates,
+        expectedTitle,
+        expectedArtist,
+        expectedDuration,
+        true,
+        false,
+        discardReasons,
+      )
+    }
+    console.log('[stream.debug]', {
+      event: 'light_candidates',
+      query: primaryQuery,
+      queries: uniqueLight,
+      uniqueTotal: candidates.length,
+      rankedCount: ranked.length,
+      top: ranked.slice(0, 3).map((r) => ({
+        title: r.title,
+        source: r.source,
+        score: Number(r.score.toFixed(1)),
+      })),
+    })
+    return {
+      primaryQuery,
+      expectedDuration,
+      ranked,
+      rawCount: candidates.length,
+      discardReasons,
+      candidates,
+    }
+  }
 
   let playDlCount = 0
   let playDlFailed = false
@@ -2907,6 +3098,7 @@ async function resolveStreamResultUncached(
   clientKey: string,
   prefetch: boolean,
 ): Promise<ResolvedStream | null> {
+  const startedAt = Date.now()
   if (input.bypassCache && !readWinnerFromSameAttempt(input)) {
     clearStreamWinner(input)
   } else {
@@ -3012,9 +3204,12 @@ async function resolveStreamResultUncached(
             rankYoutubeByTitleAndDuration(collected, input),
           ))
     if (embed) {
-      const scDirect = scUsable
-        ? await probeDirectSoundCloudMp3(ranked, quality)
-        : null
+      const probeBudget =
+        BOT_LOCK_RESPONSE_BUDGET_MS - (Date.now() - startedAt)
+      const scDirect =
+        scUsable && probeBudget >= BOT_LOCK_MIN_PROBE_MS
+          ? await probeDirectSoundCloudMp3(ranked, quality, probeBudget)
+          : null
       if (scDirect) {
         rememberStreamWinner(input, scDirect, false)
         console.log(
@@ -3194,8 +3389,10 @@ function buildYoutubeEmbedFallback(
   }
 }
 
-/** Orçamento do probe SC no anti-bot: a resposta embed precisa sair em < 1s. */
-const BOT_LOCK_DIRECT_MP3_BUDGET_MS = 800
+/** Resposta total no anti-bot (busca leve + probe SC) precisa sair em < 1s. */
+const BOT_LOCK_RESPONSE_BUDGET_MS = 950
+/** Abaixo disso o probe SC nem é iniciado (não abre yt-dlp à toa). */
+const BOT_LOCK_MIN_PROBE_MS = 150
 
 /**
  * Melhor SoundCloud (sem preview) só se `yt-dlp -g` devolver MP3 direto sem DRM
@@ -3204,6 +3401,7 @@ const BOT_LOCK_DIRECT_MP3_BUDGET_MS = 800
 async function probeDirectSoundCloudMp3(
   ranked: ResolvedStream[],
   quality: StreamQuality,
+  budgetMs: number,
 ): Promise<ResolvedStream | null> {
   const candidate = dedupeResolvedStreams(ranked).find(
     (item) =>
@@ -3215,7 +3413,7 @@ async function probeDirectSoundCloudMp3(
     .catch(() => null)
   let timer: NodeJS.Timeout | undefined
   const budget = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), BOT_LOCK_DIRECT_MP3_BUDGET_MS)
+    timer = setTimeout(() => resolve(null), budgetMs)
   })
   try {
     return await Promise.race([probe, budget])
@@ -3591,9 +3789,16 @@ async function resolveAndProxyPlayableStreamInner(
     }
   }
 
-  const { primaryQuery, ranked } = await collectStreamCandidates(input)
+  const collected = await collectStreamCandidates(input)
+  const { primaryQuery } = collected
+  // Proxy abre yt-dlp/ffmpeg: só candidatos confiáveis (evita faixa errada)
+  const ranked = collected.ranked.filter(
+    (item) => item.score >= RELIABLE_STREAM_SCORE,
+  )
   if (ranked.length === 0) {
-    console.warn(`[stream] Sem candidatos para "${primaryQuery}"`)
+    console.warn(
+      `[stream] Sem candidatos score>=${RELIABLE_STREAM_SCORE} para "${primaryQuery}" (descartados ${collected.ranked.length})`,
+    )
     return false
   }
 
@@ -5179,6 +5384,75 @@ function buildStreamProxyPath(
   return `/api/stream?${params.toString()}`
 }
 
+type StreamResolveResponseCacheEntry = {
+  body: ReturnType<typeof buildStreamResolveResponse>
+  resolved: ResolvedStream
+  isHls: boolean
+}
+
+const streamResolveResponseCache = new TtlCache<StreamResolveResponseCacheEntry>()
+
+function streamResolveResponseCacheKey(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+): string {
+  return [
+    streamCacheKey(input),
+    quality,
+    input.preferSource ?? '',
+    input.excludeSource ?? '',
+    input.forceTranscode ? 'transcode' : '',
+  ].join('::')
+}
+
+/** HIT reidrata o vencedor usado pelo proxy /api/stream (sem nova busca). */
+function readCachedStreamResolve(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+  clientKey: string,
+  prefetch: boolean,
+): StreamResolveResponseCacheEntry | null {
+  const key = streamResolveResponseCacheKey(input, quality)
+  const hit = streamResolveResponseCache.get(key)?.value
+  if (!hit) return null
+  if (
+    hit.resolved.source === 'youtube' &&
+    !hit.resolved.youtubeEmbed &&
+    isYoutubeBotBlocked()
+  ) {
+    streamResolveResponseCache.delete(key)
+    return null
+  }
+  if (!hit.resolved.youtubeEmbed) {
+    if (!readStreamWinner(input)) {
+      rememberStreamWinner(input, hit.resolved, hit.isHls)
+    }
+    if (hit.isHls && !prefetch) {
+      void prewarmHlsCandidate(hit.resolved, clientKey).catch(() => undefined)
+    }
+  }
+  return hit
+}
+
+function writeCachedStreamResolve(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+  resolved: ResolvedStream,
+  body: StreamResolveResponseCacheEntry['body'],
+): void {
+  // Embed é estado transitório: expira junto com o cooldown anti-bot
+  const ttl = resolved.youtubeEmbed
+    ? Math.min(MEMORY_CACHE_TTL_MS, youtubeBotBlockRemainingMs())
+    : MEMORY_CACHE_TTL_MS
+  const isHls =
+    readStreamWinner(input)?.isHls ?? resolved.source === 'soundcloud'
+  streamResolveResponseCache.set(
+    streamResolveResponseCacheKey(input, quality),
+    { body, resolved, isHls },
+    ttl,
+  )
+}
+
 /** Resolve metadados JSON (fallback YouTube / embeds). Sempre mode=audio. */
 app.get('/api/stream/resolve', async (req, res) => {
   try {
@@ -5194,6 +5468,21 @@ app.get('/api/stream/resolve', async (req, res) => {
     input.mode = 'audio'
 
     const quality = parseStreamQuality(req.query.quality)
+    if (!input.bypassCache) {
+      const cached = readCachedStreamResolve(
+        input,
+        quality,
+        mediaPipeClientKey(req),
+        isPrefetchRequest(req),
+      )
+      if (cached) {
+        setStreamCorsHeaders(res)
+        res.setHeader('X-Azuri-Cache', 'HIT')
+        res.json(cached.body)
+        return
+      }
+    }
+
     const resolved = await resolveStreamResult(
       input,
       quality,
@@ -5212,8 +5501,10 @@ app.get('/api/stream/resolve', async (req, res) => {
       return
     }
 
+    const body = buildStreamResolveResponse(resolved, input, quality)
+    writeCachedStreamResolve(input, quality, resolved, body)
     setStreamCorsHeaders(res)
-    res.json(buildStreamResolveResponse(resolved, input, quality))
+    res.json(body)
   } catch (error) {
     console.error('Erro ao resolver stream:', error)
     if (!res.headersSent) {
@@ -8007,7 +8298,6 @@ async function aggregateLyrics(
 
   // provider=genius NÃO bloqueia LRCLIB/Gemini — só prioriza Genius primeiro.
   const preferGenius = provider === 'genius'
-  const preferLrclibFirst = provider === 'all' || provider === 'lrclib'
 
   serverLyricsLog('aggregate.start', {
     title: title.trim(),
@@ -8019,104 +8309,82 @@ async function aggregateLyrics(
     geminiKey: maskApiKey(resolveGeminiApiKey()),
   })
 
-  const tryLrclibExactAndFuzzy = async (): Promise<LyricsAggregateResult | null> => {
+  const finish = (result: LyricsAggregateResult) => {
+    setCachedLyrics(title, artist, durationSec, result)
+    return result
+  }
+
+  // LRCLIB só com texto (sem timestamps) fica guardado: segue procurando synced
+  const lrclibFallback: { plain: LyricsAggregateResult | null } = { plain: null }
+  const acceptLrclib = (
+    layer: string,
+    result: LyricsAggregateResult | null,
+  ): LyricsAggregateResult | null => {
+    if (!result) {
+      serverLyricsLog(layer, 'miss')
+      return null
+    }
+    if (result.syncedLyrics?.trim()) {
+      serverLyricsLog(layer, 'hit-synced', { source: result.source })
+      return result
+    }
+    serverLyricsLog(layer, 'plain-only', { source: result.source })
+    lrclibFallback.plain ??= result
+    return null
+  }
+
+  // —— 1) LRCLIB primeiro (exact → fuzzy → busca aberta): timestamps reais ——
+  const syncedLrclib = await (async () => {
     if (expectedArtist) {
-      const exact = await fetchLrclibExact(
-        lrclibTitle,
-        expectedArtist,
-        durationSec,
+      const exact = acceptLrclib(
+        'lrclib.exact',
+        await fetchLrclibExact(lrclibTitle, expectedArtist, durationSec),
       )
-      if (exact) {
-        serverLyricsLog('lrclib.exact', 'hit', { source: exact.source })
-        return exact
-      }
-      serverLyricsLog('lrclib.exact', 'miss')
+      if (exact) return exact
     }
-
-    const fuzzy = await fetchLrclibFuzzy(variants, expectedArtist, durationSec)
-    if (fuzzy) {
-      serverLyricsLog('lrclib.fuzzy', 'hit', { source: fuzzy.source })
-      return fuzzy
-    }
-    serverLyricsLog('lrclib.fuzzy', 'miss')
-    return null
-  }
-
-  // —— Ordem A: LRCLIB primeiro (provider=all|lrclib) ——
-  if (preferLrclibFirst) {
-    const lrclib = await tryLrclibExactAndFuzzy()
-    if (lrclib) {
-      setCachedLyrics(title, artist, durationSec, lrclib)
-      return lrclib
-    }
-  }
-
-  // —— lyrics.ovh cedo (antes/paralelo ao Genius) — evita 12× 403 + timeout ——
-  let ovhTried = false
-  const tryLyricsOvhEarly = async (): Promise<LyricsAggregateResult | null> => {
-    if (ovhTried) return null
-    ovhTried = true
-    const ovh = await fetchFromLyricsOvh(variants, expectedArtist)
-    if (ovh) {
-      serverLyricsLog('lyrics.ovh', 'hit-early')
-      setCachedLyrics(title, artist, durationSec, ovh)
-      return ovh
-    }
-    serverLyricsLog('lyrics.ovh', 'miss-early')
-    return null
-  }
-
-  // —— Genius (só com token oficial); senão ovh → LRCLIB → Gemini ——
-  if (provider !== 'lrclib') {
-    if (isGeniusOfficialApiConfigured()) {
-      const ovhParallel = tryLyricsOvhEarly()
-      serverLyricsLog('genius', 'start', { api: 'api.genius.com' })
-      const genius = await fetchFromGenius(variants, expectedArtist, {
-        originalTitle: title.trim(),
-        cleanTitle: resolvedCleanTitle,
-      })
-      if (genius) {
-        serverLyricsLog('genius', 'hit', { source: genius.source })
-        setCachedLyrics(title, artist, durationSec, genius)
-        return genius
-      }
-      // Genius miss → preferir ovh (já em voo) antes de LRCLIB+Gemini
-      const ovhHit = await ovhParallel
-      if (ovhHit) return ovhHit
-      serverLyricsLog('genius', 'miss → fallback lyrics.ovh/LRCLIB/Gemini')
-    } else {
-      serverLyricsLog(
-        'genius',
-        'skip-no-token → lyrics.ovh → LRCLIB → Gemini',
-      )
-      const ovhHit = await tryLyricsOvhEarly()
-      if (ovhHit) return ovhHit
-    }
-  }
-
-  // —— Resgate OBRIGATÓRIO após Genius falhar/403 (mesmo com provider=genius) ——
-  if (preferGenius || provider === 'all') {
-    // Se Genius veio primeiro, ainda não tentamos LRCLIB exact/fuzzy
-    if (preferGenius) {
-      const lrclib = await tryLrclibExactAndFuzzy()
-      if (lrclib) {
-        setCachedLyrics(title, artist, durationSec, lrclib)
-        return lrclib
-      }
-    }
-
-    const open = await fetchLrclibOpenSearch(
-      title.trim(),
-      expectedArtist,
-      resolvedCleanTitle,
-      durationSec,
+    const fuzzy = acceptLrclib(
+      'lrclib.fuzzy',
+      await fetchLrclibFuzzy(variants, expectedArtist, durationSec),
     )
-    if (open) {
-      serverLyricsLog('lrclib.open-search', 'accepted', { source: open.source })
-      setCachedLyrics(title, artist, durationSec, open)
-      return open
+    if (fuzzy) return fuzzy
+    return acceptLrclib(
+      'lrclib.open-search',
+      await fetchLrclibOpenSearch(
+        title.trim(),
+        expectedArtist,
+        resolvedCleanTitle,
+        durationSec,
+      ),
+    )
+  })()
+  if (syncedLrclib) return finish(syncedLrclib)
+
+  // —— 2) Sem synced: texto do LRCLIB / Genius (provider=genius prioriza Genius) ——
+  const lrclibPlain = lrclibFallback.plain
+  if (lrclibPlain && !preferGenius) return finish(lrclibPlain)
+
+  if (provider !== 'lrclib' && isGeniusOfficialApiConfigured()) {
+    serverLyricsLog('genius', 'start', { api: 'api.genius.com' })
+    const genius = await fetchFromGenius(variants, expectedArtist, {
+      originalTitle: title.trim(),
+      cleanTitle: resolvedCleanTitle,
+    })
+    if (genius) {
+      serverLyricsLog('genius', 'hit', { source: genius.source })
+      return finish(genius)
     }
+    serverLyricsLog('genius', 'miss')
   }
+
+  if (lrclibPlain) return finish(lrclibPlain)
+
+  // —— 3) lyrics.ovh: só quando o LRCLIB não trouxe letra sincronizada ——
+  const ovh = await fetchFromLyricsOvh(variants, expectedArtist)
+  if (ovh) {
+    serverLyricsLog('lyrics.ovh', 'hit')
+    return finish(ovh)
+  }
+  serverLyricsLog('lyrics.ovh', 'miss')
 
   // —— Gemini: recuperar letra conhecida + timestamps (durationSeconds) ——
   if (isGeminiConfigured()) {
@@ -8156,16 +8424,6 @@ async function aggregateLyrics(
     }
   } else {
     serverLyricsLog('gemini.reconstruct', 'skip', 'GEMINI_API_KEY ausente')
-  }
-
-  // —— Fallbacks extras ——
-  if (!ovhTried) {
-    const ovh = await fetchFromLyricsOvh(variants, expectedArtist)
-    if (ovh) {
-      serverLyricsLog('lyrics.ovh', 'hit')
-      setCachedLyrics(title, artist, durationSec, ovh)
-      return ovh
-    }
   }
 
   const sc = await fetchFromSoundCloudDescription(variants, expectedArtist)

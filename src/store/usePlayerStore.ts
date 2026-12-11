@@ -549,7 +549,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
       // Seleção manual: recovery em etapas; sem nextTrack
       if (state.manualSelection) {
-        if (track.audioUrl) {
+        // youtube-embed: sem recovery SoundCloud nem proxy /api/stream
+        if (track.audioUrl || (state.youtubeVideoId && !state.localAudioUrl)) {
           pauseUnavailableKeepTrack(track)
           return
         }
