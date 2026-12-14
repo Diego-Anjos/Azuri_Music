@@ -832,16 +832,26 @@ export async function persistPlaylistUpdate(
   )
 }
 
-/** Após deletePlaylist local — apaga faixas e a playlist. */
+/**
+ * Após deletePlaylist local — remove faixas, capa no Storage e a playlist.
+ */
 export async function persistPlaylistDelete(
   playlistId: string,
+  options?: { coverUrl?: string | null },
 ): Promise<void> {
   const userId = resolveListeningUserId()
   if (!userId || !playlistId) return
 
   await enqueuePersist(`delete:${playlistId}`, () =>
     withRemoteAuthGuard('delete', async () => {
+      // a) Faixas vinculadas
       await deletePlaylistTracksRemote(userId, playlistId)
+
+      // b) Capa personalizada no mesmo bucket (se cover_url for do Storage)
+      const fileId = extractPlaylistCoverFileId(options?.coverUrl)
+      await safeDeleteMediaFile(fileId)
+
+      // c) Linha da playlist
       try {
         await tablesDB.deleteRow({
           databaseId: APPWRITE_DATABASE_ID,

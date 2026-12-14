@@ -380,12 +380,14 @@ export function setPlaylistCoverLocal(
 
 export function deletePlaylist(playlistId: string): boolean {
   const playlists = readUserPlaylists()
+  const existing = playlists.find((playlist) => playlist.id === playlistId)
   const next = playlists.filter((playlist) => playlist.id !== playlistId)
   if (next.length === playlists.length) return false
   writePlaylists(next)
 
+  const coverUrl = existing?.coverUrl
   void import('./playlistsService')
-    .then((mod) => mod.persistPlaylistDelete(playlistId))
+    .then((mod) => mod.persistPlaylistDelete(playlistId, { coverUrl }))
     .catch(() => undefined)
 
   return true
