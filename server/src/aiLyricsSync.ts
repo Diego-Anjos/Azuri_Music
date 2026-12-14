@@ -1,7 +1,14 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ffmpegStaticImport from 'ffmpeg-static'
 import { GoogleGenAI, Type } from '@google/genai'
 import type { Request, Response } from 'express'
 import {
@@ -18,6 +25,17 @@ const CACHE_DIR = resolve(SERVER_ROOT, 'cache')
 const CACHE_FILE = resolve(CACHE_DIR, 'ai-lyrics.json')
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024
 const MIN_AUDIO_BYTES = 10_000
+
+function resolveFfmpegBinaryPath(): string {
+  const raw = ffmpegStaticImport as unknown
+  if (typeof raw === 'string' && raw.length > 0) return raw
+  if (raw && typeof raw === 'object' && 'default' in (raw as object)) {
+    const inner = (raw as { default: unknown }).default
+    if (typeof inner === 'string' && inner.length > 0) return inner
+  }
+  return 'ffmpeg'
+}
+const ffmpegPath = resolveFfmpegBinaryPath()
 /** Timestamps estritamente crescentes: t[i] > t[i-1] + 0.6 */
 const MIN_GAP_SEC = 0.6
 /** Último verso deve chegar pelo menos até ~75% da duração. */
@@ -94,6 +112,11 @@ function cacheKey(artist: string, title: string): string {
 /** Cache permanente por trackId — nunca reprocessa a mesma faixa. */
 function trackIdCacheKey(trackId: string): string {
   return `v7::track::${trackId.trim()}`
+}
+
+/** Cache por videoId YouTube (mesmo áudio da reprodução). */
+function videoIdCacheKey(videoId: string): string {
+  return `v7::video::${videoId.trim()}`
 }
 
 function readAudioBufferCache(trackId?: string): CapturedAudio | null {
@@ -215,8 +238,9 @@ function readCachedLines(
   /** Se true, só aceita cache gerado com áudio real. */
   requireAudioSynced = false,
   trackId?: string,
+  videoId?: string,
 ): AiSyncedLine[] | null {
-  // Preferir cache por trackId — nunca reprocessa a mesma música
+  // Preferir cache por trackId / videoId — nunca reprocessa a mesma música
   if (trackId?.trim()) {
     const byTrack = readCacheEntry(
       trackIdCacheKey(trackId),
@@ -227,6 +251,19 @@ function readCachedLines(
     if (byTrack) {
       console.debug('[AI-Sync] Cache hit por trackId', trackId)
       return byTrack
+    }
+  }
+
+  if (videoId?.trim()) {
+    const byVideo = readCacheEntry(
+      videoIdCacheKey(videoId),
+      expectedLineCount,
+      durationSeconds,
+      requireAudioSynced,
+    )
+    if (byVideo) {
+      console.debug('[AI-Sync] Cache hit por videoId', videoId)
+      return byVideo
     }
   }
 
@@ -246,6 +283,7 @@ function writeCachedLines(
   expectedLineCount: number,
   audioSynced = false,
   trackId?: string,
+  videoId?: string,
 ) {
   const entry = {
     syncedLines,
@@ -254,22 +292,28 @@ function writeCachedLines(
     audioSynced,
   }
 
-  // Sempre grava por trackId (áudio ou duration-sync) — evita reprocessar
+  const store = loadDiskCache()
+  const stamp = Date.now()
+
+  // Sempre grava por trackId / videoId — evita reprocessar
   if (trackId?.trim()) {
     const tKey = trackIdCacheKey(trackId)
     memoryCache.set(tKey, entry)
-    const store = loadDiskCache()
-    store[tKey] = { ...entry, cachedAt: Date.now() }
-    persistDiskCache(store)
+    store[tKey] = { ...entry, cachedAt: stamp }
+  }
+  if (videoId?.trim()) {
+    const vKey = videoIdCacheKey(videoId)
+    memoryCache.set(vKey, entry)
+    store[vKey] = { ...entry, cachedAt: stamp }
   }
 
   // Cache artist+title só para sync com áudio real (não envenena com duration)
-  if (!audioSynced) return
+  if (audioSynced) {
+    const key = cacheKey(artist, title)
+    memoryCache.set(key, { ...entry, audioSynced: true })
+    store[key] = { ...entry, audioSynced: true, cachedAt: stamp }
+  }
 
-  const key = cacheKey(artist, title)
-  memoryCache.set(key, { ...entry, audioSynced: true })
-  const store = loadDiskCache()
-  store[key] = { ...entry, audioSynced: true, cachedAt: Date.now() }
   persistDiskCache(store)
 }
 
@@ -432,6 +476,246 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
   })
 }
 
+function ensureCacheDir() {
+  if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true })
+}
+
+function safeUnlink(path: string) {
+  try {
+    if (existsSync(path)) unlinkSync(path)
+  } catch {
+    /* ignore */
+  }
+}
+
+function runFfmpegToMonoFile(
+  args: string[],
+  outPath: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('audio.extract aborted'))
+      return
+    }
+    const ff = spawn(ffmpegPath, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    let err = ''
+    ff.stderr.on('data', (chunk: Buffer) => {
+      err += chunk.toString('utf8')
+    })
+    const onAbort = () => {
+      try {
+        ff.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      reject(new Error('audio.extract aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    ff.on('error', reject)
+    ff.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (code === 0 && existsSync(outPath)) {
+        resolvePromise()
+        return
+      }
+      reject(
+        new Error(`ffmpeg falhou (code=${code}): ${err.trim().slice(0, 200)}`),
+      )
+    })
+  })
+}
+
+function runYtDlpPipedToMonoFile(
+  sourceUrl: string,
+  outPath: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('audio.extract aborted'))
+      return
+    }
+
+    const ytdlp = spawn(
+      'python',
+      [
+        '-m',
+        'yt_dlp',
+        '-f',
+        AI_SYNC_YTDLP_FORMAT,
+        '-o',
+        '-',
+        '--no-playlist',
+        '--no-warnings',
+        '--extractor-args',
+        'youtube:player_client=android,web_safari,web',
+        ...ytDlpCookieArgs(),
+        sourceUrl,
+      ],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+
+    const ff = spawn(
+      ffmpegPath,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-i',
+        'pipe:0',
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        '-f',
+        'mp3',
+        outPath,
+      ],
+      { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] },
+    )
+
+    let yErr = ''
+    let ffErr = ''
+    ytdlp.stderr.on('data', (chunk: Buffer) => {
+      yErr += chunk.toString('utf8')
+    })
+    ff.stderr.on('data', (chunk: Buffer) => {
+      ffErr += chunk.toString('utf8')
+    })
+    ytdlp.stdout.pipe(ff.stdin!)
+
+    const onAbort = () => {
+      try {
+        ytdlp.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      try {
+        ff.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      reject(new Error('audio.extract aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    ytdlp.on('error', reject)
+    ff.on('error', reject)
+    ytdlp.on('close', (code) => {
+      if (code !== 0 && code != null && isYoutubeBotBlockMessage(yErr)) {
+        markYoutubeBotBlocked('ai-sync yt-dlp extract')
+        reject(new YoutubeBotBlockError(yErr))
+        return
+      }
+      try {
+        ff.stdin?.end()
+      } catch {
+        /* ignore */
+      }
+    })
+    ff.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (code === 0 && existsSync(outPath)) {
+        resolvePromise()
+        return
+      }
+      reject(
+        new Error(
+          `yt-dlp|ffmpeg falhou (code=${code}): ${(ffErr || yErr).trim().slice(0, 200)}`,
+        ),
+      )
+    })
+  })
+}
+
+/**
+ * Extrai MP3 mono ultra-leve (16 kHz / 32 kbps, ~400KB) para o Gemini.
+ * Fonte: streamUrl HTTP direto ou página YouTube (yt-dlp → pipe → ffmpeg).
+ * Sempre remove o arquivo temporário em `cache/` após a leitura.
+ */
+async function extractUltraLightMonoMp3(options: {
+  sourceUrl: string
+  label: string
+  cacheTag: string
+  signal?: AbortSignal
+}): Promise<CapturedAudio | null> {
+  const sourceUrl = options.sourceUrl.trim()
+  if (!sourceUrl) return null
+  ensureCacheDir()
+
+  const outPath = join(
+    CACHE_DIR,
+    `aisync-${options.cacheTag.replace(/[^\w.-]+/g, '_').slice(0, 48)}-${Date.now()}.mp3`,
+  )
+
+  console.log(
+    `[AI-Sync] Extraindo mono 16kHz/32k (${options.label}) → ${outPath}`,
+  )
+
+  try {
+    const isYoutubePage = /youtube\.com|youtu\.be/i.test(sourceUrl)
+    if (isYoutubePage) {
+      await runYtDlpPipedToMonoFile(sourceUrl, outPath, options.signal)
+    } else {
+      await runFfmpegToMonoFile(
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-i',
+          sourceUrl,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-b:a',
+          '32k',
+          '-f',
+          'mp3',
+          outPath,
+        ],
+        outPath,
+        options.signal,
+      )
+    }
+
+    const buffer = readFileSync(outPath)
+    if (!isValidAudioBuffer(buffer, 'audio/mpeg')) {
+      console.warn(
+        `[AI-Sync] MP3 mono inválido (${buffer.byteLength} bytes)`,
+      )
+      return null
+    }
+
+    console.log(
+      `[AI-Sync] Mono pronto: ${(buffer.byteLength / 1024).toFixed(1)} KB`,
+    )
+    return {
+      base64: buffer.toString('base64'),
+      mimeType: 'audio/mp3',
+      bytes: buffer.byteLength,
+    }
+  } catch (error) {
+    console.warn(
+      '[AI-Sync] Extração mono falhou:',
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  } finally {
+    safeUnlink(outPath)
+  }
+}
+
 function stripAiSyncQuerySuffixes(query: string): string {
   return query
     .replace(
@@ -509,6 +793,8 @@ async function fetchInternalTrackAudio(
 
 async function captureAudio(options: {
   audioUrl: string
+  /** Alias do player (stream já resolvido). */
+  streamUrl?: string
   title: string
   artist: string
   trackId?: string
@@ -518,45 +804,76 @@ async function captureAudio(options: {
   allowInternalStream?: boolean
   signal?: AbortSignal
 }): Promise<CapturedAudio | null> {
-  const cached = readAudioBufferCache(options.trackId)
+  const cacheTag =
+    options.trackId?.trim() ||
+    options.videoId?.trim() ||
+    `${options.artist}-${options.title}`.slice(0, 40)
+  const bufferKey = options.trackId?.trim() || options.videoId?.trim()
+  const cached = readAudioBufferCache(bufferKey)
   if (cached) return cached
 
-  const resolved = resolveAudioFetchUrl(options.audioUrl)
-  if (resolved) {
+  const preferUrl =
+    resolveAudioFetchUrl(options.streamUrl ?? '') ||
+    resolveAudioFetchUrl(options.audioUrl)
+
+  // 1) streamUrl / audioUrl HTTP → ffmpeg mono 16kHz/32k
+  if (preferUrl && isDirectHttpAudioUrl(preferUrl)) {
     console.log(
-      '[AI-Sync] Reutilizando audioUrl do player (mesmo stream da reprodução)',
+      '[AI-Sync] Reutilizando stream do player → mono ultra-leve',
     )
-    const downloaded = await downloadUrlToAudio(resolved, options.signal)
+    const mono = await extractUltraLightMonoMp3({
+      sourceUrl: preferUrl,
+      label: 'streamUrl',
+      cacheTag,
+      signal: options.signal,
+    })
+    if (mono) {
+      writeAudioBufferCache(bufferKey, mono)
+      return mono
+    }
+    // Fallback: buffer cru se ffmpeg falhar
+    const downloaded = await downloadUrlToAudio(preferUrl, options.signal)
     if (downloaded) {
-      writeAudioBufferCache(options.trackId, downloaded)
+      writeAudioBufferCache(bufferKey, downloaded)
       return downloaded
     }
-    console.warn('[AI-Sync] Download de audioUrl do player falhou')
-  } else if (options.audioUrl) {
+  } else if (options.audioUrl || options.streamUrl) {
     console.warn(
-      `[AI-Sync] audioUrl inválido/blob ("${options.audioUrl.slice(0, 40)}")`,
+      `[AI-Sync] stream/audioUrl não direto ("${(options.streamUrl || options.audioUrl || '').slice(0, 48)}")`,
     )
-  } else {
-    console.warn('[AI-Sync] audioUrl vazio — tentando vídeo do player / stream interno')
   }
 
-  // Mesmo videoId do player atual (Clipe / resolução YT) antes de nova busca
+  // 2) videoId do player → yt-dlp | ffmpeg mono (áudio ancorado no mesmo vídeo)
   const videoId = options.videoId?.trim()
   if (videoId && /^[\w-]{6,20}$/.test(videoId) && !isYoutubeBotBlocked()) {
     try {
-      console.log(
-        `[AI-Sync] Reutilizando videoId do player: ${videoId}`,
-      )
+      console.log(`[AI-Sync] Extraindo mono a partir do videoId=${videoId}`)
       const videoUrl = `https://www.youtube.com/watch?v=${videoId}`
+      const mono = await extractUltraLightMonoMp3({
+        sourceUrl: videoUrl,
+        label: `videoId:${videoId}`,
+        cacheTag: videoId,
+        signal: options.signal,
+      })
+      if (mono) {
+        writeAudioBufferCache(bufferKey || videoId, mono)
+        return mono
+      }
+      // Fallback: URL direta + remux
       const directUrl = await resolveDirectAudioUrl(videoUrl)
-      const downloaded = await downloadUrlToAudio(directUrl, options.signal)
-      if (downloaded) {
-        writeAudioBufferCache(options.trackId, downloaded)
-        return downloaded
+      const remux = await extractUltraLightMonoMp3({
+        sourceUrl: directUrl,
+        label: 'yt-dlp -g',
+        cacheTag: videoId,
+        signal: options.signal,
+      })
+      if (remux) {
+        writeAudioBufferCache(bufferKey || videoId, remux)
+        return remux
       }
     } catch (error) {
       console.warn(
-        '[AI-Sync] Falha ao baixar videoId do player:',
+        '[AI-Sync] Falha ao extrair videoId do player:',
         error instanceof Error ? error.message : error,
       )
     }
@@ -573,7 +890,11 @@ async function captureAudio(options: {
     options.trackId,
     options.signal,
   )
-  if (internal) writeAudioBufferCache(options.trackId, internal)
+  if (!internal) return null
+
+  // Re-encoda o proxy em mono leve quando possível
+  // (já é buffer — grava temp + ffmpeg seria pesado; usa direto)
+  writeAudioBufferCache(bufferKey, internal)
   return internal
 }
 
@@ -1266,6 +1587,10 @@ REGRAS — LETRA INTEGRAL:
 COMPATIBILIDADE áudio↔letra:
 matchesAudio: true só se a letra corresponder ao áudio; false se for outra música/tradução intercalada.
 
+ÁUDIO-ANCORADO:
+Você recebeu o áudio real (mono) da faixa. Marque startTime no segundo EXATO em que a voz começa cada verso (equivalente ao timestamp LRC [mm:ss.xx]).
+Ex.: voz entra em 0:12.40 → startTime 12.4
+
 Faixa: "${title}" — ${artist}
 durationSeconds: ${durationExact ?? 'null'}
 totalLines: ${lines.length}
@@ -1275,7 +1600,7 @@ Versos numerados (NÃO OMITA NENHUM):
 ${numbered}
 
 Responda apenas JSON: { "matchesAudio": boolean, "alignments": [{ "index": number, "startTime": number }] }
-O array alignments deve ter ${lines.length} itens (um por índice).`
+O array alignments deve ter ${lines.length} itens (um por índice). startTime em segundos (precisão centésimos, como [mm:ss.xx]).`
 }
 
 type GeminiParseResult = {
@@ -1410,13 +1735,14 @@ export async function trySyncPlainLyricsWithGemini(input: {
   lines: string[]
   durationSeconds?: number | null
   audioUrl?: string
+  streamUrl?: string
   /** videoId já resolvido no player — evita sync em outro upload/intro. */
   videoId?: string
   trackId?: string
   force?: boolean
   /**
    * true (POST /api/lyrics/ai-sync): tenta áudio real primeiro
-   * (audioUrl do player ou /api/stream quality=ai); se >15s → Gemini duration.
+   * (streamUrl/videoId → mono ffmpeg → Gemini); se falhar → duration-sync.
    */
   requireAudio?: boolean
 }): Promise<GeminiSyncResult> {
@@ -1442,6 +1768,8 @@ export async function trySyncPlainLyricsWithGemini(input: {
       : null
   const requireAudio = input.requireAudio === true
   const trackId = input.trackId?.trim() || undefined
+  const videoId = input.videoId?.trim() || undefined
+  const streamUrl = input.streamUrl?.trim() || undefined
 
   if (!title || !artist || lines.length === 0) {
     return {
@@ -1457,23 +1785,26 @@ export async function trySyncPlainLyricsWithGemini(input: {
     durationSeconds,
     requireAudio,
     trackId: trackId ?? null,
+    videoId: videoId ?? null,
     hasAudioUrl: Boolean(input.audioUrl?.trim()),
+    hasStreamUrl: Boolean(streamUrl),
   })
 
   if (!input.force) {
-    // Cache por trackId aceita áudio OU duration-sync (nunca reprocessa)
     const cached = readCachedLines(
       artist,
       title,
       lines.length,
       durationSeconds,
-      false,
+      requireAudio,
       trackId,
+      videoId,
     )
     if (cached) {
       console.debug('[Azuri Lyrics]', 'gemini.sync', 'cache-hit', {
         lines: cached.length,
         trackId: trackId ?? null,
+        videoId: videoId ?? null,
       })
       return {
         ok: true,
@@ -1484,27 +1815,14 @@ export async function trySyncPlainLyricsWithGemini(input: {
     }
   }
 
-  // youtube-embed (só videoId, sem MP3/CDN direto): yt-dlp e /api/stream caem
-  // no anti-bot e só estourariam o orçamento de 15s → sync estruturado direto
-  if (input.videoId?.trim() && !isDirectHttpAudioUrl(input.audioUrl)) {
-    console.log(
-      `[AI-Sync] videoId ${input.videoId.trim()} sem áudio HTTP direto — pulando download, sync estruturado por duração (${durationSeconds ?? 'n/a'}s)`,
-    )
-    return trySyncPlainLyricsByDuration({
-      apiKey,
-      title,
-      artist,
-      lines,
-      durationSeconds,
-      trackId,
-    })
-  }
+  const resolvedAudioUrl =
+    resolveAudioFetchUrl(streamUrl ?? '') ||
+    resolveAudioFetchUrl(input.audioUrl ?? '')
 
-  // Sem exigir áudio e sem URL → sync rápido por duração
-  const resolvedAudioUrl = resolveAudioFetchUrl(input.audioUrl ?? '')
-  if (!requireAudio && !resolvedAudioUrl) {
+  // Sem exigir áudio e sem fonte → sync rápido por duração
+  if (!requireAudio && !resolvedAudioUrl && !videoId) {
     console.warn(
-      '[AI-Sync] audioUrl vazio — sync rápido por durationSeconds (sem stream)',
+      '[AI-Sync] sem stream/videoId — sync rápido por durationSeconds',
     )
     return trySyncPlainLyricsByDuration({
       apiKey,
@@ -1513,19 +1831,20 @@ export async function trySyncPlainLyricsWithGemini(input: {
       lines,
       durationSeconds,
       trackId,
+      videoId,
     })
   }
 
-  // Orçamento rígido 15s no download/preparo — depois cai no duration-sync
+  // Orçamento rígido: mono ultra-leve (ffmpeg) a partir de streamUrl/videoId
   const audio = await captureAudioWithBudget({
     audioUrl: input.audioUrl ?? '',
+    streamUrl,
     title,
     artist,
     trackId,
-    videoId: input.videoId,
-    // Só busca outro stream se o player não mandou áudio/vídeo resolvido
+    videoId,
     allowInternalStream:
-      requireAudio && !resolvedAudioUrl && !input.videoId?.trim(),
+      requireAudio && !resolvedAudioUrl && !videoId,
   })
 
   if (!audio) {
@@ -1541,11 +1860,12 @@ export async function trySyncPlainLyricsWithGemini(input: {
       lines,
       durationSeconds,
       trackId,
+      videoId,
     })
   }
 
   console.log(
-    `[AI-Sync] Áudio capturado (${audio.bytes} bytes, ${audio.mimeType}) — enviando ao Gemini…`,
+    `[AI-Sync] Áudio capturado (${audio.bytes} bytes, ${audio.mimeType}) — enviando ao Gemini (inlineData)…`,
   )
 
   const alignTimeoutMs = requireAudio
@@ -1593,6 +1913,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
         lines,
         durationSeconds,
         trackId,
+        videoId,
       })
     }
 
@@ -1614,6 +1935,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
         lines,
         durationSeconds,
         trackId,
+        videoId,
       })
     }
     const syncedLines = normalizeAiTimestamps(rebuilt, durationSeconds)
@@ -1626,6 +1948,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
       lines.length,
       true,
       trackId,
+      videoId,
     )
     console.debug('[Azuri Lyrics]', 'gemini.sync', 'hit', {
       lines: syncedLines.length,
@@ -1633,6 +1956,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
       durationSeconds,
       audioSynced: true,
       trackId: trackId ?? null,
+      videoId: videoId ?? null,
     })
 
     return {
@@ -1650,6 +1974,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
       lines,
       durationSeconds,
       trackId,
+      videoId,
     })
   }
 }
@@ -1662,8 +1987,10 @@ async function trySyncPlainLyricsByDuration(input: {
   lines: string[]
   durationSeconds: number | null
   trackId?: string
+  videoId?: string
 }): Promise<GeminiSyncResult> {
-  const { apiKey, title, artist, lines, durationSeconds, trackId } = input
+  const { apiKey, title, artist, lines, durationSeconds, trackId, videoId } =
+    input
   if (!durationSeconds || durationSeconds <= 0) {
     return proportionalSyncResult(
       lines,
@@ -1678,6 +2005,7 @@ async function trySyncPlainLyricsByDuration(input: {
     lines: lines.length,
     durationSeconds,
     trackId: trackId ?? null,
+    videoId: videoId ?? null,
   })
 
   try {
@@ -1750,7 +2078,6 @@ async function trySyncPlainLyricsByDuration(input: {
     }
     const syncedLines = normalizeAiTimestamps(rebuilt, durationSeconds)
 
-    // Cache por trackId mesmo sem áudio — evita reprocessar
     writeCachedLines(
       artist,
       title,
@@ -1759,11 +2086,13 @@ async function trySyncPlainLyricsByDuration(input: {
       lines.length,
       false,
       trackId,
+      videoId,
     )
     console.debug('[Azuri Lyrics]', 'gemini.duration-sync', 'hit', {
       lines: syncedLines.length,
       last: syncedLines.at(-1)?.time,
       trackId: trackId ?? null,
+      videoId: videoId ?? null,
     })
 
     return {
@@ -1999,25 +2328,37 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
     const body = (req.body ?? {}) as Record<string, unknown>
     const title = typeof body.title === 'string' ? body.title.trim() : ''
     const artist = typeof body.artist === 'string' ? body.artist.trim() : ''
-    const audioUrl = typeof body.audioUrl === 'string' ? body.audioUrl.trim() : ''
+    const audioUrl =
+      typeof body.audioUrl === 'string' ? body.audioUrl.trim() : ''
+    const streamUrl =
+      typeof body.streamUrl === 'string' ? body.streamUrl.trim() : ''
     const videoId =
       typeof body.videoId === 'string' ? body.videoId.trim() : undefined
     const trackId =
       typeof body.trackId === 'string' ? body.trackId.trim() : undefined
-    const lines = Array.isArray(body.lines)
+    const plainLyrics =
+      typeof body.plainLyrics === 'string' ? body.plainLyrics : ''
+    const linesFromArray = Array.isArray(body.lines)
       ? (body.lines as unknown[])
           .map((line) => (typeof line === 'string' ? line.trim() : ''))
           .filter(Boolean)
       : []
+    const linesFromPlain = plainLyrics
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const lines = linesFromArray.length > 0 ? linesFromArray : linesFromPlain
     const durationSeconds = parseDuration(body)
     const force = body.force === true
 
     console.log('[Azuri Server Lyrics] ai-sync.request', {
       title,
       lines: lines?.length,
+      hasStreamUrl: Boolean(streamUrl),
+      videoId: videoId ?? null,
     })
     console.log(
-      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'}, audioUrl=${audioUrl ? 'yes' : 'no'}, videoId=${videoId ?? 'n/a'})…`,
+      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'}, hasStream=${Boolean(streamUrl || audioUrl)}, videoId=${videoId ?? 'n/a'})…`,
     )
 
     const outcome = await trySyncPlainLyricsWithGemini({
@@ -2026,10 +2367,11 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
       lines,
       durationSeconds,
       audioUrl,
+      streamUrl: streamUrl || undefined,
       videoId,
       trackId,
       force,
-      // Tenta áudio real (≤15s); fallback Gemini duration-sync; cache por trackId
+      // Áudio-ancorado: mono ffmpeg + Gemini; cache por trackId/videoId
       requireAudio: true,
     })
 

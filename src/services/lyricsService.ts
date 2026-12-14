@@ -1958,6 +1958,7 @@ async function fetchFromGeniusProvider(
   artist: string,
   durationSec: number | undefined,
   _signal?: AbortSignal,
+  videoId?: string | null,
 ): Promise<BackendLyricsPayload | null> {
   try {
     const params = new URLSearchParams({
@@ -1971,6 +1972,7 @@ async function fetchFromGeniusProvider(
       params.set('durationSeconds', rounded)
       params.set('duration', rounded)
     }
+    if (videoId?.trim()) params.set('videoId', videoId.trim())
 
     const url = `${LYRICS_API}?${params.toString()}`
     lyricsDebug('backend.genius', 'start', {
@@ -2021,6 +2023,8 @@ export async function fetchLyrics(input: {
   trackKey?: string
   /** Ignora sessão + localStorage e força nova cascata de rede. */
   forceRefresh?: boolean
+  /** videoId YouTube da faixa atual — fallback de legendas VTT no backend. */
+  videoId?: string | null
 }): Promise<LyricsResult | null> {
   clearLegacyLyricsCache(input.trackId)
 
@@ -2167,6 +2171,8 @@ export async function fetchLyrics(input: {
         cleanTitle,
         cleanArtist,
         stableDurationSec,
+        undefined,
+        input.videoId,
       ),
     ])
 
@@ -2458,8 +2464,12 @@ export async function syncLyricsWithGemini(
           artist,
           trackId: track.id,
           lines,
+          plainLyrics: lines.join('\n'),
           // Stream/vídeo já carregados no player → mesmo áudio da reprodução
           audioUrl: audioUrl || undefined,
+          streamUrl:
+            track.streamUrl?.trim() ||
+            (/^https?:\/\//i.test(audioUrl) ? audioUrl : undefined),
           videoId,
           force,
           durationSeconds: durationSec,

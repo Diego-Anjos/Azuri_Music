@@ -6,7 +6,10 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  mkdirSync,
   readdirSync,
+  readFileSync,
+  rmSync,
   statSync,
   unlinkSync,
 } from 'node:fs'
@@ -93,6 +96,7 @@ import {
   lyricsMatchConfidence,
   MIN_LYRICS_CONFIDENCE,
   normalizeStrictTitle,
+  rankLyricsCandidate,
   STRICT_LRC_DURATION_TOLERANCE,
   tokenSimilarity,
   type LyricsSearchVariant,
@@ -7892,17 +7896,15 @@ function scoreLrclibHit(
 ): number {
   const hitTitle = hit.trackName || hit.name || ''
   const hitArtist = hit.artistName || ''
-  const confidence = lyricsMatchConfidence({
+  return rankLyricsCandidate({
     expectedTitle: variant.title,
     expectedArtist: expectedArtist || variant.artist,
     candidateTitle: hitTitle,
     candidateArtist: hitArtist,
     trackDurationSec: durationSec,
     candidateDurationSec: hit.duration,
+    hasSynced: Boolean(hit.syncedLyrics?.trim()),
   })
-  if (confidence < MIN_LYRICS_CONFIDENCE) return -1
-  // Pequeno bônus por LRC nativo (não passa do teto 100 no gate)
-  return confidence + (hit.syncedLyrics?.trim() ? 1 : 0)
 }
 
 function enrichLrclibResult(
@@ -7967,8 +7969,8 @@ function lrclibHitToResult(
 }
 
 /**
- * Prioriza LRC real com |duration − target| ≤ 4s (menor diff).
- * Sem synced estrito → plain para AI-Sync (não aceita LRC com duração errada).
+ * Prioriza LRC real com |duration − target| ≤ 3s e score máximo
+ * (título+artista exatos). Sem synced estrito → plain para AI-Sync.
  */
 function pickBestLrclibSearchHit(
   results: LrclibHit[],
@@ -7981,26 +7983,29 @@ function pickBestLrclibSearchHit(
 
   type Ranked = {
     hit: LrclibHit
-    confidence: number
+    score: number
     durDiff: number
     hasSynced: boolean
+    exactTitle: boolean
   }
   const ranked: Ranked[] = []
+  const expectedNorm = normalizeStrictTitle(expectedTitle)
 
   for (const hit of results) {
     const hitTitle = hit.trackName || hit.name || ''
     const hitArtist = hit.artistName || ''
     if (!hitTitle || !hitArtist) continue
 
-    const confidence = lyricsMatchConfidence({
+    const score = rankLyricsCandidate({
       expectedTitle,
       expectedArtist,
       candidateTitle: hitTitle,
       candidateArtist: hitArtist,
       trackDurationSec: targetDuration,
       candidateDurationSec: hit.duration,
+      hasSynced: Boolean(hit.syncedLyrics?.trim()),
     })
-    if (confidence < MIN_LYRICS_CONFIDENCE) continue
+    if (score < 0) continue
 
     const hasSynced = Boolean(hit.syncedLyrics?.trim())
     const durDiff =
@@ -8011,10 +8016,21 @@ function pickBestLrclibSearchHit(
         ? Math.abs(hit.duration - targetDuration)
         : Number.POSITIVE_INFINITY
 
-    ranked.push({ hit, confidence, durDiff, hasSynced })
+    ranked.push({
+      hit,
+      score,
+      durDiff,
+      hasSynced,
+      exactTitle: normalizeStrictTitle(hitTitle) === expectedNorm,
+    })
   }
 
   if (ranked.length === 0) return null
+
+  const byRank = (a: Ranked, b: Ranked) =>
+    b.score - a.score ||
+    Number(b.exactTitle) - Number(a.exactTitle) ||
+    a.durDiff - b.durDiff
 
   const strictSynced = ranked
     .filter(
@@ -8024,16 +8040,13 @@ function pickBestLrclibSearchHit(
           targetDuration <= 0 ||
           row.durDiff <= STRICT_LRC_DURATION_TOLERANCE),
     )
-    .sort(
-      (a, b) =>
-        a.durDiff - b.durDiff || b.confidence - a.confidence,
-    )
+    .sort(byRank)
   if (strictSynced[0]) return strictSynced[0].hit
 
-  // Sem LRC cravado na duração → plain (AI-Sync), nunca LRC desalinhado
+  // Sem LRC cravado na duração → plain (AI-Sync); rejeita LRC com Δ>3s
   const plain = ranked
     .filter((row) => !row.hasSynced && Boolean(row.hit.plainLyrics?.trim()))
-    .sort((a, b) => b.confidence - a.confidence || a.durDiff - b.durDiff)
+    .sort(byRank)
   if (plain[0]) return plain[0].hit
 
   return null
@@ -8696,12 +8709,244 @@ async function fetchFromSoundCloudDescription(
   return null
 }
 
+/** Converte cue WEBVTT → segundos. */
+function parseVttTimestamp(raw: string): number | null {
+  const trimmed = raw.trim()
+  const match =
+    /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/.exec(trimmed)
+  if (!match) return null
+  const hours = Number(match[1] ?? 0)
+  const mins = Number(match[2])
+  const secs = Number(match[3])
+  const fracRaw = match[4] ?? '0'
+  const frac =
+    fracRaw.length === 1
+      ? Number(fracRaw) / 10
+      : fracRaw.length === 2
+        ? Number(fracRaw) / 100
+        : Number(fracRaw) / 1000
+  const time = hours * 3600 + mins * 60 + secs + frac
+  return Number.isFinite(time) ? time : null
+}
+
+/** Limpa tags VTT / HTML e une linhas do cue. */
+function cleanVttCueText(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Converte blocos VTT limpos em LRC sincronizado ([mm:ss.xx] texto).
+ */
+function vttToSyncedLyrics(vtt: string): {
+  syncedLyrics: string
+  plainLyrics: string
+} | null {
+  const lines = vtt.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
+  const cues: Array<{ time: number; text: string }> = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]?.trim() ?? ''
+    if (!line || line.toUpperCase().startsWith('WEBVTT') || line.startsWith('NOTE')) {
+      i += 1
+      continue
+    }
+    // Opcional: identificador de cue
+    let timingLine = line
+    if (!line.includes('-->') && i + 1 < lines.length) {
+      timingLine = lines[i + 1]?.trim() ?? ''
+      if (timingLine.includes('-->')) i += 1
+      else {
+        i += 1
+        continue
+      }
+    }
+    const arrow = timingLine.indexOf('-->')
+    if (arrow < 0) {
+      i += 1
+      continue
+    }
+    const startRaw = timingLine.slice(0, arrow).trim().split(/\s+/)[0] ?? ''
+    const start = parseVttTimestamp(startRaw)
+    i += 1
+    const textParts: string[] = []
+    while (i < lines.length && lines[i]?.trim()) {
+      textParts.push(lines[i] ?? '')
+      i += 1
+    }
+    const text = cleanVttCueText(textParts.join(' '))
+    if (start != null && text) {
+      // Evita duplicar cues auto-gerados quase iguais no mesmo segundo
+      const prev = cues[cues.length - 1]
+      if (!prev || prev.text !== text || Math.abs(prev.time - start) > 0.35) {
+        cues.push({ time: start, text })
+      }
+    }
+  }
+
+  if (cues.length < 3) return null
+
+  const syncedLyrics = cues
+    .map((cue) => {
+      const mins = Math.floor(cue.time / 60)
+      const secs = cue.time - mins * 60
+      const mm = String(mins).padStart(2, '0')
+      const ss = secs.toFixed(2).padStart(5, '0')
+      return `[${mm}:${ss}] ${cue.text}`
+    })
+    .join('\n')
+  const plainLyrics = cues.map((c) => c.text).join('\n')
+  return { syncedLyrics, plainLyrics }
+}
+
+const LYRICS_CACHE_DIR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'cache',
+)
+
+/**
+ * Fallback: legendas manuais/automáticas do YouTube via yt-dlp (VTT → LRC).
+ */
+async function fetchYoutubeTimedSubtitles(
+  videoId: string,
+): Promise<LyricsAggregateResult | null> {
+  const id = videoId.trim()
+  if (!/^[\w-]{6,20}$/.test(id)) return null
+  if (isYoutubeBotBlocked()) {
+    serverLyricsLog('youtube.subs', 'skip-bot-lock')
+    return null
+  }
+
+  const workDir = join(
+    LYRICS_CACHE_DIR,
+    `yt-subs-${id}-${Date.now().toString(36)}`,
+  )
+  try {
+    if (!existsSync(LYRICS_CACHE_DIR)) {
+      mkdirSync(LYRICS_CACHE_DIR, { recursive: true })
+    }
+    mkdirSync(workDir, { recursive: true })
+  } catch (error) {
+    console.warn('[lyrics] Falha ao criar pasta de legendas:', error)
+    return null
+  }
+
+  const videoUrl = `https://www.youtube.com/watch?v=${id}`
+  serverLyricsLog('youtube.subs', 'start', { videoId: id })
+
+  try {
+    await new Promise<void>((resolvePromise, reject) => {
+      const args = [
+        '-m',
+        'yt_dlp',
+        '--skip-download',
+        '--write-subs',
+        '--write-auto-subs',
+        '--sub-format',
+        'vtt',
+        '--sub-langs',
+        'en.*,pt.*,es.*,ja.*,ko.*,*orig*,en,pt,pt-BR',
+        '--no-playlist',
+        '--no-warnings',
+        '-o',
+        join(workDir, '%(id)s.%(ext)s'),
+        '--extractor-args',
+        'youtube:player_client=android,web_safari,web',
+        ...ytDlpCookieArgs(),
+        ...ytDlpIsolationArgs(),
+        videoUrl,
+      ]
+      const child = spawn('python', args, ytDlpSpawnOptions())
+      let stderr = ''
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        reject(new Error('yt-dlp subs timeout'))
+      }, 25_000)
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8')
+      })
+      child.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (isYoutubeBotBlockMessage(stderr)) {
+          markYoutubeBotBlocked('lyrics yt-dlp subs')
+          reject(new YoutubeBotBlockError(stderr))
+          return
+        }
+        if (code !== 0 && code != null) {
+          reject(
+            new Error(
+              `yt-dlp subs falhou (code=${code}): ${stderr.trim().slice(0, 200)}`,
+            ),
+          )
+          return
+        }
+        resolvePromise()
+      })
+    })
+
+    const files = readdirSync(workDir).filter((name) =>
+      name.toLowerCase().endsWith('.vtt'),
+    )
+    // Preferir legendas manuais (sem .auto.) sobre auto-geradas
+    files.sort((a, b) => {
+      const aAuto = /\.auto\./i.test(a) ? 1 : 0
+      const bAuto = /\.auto\./i.test(b) ? 1 : 0
+      return aAuto - bAuto
+    })
+
+    for (const file of files) {
+      const raw = readFileSync(join(workDir, file), 'utf8')
+      const converted = vttToSyncedLyrics(raw)
+      if (!converted) continue
+      serverLyricsLog('youtube.subs', 'hit', {
+        videoId: id,
+        file,
+        lines: converted.plainLyrics.split('\n').length,
+      })
+      return {
+        syncedLyrics: converted.syncedLyrics,
+        plainLyrics: converted.plainLyrics,
+        source: 'youtube-subs',
+        found: true,
+      }
+    }
+
+    serverLyricsLog('youtube.subs', 'miss', { videoId: id, files: files.length })
+    return null
+  } catch (error) {
+    serverLyricsLog(
+      'youtube.subs',
+      'error',
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true })
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 async function aggregateLyrics(
   title: string,
   artist: string,
   durationSec: number | null,
   provider: 'all' | 'lrclib' | 'genius' = 'all',
   cleanTitle?: string,
+  videoId?: string | null,
 ): Promise<LyricsAggregateResult | null> {
   const cached = getCachedLyrics(title, artist, durationSec)
   if (cached && provider === 'all') {
@@ -8846,6 +9091,16 @@ async function aggregateLyrics(
     return finish(ovh)
   }
   serverLyricsLog('lyrics.ovh', 'miss')
+
+  // —— 4) Legend as YouTube (VTT manual/auto) quando há videoId ——
+  const resolvedVideoId = videoId?.trim() || ''
+  if (resolvedVideoId) {
+    const ytSubs = await fetchYoutubeTimedSubtitles(resolvedVideoId)
+    if (ytSubs && hasEnoughLyricLines(ytSubs)) {
+      serverLyricsLog('youtube.subs', 'accepted', { videoId: resolvedVideoId })
+      return finish(ytSubs)
+    }
+  }
 
   // —— Gemini: recuperar letra conhecida + timestamps (durationSeconds) ——
   if (isGeminiConfigured()) {
@@ -9064,6 +9319,8 @@ app.get('/api/lyrics', async (req, res) => {
         : 'all'
     const provider =
       providerRaw === 'lrclib' || providerRaw === 'genius' ? providerRaw : 'all'
+    const videoIdParam =
+      typeof req.query.videoId === 'string' ? req.query.videoId.trim() : ''
 
     const resolvedCleanTitle =
       cleanTitleParam || cleanLyricsTitle(title) || title.trim()
@@ -9075,6 +9332,7 @@ app.get('/api/lyrics', async (req, res) => {
       artist: artist.trim(),
       provider,
       durationSeconds: duration,
+      videoId: videoIdParam || null,
       geminiConfigured: Boolean(geminiKey),
       geminiKey: maskApiKey(geminiKey),
       geminiEnv: {
@@ -9089,6 +9347,7 @@ app.get('/api/lyrics', async (req, res) => {
       duration,
       provider,
       resolvedCleanTitle,
+      videoIdParam || null,
     )
 
     if (!result || !hasEnoughLyricLines(result)) {
@@ -9107,10 +9366,11 @@ app.get('/api/lyrics', async (req, res) => {
     }
 
     const sourceLower = String(result.source || '').toLowerCase()
-    // Só LRC oficial do LRCLIB conta como nativo (Gemini reconstruct ainda precisa de AI-Sync)
+    // LRC oficial LRCLIB ou legendas VTT do YouTube — dispensam AI-Sync
     const hadNativeSynced =
       Boolean(result.syncedLyrics?.trim()) &&
-      sourceLower.includes('lrclib-synced')
+      (sourceLower.includes('lrclib-synced') ||
+        sourceLower.includes('youtube-subs'))
     let hasSynced = Boolean(result.syncedLyrics?.trim())
     const plain = result.plainLyrics?.trim() || ''
 

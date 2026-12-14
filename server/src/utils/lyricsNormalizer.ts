@@ -169,8 +169,11 @@ export function durationClose(
   return Math.abs(candidateSec - targetSec) <= tolerance
 }
 
-/** Tolerância estrita para aceitar LRC real do LRCLIB search (≤4s). */
-export const STRICT_LRC_DURATION_TOLERANCE = 4
+/** Tolerância estrita para aceitar LRC real do LRCLIB search (≤3s). */
+export const STRICT_LRC_DURATION_TOLERANCE = 3
+
+/** Diff de duração acima disso penaliza fortemente o ranking. */
+export const LYRICS_DURATION_PENALTY_THRESHOLD_SEC = 3
 
 /**
  * Duration Gatekeeper para letras:
@@ -415,7 +418,8 @@ export function isStrictTrackMatch(
 
 /**
  * Pontuação de confiança 0–100 para um candidato de letra.
- * Artista/duração/título inválidos → 0. Exibir só se >= MIN_LYRICS_CONFIDENCE.
+ * Peso máximo: título exato + artista principal.
+ * Penaliza |Δduração| > 3s. Exibir só se >= MIN_LYRICS_CONFIDENCE.
  */
 export function lyricsMatchConfidence(options: {
   expectedTitle: string
@@ -450,12 +454,18 @@ export function lyricsMatchConfidence(options: {
   const candidate = normalizeStrictTitle(candidateTitle)
   if (!expected || !candidate) return 0
 
-  const titleSim =
-    expected === candidate ? 1 : tokenSimilarity(expected, candidate)
+  const exactTitle = expected === candidate
+  const titleSim = exactTitle ? 1 : tokenSimilarity(expected, candidate)
   if (titleSim < 0.9) return 0
 
-  let score = Math.round(titleSim * 50)
-  score += 40 // artist gate já passou
+  // Base: similaridade de título + artista principal confirmado
+  let score = Math.round(titleSim * 40)
+  score += 35
+
+  // Peso máximo: correspondência exata título + artista principal
+  if (exactTitle) {
+    score += 20
+  }
 
   if (
     trackDurationSec != null &&
@@ -464,15 +474,53 @@ export function lyricsMatchConfidence(options: {
     candidateDurationSec > 0
   ) {
     const diff = Math.abs(trackDurationSec - candidateDurationSec)
-    if (diff <= 5) score += 10
-    else if (diff <= 12) score += 7
-    else score += 4
+    if (diff === 0) score += 15
+    else if (diff <= LYRICS_DURATION_PENALTY_THRESHOLD_SEC) score += 12
+    else {
+      // Penalidade crescente acima de 3s (não só deixa de dar bônus)
+      score -= Math.min(45, Math.round((diff - LYRICS_DURATION_PENALTY_THRESHOLD_SEC) * 7))
+    }
   } else {
-    // Sem duração: não pune, mas não dá o bônus cheio
     score += 5
   }
 
   return Math.max(0, Math.min(100, score))
+}
+
+/**
+ * Ranking completo de candidato (confiança + bônus LRC − penalidade de duração).
+ * Usado para ordenar hits do LRCLIB / search aberta.
+ */
+export function rankLyricsCandidate(options: {
+  expectedTitle: string
+  expectedArtist: string
+  candidateTitle: string
+  candidateArtist: string
+  trackDurationSec?: number | null
+  candidateDurationSec?: number | null
+  hasSynced?: boolean
+}): number {
+  const confidence = lyricsMatchConfidence(options)
+  if (confidence < MIN_LYRICS_CONFIDENCE) return -1
+
+  let score = confidence
+  if (options.hasSynced) score += 3
+
+  const track = options.trackDurationSec
+  const cand = options.candidateDurationSec
+  if (
+    track != null &&
+    track > 0 &&
+    cand != null &&
+    cand > 0
+  ) {
+    const diff = Math.abs(cand - track)
+    if (diff > LYRICS_DURATION_PENALTY_THRESHOLD_SEC) {
+      score -= (diff - LYRICS_DURATION_PENALTY_THRESHOLD_SEC) * 6
+    }
+  }
+
+  return score
 }
 
 /**

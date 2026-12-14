@@ -912,6 +912,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
           durationMs: targetDurationMs,
           trackKey: targetTrackKey,
           forceRefresh,
+          videoId: usePlayerStore.getState().youtubeVideoId,
         })
 
         if (
@@ -1575,6 +1576,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
       durationMs,
       trackKey: trackKey ?? undefined,
       forceRefresh: true,
+      videoId: usePlayerStore.getState().youtubeVideoId,
     })
 
     if (direct && direct.lines.length > 0) {
