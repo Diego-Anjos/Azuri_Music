@@ -3,6 +3,7 @@
  * Isolamento por user_id; UI continua otimista via libraryStorage.
  */
 import {
+  APPWRITE_AVATARS_BUCKET_ID,
   APPWRITE_DATABASE_ID,
   APPWRITE_MEDIA_BUCKET_ID,
   ID,
@@ -47,7 +48,8 @@ export const PLAYLISTS_REMOTE_LIMIT = 100
 const REMOTE_LIMITS = {
   name: 200,
   description: 1000,
-  cover_url: 4000,
+  /** Limite real do atributo `cover_url` na tabela Appwrite. */
+  cover_url: 1024,
   title: 200,
   artist: 200,
   album: 200,
@@ -100,6 +102,22 @@ function clampField(value: string | undefined | null, max: number): string {
   const trimmed = value?.trim() ?? ''
   if (trimmed.length <= max) return trimmed
   return trimmed.slice(0, max)
+}
+
+/**
+ * Normaliza `cover_url` para a tabela playlists:
+ * - nunca envia Base64 / Data URI (`data:…`)
+ * - nunca envia valores > 1024 chars (envia "" em vez de truncar)
+ * - sem capa → ""
+ */
+export function sanitizePlaylistCoverUrlForRemote(
+  value: string | null | undefined,
+): string {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  if (raw.startsWith('data:')) return ''
+  if (raw.length > REMOTE_LIMITS.cover_url) return ''
+  return raw
 }
 
 function isAuthenticatedUser(userId?: string | null): boolean {
@@ -348,7 +366,7 @@ async function createPlaylistRemote(
       user_id: userId,
       name: clampField(playlist.name, REMOTE_LIMITS.name),
       description: clampField(playlist.description, REMOTE_LIMITS.description),
-      cover_url: clampField(playlist.coverUrl, REMOTE_LIMITS.cover_url),
+      cover_url: sanitizePlaylistCoverUrlForRemote(playlist.coverUrl),
     },
     permissions,
   })
@@ -399,14 +417,18 @@ async function updatePlaylistCoverRemote(
     tableId: PLAYLISTS_TABLE_ID,
     rowId: playlistId,
     data: {
-      cover_url: clampField(coverUrl, REMOTE_LIMITS.cover_url),
+      cover_url: sanitizePlaylistCoverUrlForRemote(coverUrl),
     },
     permissions: ownerPermissions(userId),
   })
 }
 
 function mediaBucketId(): string {
-  return APPWRITE_MEDIA_BUCKET_ID || '6b09a94a0025a34cf773'
+  return (
+    APPWRITE_AVATARS_BUCKET_ID ||
+    APPWRITE_MEDIA_BUCKET_ID ||
+    '6b09a94a0025a34cf773'
+  )
 }
 
 function mediaFilePermissions(userId: string): string[] {
@@ -475,10 +497,17 @@ export function validatePlaylistCoverFile(file: File): string | null {
   return null
 }
 
-async function uploadCoverFileToBucket(
+/**
+ * Upload de capa para o bucket de avatares/mídia.
+ * Sempre devolve URL HTTP via String(getFileView(...)) — nunca Data URI.
+ */
+export async function uploadPlaylistCoverToBucket(
   file: File,
   userId: string,
 ): Promise<{ url: string; fileId: string }> {
+  const validationError = validatePlaylistCoverFile(file)
+  if (validationError) throw new Error(validationError)
+
   const ext = fileExtension(file, 'jpg')
   const named = new File(
     [file],
@@ -486,21 +515,21 @@ async function uploadCoverFileToBucket(
     { type: file.type || 'image/jpeg' },
   )
 
+  const bucketId = mediaBucketId()
   const uploaded = await storage.createFile({
-    bucketId: mediaBucketId(),
+    bucketId,
     fileId: ID.unique(),
     file: named,
     permissions: mediaFilePermissions(userId),
   })
 
-  const url = storage
-    .getFileView({
-      bucketId: mediaBucketId(),
-      fileId: uploaded.$id,
-    })
-    .toString()
+  const fileUrl = storage.getFileView({
+    bucketId,
+    fileId: uploaded.$id,
+  })
+  const url = String(fileUrl)
 
-  if (!/^https?:\/\//i.test(url)) {
+  if (!/^https?:\/\//i.test(url) || url.length > REMOTE_LIMITS.cover_url) {
     throw new Error('Não foi possível gerar o link da capa enviada.')
   }
 
@@ -565,7 +594,7 @@ export async function uploadPlaylistCover(
     }
   }
 
-  const uploaded = await uploadCoverFileToBucket(file, userId)
+  const uploaded = await uploadPlaylistCoverToBucket(file, userId)
 
   setPlaylistCoverLocal(remoteId, uploaded.url, userId)
 
@@ -817,7 +846,7 @@ export async function persistPlaylistUpdate(
         )
       }
       if (typeof patch.coverUrl === 'string') {
-        data.cover_url = clampField(patch.coverUrl, REMOTE_LIMITS.cover_url)
+        data.cover_url = sanitizePlaylistCoverUrlForRemote(patch.coverUrl)
       }
       if (Object.keys(data).length === 0) return
 
@@ -884,12 +913,9 @@ export async function persistPlaylistTrackAdd(
   await enqueuePersist(`track-add:${playlistId}:${track.id}`, () =>
     withRemoteAuthGuard('track-add', async () => {
       await createPlaylistTrackRemote(userId, playlistId, track, position)
-      if (playlistCoverUrl?.trim()) {
-        await updatePlaylistCoverRemote(
-          userId,
-          playlistId,
-          playlistCoverUrl.trim(),
-        )
+      const remoteCover = sanitizePlaylistCoverUrlForRemote(playlistCoverUrl)
+      if (remoteCover) {
+        await updatePlaylistCoverRemote(userId, playlistId, remoteCover)
       }
     }),
   )

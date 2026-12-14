@@ -14,9 +14,11 @@ import {
   getPlaylistById,
   type UserPlaylist,
 } from '../services/libraryStorage'
+import { resolveListeningUserId } from '../services/listeningHistory'
 import {
   PLAYLIST_COVER_ACCEPT,
   uploadPlaylistCover,
+  uploadPlaylistCoverToBucket,
   validatePlaylistCoverFile,
 } from '../services/playlistsService'
 import { showToast } from './AzuriToast'
@@ -172,18 +174,6 @@ export function CreatePlaylistModal({
     applyCustomFile(file)
   }
 
-  async function readFileAsDataUrl(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => {
-        if (typeof reader.result === 'string') resolve(reader.result)
-        else reject(new Error('Não foi possível ler a imagem.'))
-      }
-      reader.onerror = () => reject(new Error('Não foi possível ler a imagem.'))
-      reader.readAsDataURL(file)
-    })
-  }
-
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
     if (busy) return
@@ -198,38 +188,51 @@ export function CreatePlaylistModal({
 
     setSubmitting(true)
     try {
+      // Temas SVG são Data URIs — ok no localStorage, nunca na coluna remota
+      // (sanitizePlaylistCoverUrlForRemote envia ""). Imagem local autenticada:
+      // upload ao bucket primeiro, depois grava a URL HTTP.
       let coverForCreate = previewCoverUrl
-      if (customCoverFile && isAuthenticated) {
-        // Capa definitiva vem do Storage após o create.
-        coverForCreate =
-          selectedTheme.coverUrl || DEFAULT_PLAYLIST_COVER_URL
-      } else if (customCoverFile) {
-        coverForCreate =
-          customCoverUrl?.startsWith('data:')
-            ? customCoverUrl
-            : await readFileAsDataUrl(customCoverFile)
-      }
-
-      const created = createPlaylist(trimmed, {
-        coverUrl: coverForCreate,
-      })
 
       if (customCoverFile && isAuthenticated) {
+        const userId = resolveListeningUserId()
+        if (!userId) {
+          showToast({
+            title: 'Faça login para enviar uma capa personalizada',
+            variant: 'error',
+          })
+          return
+        }
+
         setUploading(true)
         try {
-          await uploadPlaylistCover(created.id, customCoverFile)
+          const uploaded = await uploadPlaylistCoverToBucket(
+            customCoverFile,
+            userId,
+          )
+          coverForCreate = uploaded.url
         } catch (error) {
           showToast({
             title:
               error instanceof Error
                 ? error.message
-                : 'Playlist criada, mas a capa não foi enviada',
+                : 'Não foi possível enviar a capa',
             variant: 'error',
           })
+          return
         } finally {
           setUploading(false)
         }
+      } else if (customCoverFile) {
+        // Visitante: preview local apenas (Data URI não vai para o Appwrite).
+        coverForCreate =
+          customCoverUrl && customCoverUrl.startsWith('data:')
+            ? customCoverUrl
+            : previewCoverUrl || DEFAULT_PLAYLIST_COVER_URL
       }
+
+      const created = createPlaylist(trimmed, {
+        coverUrl: coverForCreate,
+      })
 
       const finalPlaylist = getPlaylistById(created.id) ?? created
       onCreated?.(finalPlaylist)
