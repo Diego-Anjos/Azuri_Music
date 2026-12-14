@@ -86,6 +86,7 @@ import {
   buildSearchVariants,
   cleanLyricsArtist,
   cleanLyricsTitle,
+  extractCjkBracketTitleParts,
   computeSuggestedLyricOffset,
   durationClose,
   isArtistMatch,
@@ -8805,14 +8806,9 @@ function vttToSyncedLyrics(vtt: string): {
   return { syncedLyrics, plainLyrics }
 }
 
-const LYRICS_CACHE_DIR = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  '..',
-  'cache',
-)
-
 /**
- * Fallback: legendas manuais/automáticas do YouTube via yt-dlp (VTT → LRC).
+ * Fallback nativo: legendas manuais/automáticas do YouTube via yt-dlp (VTT → LRC).
+ * Roda em /tmp e apaga os .vtt após converter — antes de lyrics.ovh.
  */
 async function fetchYoutubeTimedSubtitles(
   videoId: string,
@@ -8825,13 +8821,10 @@ async function fetchYoutubeTimedSubtitles(
   }
 
   const workDir = join(
-    LYRICS_CACHE_DIR,
+    YT_DLP_TMP_DIR,
     `yt-subs-${id}-${Date.now().toString(36)}`,
   )
   try {
-    if (!existsSync(LYRICS_CACHE_DIR)) {
-      mkdirSync(LYRICS_CACHE_DIR, { recursive: true })
-    }
     mkdirSync(workDir, { recursive: true })
   } catch (error) {
     console.warn('[lyrics] Falha ao criar pasta de legendas:', error)
@@ -8858,7 +8851,7 @@ async function fetchYoutubeTimedSubtitles(
         '-o',
         join(workDir, '%(id)s.%(ext)s'),
         '--extractor-args',
-        'youtube:player_client=android,web_safari,web',
+        'youtube:player_client=android,ios',
         ...ytDlpCookieArgs(),
         ...ytDlpIsolationArgs(),
         videoUrl,
@@ -9010,17 +9003,41 @@ async function aggregateLyrics(
   const hasPlainLrclibTitle =
     Boolean(plainLrclibTitle) &&
     plainLrclibTitle.toLowerCase() !== lrclibTitle.toLowerCase()
-  const fuzzyVariants =
-    hasPlainLrclibTitle && expectedArtist
-      ? [
-          ...variants,
-          {
-            title: plainLrclibTitle,
-            artist: expectedArtist,
-            query: `${expectedArtist} ${plainLrclibTitle}`,
-          },
-        ]
-      : variants
+
+  // Variações CJK/colchetes: Psycho「最高」 → Psycho + 最高 (artista principal)
+  const cjkTitleParts = extractCjkBracketTitleParts(title.trim()).filter(
+    (part) =>
+      part.toLowerCase() !== lrclibTitle.toLowerCase() &&
+      part.toLowerCase() !== plainLrclibTitle.toLowerCase(),
+  )
+
+  const fuzzyVariants = (() => {
+    const extra: LyricsSearchVariant[] = []
+    if (hasPlainLrclibTitle && expectedArtist) {
+      extra.push({
+        title: plainLrclibTitle,
+        artist: expectedArtist,
+        query: `${expectedArtist} ${plainLrclibTitle}`,
+      })
+    }
+    for (const part of cjkTitleParts) {
+      if (!expectedArtist) break
+      extra.push({
+        title: part,
+        artist: expectedArtist,
+        query: `${expectedArtist} ${part}`,
+      })
+      const cleaned = cleanLyricsTitle(part)
+      if (cleaned && cleaned.toLowerCase() !== part.toLowerCase()) {
+        extra.push({
+          title: cleaned,
+          artist: expectedArtist,
+          query: `${expectedArtist} ${cleaned}`,
+        })
+      }
+    }
+    return extra.length > 0 ? [...variants, ...extra] : variants
+  })()
 
   // —— 1) LRCLIB primeiro (exact → fuzzy → busca aberta): timestamps reais ——
   const syncedLrclib = await (async () => {
@@ -9036,6 +9053,13 @@ async function aggregateLyrics(
           await fetchLrclibExact(plainLrclibTitle, expectedArtist, durationSec),
         )
         if (plainExact) return plainExact
+      }
+      for (const part of cjkTitleParts) {
+        const cjkExact = acceptLrclib(
+          'lrclib.exact-cjk',
+          await fetchLrclibExact(part, expectedArtist, durationSec),
+        )
+        if (cjkExact) return cjkExact
       }
     }
     const fuzzy = acceptLrclib(
@@ -9065,7 +9089,17 @@ async function aggregateLyrics(
   })()
   if (syncedLrclib) return finish(syncedLrclib)
 
-  // —— 2) Sem synced: texto do LRCLIB / Genius (provider=genius prioriza Genius) ——
+  // —— 2) Sem LRC sincronizado do LRCLIB + videoId → legendas VTT (antes de lyrics.ovh) ——
+  const resolvedVideoId = videoId?.trim() || ''
+  if (resolvedVideoId) {
+    const ytSubs = await fetchYoutubeTimedSubtitles(resolvedVideoId)
+    if (ytSubs && hasEnoughLyricLines(ytSubs)) {
+      serverLyricsLog('youtube.subs', 'accepted', { videoId: resolvedVideoId })
+      return finish(ytSubs)
+    }
+  }
+
+  // —— 3) Sem synced: texto do LRCLIB / Genius (provider=genius prioriza Genius) ——
   const lrclibPlain = lrclibFallback.plain
   if (lrclibPlain && !preferGenius) return finish(lrclibPlain)
 
@@ -9084,23 +9118,13 @@ async function aggregateLyrics(
 
   if (lrclibPlain) return finish(lrclibPlain)
 
-  // —— 3) lyrics.ovh: só quando o LRCLIB não trouxe letra sincronizada ——
+  // —— 4) lyrics.ovh: só após LRCLIB sem synced e VTT YouTube ——
   const ovh = await fetchFromLyricsOvh(variants, expectedArtist)
   if (ovh) {
     serverLyricsLog('lyrics.ovh', 'hit')
     return finish(ovh)
   }
   serverLyricsLog('lyrics.ovh', 'miss')
-
-  // —— 4) Legend as YouTube (VTT manual/auto) quando há videoId ——
-  const resolvedVideoId = videoId?.trim() || ''
-  if (resolvedVideoId) {
-    const ytSubs = await fetchYoutubeTimedSubtitles(resolvedVideoId)
-    if (ytSubs && hasEnoughLyricLines(ytSubs)) {
-      serverLyricsLog('youtube.subs', 'accepted', { videoId: resolvedVideoId })
-      return finish(ytSubs)
-    }
-  }
 
   // —— Gemini: recuperar letra conhecida + timestamps (durationSeconds) ——
   if (isGeminiConfigured()) {

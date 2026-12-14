@@ -69,7 +69,55 @@ function variantKey(title: string, artist: string): string {
 }
 
 /**
+ * Partes de título a partir de colchetes CJK / latinos.
+ * Ex.: "Psycho「最高」" → ["Psycho「最高」", "Psycho", "最高"]
+ */
+export function extractCjkBracketTitleParts(rawTitle: string): string[] {
+  const raw = rawTitle.trim()
+  if (!raw) return []
+
+  const parts: string[] = []
+  const seen = new Set<string>()
+  const pushPart = (value: string) => {
+    const cleaned = value.replace(/\s{2,}/g, ' ').trim()
+    if (!cleaned) return
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    parts.push(cleaned)
+  }
+
+  pushPart(raw)
+
+  // Conteúdo dentro de 「」『』【】[] 
+  const bracketRe = /[「『【\[]([^」』】\]]+)[」』】\]]/g
+  let match: RegExpExecArray | null
+  while ((match = bracketRe.exec(raw)) !== null) {
+    pushPart(match[1] ?? '')
+  }
+
+  // Base sem colchetes CJK / quadrados (Psycho「最高」 → Psycho)
+  const withoutBrackets = raw
+    .replace(/[「『【][^」』】]*[」』】]/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[「」『』【】]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  pushPart(withoutBrackets)
+
+  // Só CJK (útil quando o LRCLIB indexa o nome japonês)
+  const cjkOnly = raw
+    .replace(/[^\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\s]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  if (cjkOnly && cjkOnly !== withoutBrackets) pushPart(cjkOnly)
+
+  return parts
+}
+
+/**
  * Gera pares de busca do mais específico ao mais amplo.
+ * Inclui variações CJK/colchetes e só o artista principal.
  * Nunca gera variantes titleOnly (artista vazio) — evita homônimos.
  */
 export function buildSearchVariants(
@@ -108,6 +156,13 @@ export function buildSearchVariants(
 
   push(titleFull, artistPrimary)
 
+  // Variações CJK/colchetes: "Psycho「最高」" → Psycho + 最高
+  for (const part of extractCjkBracketTitleParts(rawTitle)) {
+    push(part, artistPrimary)
+    const cleanedPart = cleanLyricsTitle(part)
+    if (cleanedPart) push(cleanedPart, artistPrimary)
+  }
+
   // Artista bruto limpo só de hashtags (pode ajudar Genius/SoundCloud)
   const artistLoose = rawArtist.replace(/#\w+/g, ' ').replace(/\s{2,}/g, ' ').trim()
   if (artistLoose && artistLoose.toLowerCase() !== artistPrimary.toLowerCase()) {
@@ -120,6 +175,9 @@ export function buildSearchVariants(
         push(originalTitle, loosePrimary)
       }
       push(titleFull, loosePrimary)
+      for (const part of extractCjkBracketTitleParts(rawTitle)) {
+        push(part, loosePrimary)
+      }
     }
   }
 

@@ -6,6 +6,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ffmpegStaticImport from 'ffmpeg-static'
@@ -57,12 +58,23 @@ const GEMINI_AUDIO_SYNC_TIMEOUT_MS = 35_000
 /** Orçamento rígido: download/preparo de áudio para análise. */
 const AUDIO_CAPTURE_TIMEOUT_MS = 15_000
 const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000
-/** gemini-2.0-flash foi descontinuado (404) — não reintroduzir. */
-const GEMINI_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const
-/** 503/429: espera antes da única retentativa no mesmo modelo. */
-const GEMINI_RETRY_DELAY_MS = 800
-/** yt-dlp: leve para AI-Sync, com fallback flexível (evita "format is not available"). */
-const AI_SYNC_YTDLP_FORMAT = 'bestaudio[abr<=64]/worstaudio/bestaudio/best'
+/**
+ * Cadeia de fallback Gemini.
+ * gemini-2.0-flash / gemini-2.5-flash-lite → 404 NOT_FOUND — não reintroduzir.
+ */
+const GEMINI_MODEL_CHAIN = [
+  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-pro',
+] as const
+/** 503/429: espera antes da única retentativa no mesmo modelo, depois próximo. */
+const GEMINI_RETRY_DELAY_MS = 600
+/** yt-dlp: áudio leve para Gemini (mono 16kHz/32k via ffmpeg). */
+const AI_SYNC_YTDLP_FORMAT = 'ba[abr<=64]/ba'
+/** Clientes YouTube resilientes (anti-bot / 404 de web). */
+const AI_SYNC_YT_EXTRACTOR_ARGS = 'youtube:player_client=android,ios'
+/** Temp do SO — nunca grava .mp3/.part dentro do projeto. */
+const AI_SYNC_TMP_DIR = tmpdir()
 
 function serverPort() {
   return Number(process.env.PORT) || 3001
@@ -105,18 +117,18 @@ const audioBufferCache = new Map<
 >()
 
 function cacheKey(artist: string, title: string): string {
-  // v7 — invalida syncs antigos de letras erradas / match frouxo
-  return `v7::${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}`
+  // v8 — invalida syncs antigos / proportional-fallback / flash-lite 404
+  return `v8::${artist.trim().toLowerCase()}::${title.trim().toLowerCase()}`
 }
 
 /** Cache permanente por trackId — nunca reprocessa a mesma faixa. */
 function trackIdCacheKey(trackId: string): string {
-  return `v7::track::${trackId.trim()}`
+  return `v8::track::${trackId.trim()}`
 }
 
 /** Cache por videoId YouTube (mesmo áudio da reprodução). */
 function videoIdCacheKey(videoId: string): string {
-  return `v7::video::${videoId.trim()}`
+  return `v8::video::${videoId.trim()}`
 }
 
 function readAudioBufferCache(trackId?: string): CapturedAudio | null {
@@ -433,13 +445,17 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
       '-g',
       '--no-playlist',
       '--no-warnings',
+      '--no-part',
+      '--paths',
+      `temp:${AI_SYNC_TMP_DIR}`,
       '--extractor-args',
-      'youtube:player_client=android,web_safari,web',
+      AI_SYNC_YT_EXTRACTOR_ARGS,
       ...ytDlpCookieArgs(),
       videoUrl,
     ]
 
     const child = spawn('python', args, {
+      cwd: AI_SYNC_TMP_DIR,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -474,10 +490,6 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
       )
     })
   })
-}
-
-function ensureCacheDir() {
-  if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true })
 }
 
 function safeUnlink(path: string) {
@@ -533,12 +545,16 @@ function runYtDlpPipedToMonoFile(
   sourceUrl: string,
   outPath: string,
   signal?: AbortSignal,
+  options?: { youtube?: boolean },
 ): Promise<void> {
   return new Promise((resolvePromise, reject) => {
     if (signal?.aborted) {
       reject(new Error('audio.extract aborted'))
       return
     }
+
+    const isYoutube =
+      options?.youtube === true || /youtube\.com|youtu\.be|ytsearch/i.test(sourceUrl)
 
     const ytdlp = spawn(
       'python',
@@ -551,12 +567,19 @@ function runYtDlpPipedToMonoFile(
         '-',
         '--no-playlist',
         '--no-warnings',
-        '--extractor-args',
-        'youtube:player_client=android,web_safari,web',
-        ...ytDlpCookieArgs(),
+        '--no-part',
+        '--paths',
+        `temp:${AI_SYNC_TMP_DIR}`,
+        ...(isYoutube
+          ? ['--extractor-args', AI_SYNC_YT_EXTRACTOR_ARGS, ...ytDlpCookieArgs()]
+          : []),
         sourceUrl,
       ],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+      {
+        cwd: AI_SYNC_TMP_DIR,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
     )
 
     const ff = spawn(
@@ -637,9 +660,9 @@ function runYtDlpPipedToMonoFile(
 }
 
 /**
- * Extrai MP3 mono ultra-leve (16 kHz / 32 kbps, ~400KB) para o Gemini.
- * Fonte: streamUrl HTTP direto ou página YouTube (yt-dlp → pipe → ffmpeg).
- * Sempre remove o arquivo temporário em `cache/` após a leitura.
+ * Extrai MP3 mono ultra-leve (16 kHz / 32 kbps) para o Gemini.
+ * Fonte: HTTP direto, página YouTube, ytsearch/scsearch (yt-dlp → ffmpeg).
+ * Sempre grava em /tmp (SO) e apaga o arquivo após a leitura.
  */
 async function extractUltraLightMonoMp3(options: {
   sourceUrl: string
@@ -649,10 +672,9 @@ async function extractUltraLightMonoMp3(options: {
 }): Promise<CapturedAudio | null> {
   const sourceUrl = options.sourceUrl.trim()
   if (!sourceUrl) return null
-  ensureCacheDir()
 
   const outPath = join(
-    CACHE_DIR,
+    AI_SYNC_TMP_DIR,
     `aisync-${options.cacheTag.replace(/[^\w.-]+/g, '_').slice(0, 48)}-${Date.now()}.mp3`,
   )
 
@@ -661,9 +683,15 @@ async function extractUltraLightMonoMp3(options: {
   )
 
   try {
-    const isYoutubePage = /youtube\.com|youtu\.be/i.test(sourceUrl)
-    if (isYoutubePage) {
-      await runYtDlpPipedToMonoFile(sourceUrl, outPath, options.signal)
+    const needsYtDlp =
+      /youtube\.com|youtu\.be|soundcloud\.com|ytsearch|scsearch/i.test(
+        sourceUrl,
+      ) || /^(yt|sc)search\d*:/i.test(sourceUrl)
+
+    if (needsYtDlp) {
+      await runYtDlpPipedToMonoFile(sourceUrl, outPath, options.signal, {
+        youtube: /youtube|ytsearch/i.test(sourceUrl),
+      })
     } else {
       await runFfmpegToMonoFile(
         [
@@ -710,9 +738,75 @@ async function extractUltraLightMonoMp3(options: {
       '[AI-Sync] Extração mono falhou:',
       error instanceof Error ? error.message : error,
     )
+    if (error instanceof YoutubeBotBlockError) throw error
     return null
   } finally {
     safeUnlink(outPath)
+  }
+}
+
+/** Busca YouTube (ytsearch1) → mono leve quando não há streamUrl/audioUrl. */
+async function captureFromYoutubeSearch(
+  title: string,
+  artist: string,
+  cacheTag: string,
+  signal?: AbortSignal,
+): Promise<CapturedAudio | null> {
+  const query = [artist, title].filter(Boolean).join(' ').trim()
+  if (!query) return null
+  if (isYoutubeBotBlocked()) {
+    console.warn('[AI-Sync] YouTube anti-bot ativo — pulando ytsearch')
+    return null
+  }
+
+  const source = `ytsearch1:${query}`
+  console.log(`[AI-Sync] Captura YouTube via yt-dlp (${source})`)
+  try {
+    return await extractUltraLightMonoMp3({
+      sourceUrl: source,
+      label: 'ytsearch1',
+      cacheTag,
+      signal,
+    })
+  } catch (error) {
+    if (error instanceof YoutubeBotBlockError) throw error
+    console.warn(
+      '[AI-Sync] ytsearch1 falhou:',
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  }
+}
+
+/**
+ * Fallback anti-bot: SoundCloud via yt-dlp scsearch1 → mono em /tmp → apaga após ler.
+ */
+async function captureFromSoundCloudSearch(
+  title: string,
+  artist: string,
+  cacheTag: string,
+  signal?: AbortSignal,
+): Promise<CapturedAudio | null> {
+  const query = [artist, title].filter(Boolean).join(' ').trim()
+  if (!query) return null
+
+  const source = `scsearch1:${query}`
+  console.log(
+    `[AI-Sync] Fallback SoundCloud via yt-dlp (${source}) — áudio temporário`,
+  )
+  try {
+    return await extractUltraLightMonoMp3({
+      sourceUrl: source,
+      label: 'scsearch1',
+      cacheTag: `sc-${cacheTag}`.slice(0, 48),
+      signal,
+    })
+  } catch (error) {
+    console.warn(
+      '[AI-Sync] scsearch1 falhou:',
+      error instanceof Error ? error.message : error,
+    )
+    return null
   }
 }
 
@@ -812,6 +906,8 @@ async function captureAudio(options: {
   const cached = readAudioBufferCache(bufferKey)
   if (cached) return cached
 
+  const hasAudioUrl = Boolean(options.audioUrl?.trim())
+  const hasStreamUrl = Boolean(options.streamUrl?.trim())
   const preferUrl =
     resolveAudioFetchUrl(options.streamUrl ?? '') ||
     resolveAudioFetchUrl(options.audioUrl)
@@ -831,19 +927,20 @@ async function captureAudio(options: {
       writeAudioBufferCache(bufferKey, mono)
       return mono
     }
-    // Fallback: buffer cru se ffmpeg falhar
     const downloaded = await downloadUrlToAudio(preferUrl, options.signal)
     if (downloaded) {
       writeAudioBufferCache(bufferKey, downloaded)
       return downloaded
     }
-  } else if (options.audioUrl || options.streamUrl) {
+  } else if (hasAudioUrl || hasStreamUrl) {
     console.warn(
       `[AI-Sync] stream/audioUrl não direto ("${(options.streamUrl || options.audioUrl || '').slice(0, 48)}")`,
     )
   }
 
-  // 2) videoId do player → yt-dlp | ffmpeg mono (áudio ancorado no mesmo vídeo)
+  let youtubeBotFailed = false
+
+  // 2) videoId do player → yt-dlp (android,ios) | ffmpeg mono
   const videoId = options.videoId?.trim()
   if (videoId && /^[\w-]{6,20}$/.test(videoId) && !isYoutubeBotBlocked()) {
     try {
@@ -859,7 +956,6 @@ async function captureAudio(options: {
         writeAudioBufferCache(bufferKey || videoId, mono)
         return mono
       }
-      // Fallback: URL direta + remux
       const directUrl = await resolveDirectAudioUrl(videoUrl)
       const remux = await extractUltraLightMonoMp3({
         sourceUrl: directUrl,
@@ -872,10 +968,49 @@ async function captureAudio(options: {
         return remux
       }
     } catch (error) {
+      if (error instanceof YoutubeBotBlockError) youtubeBotFailed = true
       console.warn(
         '[AI-Sync] Falha ao extrair videoId do player:',
         error instanceof Error ? error.message : error,
       )
+    }
+  }
+
+  // 3) Sem stream/audioUrl: yt-dlp YouTube (android,ios) → mono em /tmp
+  if (!hasAudioUrl && !hasStreamUrl) {
+    if (!isYoutubeBotBlocked() && !youtubeBotFailed) {
+      try {
+        const fromSearch = await captureFromYoutubeSearch(
+          options.title,
+          options.artist,
+          cacheTag,
+          options.signal,
+        )
+        if (fromSearch) {
+          writeAudioBufferCache(bufferKey, fromSearch)
+          return fromSearch
+        }
+      } catch (error) {
+        if (error instanceof YoutubeBotBlockError) youtubeBotFailed = true
+        console.warn(
+          '[AI-Sync] Captura YouTube (sem stream) falhou:',
+          error instanceof Error ? error.message : error,
+        )
+      }
+    }
+
+    // 3b) Anti-bot YouTube → SoundCloud scsearch1 (temp → Gemini → apaga)
+    if (youtubeBotFailed || isYoutubeBotBlocked()) {
+      const fromSc = await captureFromSoundCloudSearch(
+        options.title,
+        options.artist,
+        cacheTag,
+        options.signal,
+      )
+      if (fromSc) {
+        writeAudioBufferCache(bufferKey, fromSc)
+        return fromSc
+      }
     }
   }
 
@@ -890,10 +1025,20 @@ async function captureAudio(options: {
     options.trackId,
     options.signal,
   )
-  if (!internal) return null
+  if (!internal) {
+    const fromSc = await captureFromSoundCloudSearch(
+      options.title,
+      options.artist,
+      cacheTag,
+      options.signal,
+    )
+    if (fromSc) {
+      writeAudioBufferCache(bufferKey, fromSc)
+      return fromSc
+    }
+    return null
+  }
 
-  // Re-encoda o proxy em mono leve quando possível
-  // (já é buffer — grava temp + ffmpeg seria pesado; usa direto)
   writeAudioBufferCache(bufferKey, internal)
   return internal
 }
@@ -935,21 +1080,6 @@ function parseDuration(body: Record<string, unknown>): number | null {
     if (Number.isFinite(n) && n > 0) return n
   }
   return null
-}
-
-function countCoveredIndices(
-  alignments: Array<{ index?: unknown; startTime?: unknown }>,
-  lineCount: number,
-): number {
-  const covered = new Set<number>()
-  for (const row of alignments) {
-    const index = Number(row?.index)
-    if (!Number.isInteger(index) || index < 0 || index >= lineCount) continue
-    const startTime = Number(row?.startTime)
-    if (!Number.isFinite(startTime) || startTime < 0) continue
-    covered.add(index)
-  }
-  return covered.size
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -1137,8 +1267,9 @@ function isGeminiModelNotFoundError(err: unknown): boolean {
 }
 
 /**
- * gemini-2.5-flash → gemini-2.5-flash-lite. Em 503/429 cada modelo tem 1
- * retentativa após 800ms; 404 (modelo indisponível) passa direto ao próximo.
+ * gemini-2.5-flash → gemini-3.5-flash-lite → gemini-2.5-pro.
+ * 503/429: 1 retentativa rápida (600ms) no mesmo modelo, depois próximo.
+ * 404 NOT_FOUND: pula imediatamente sem retentar.
  */
 async function generateContentWithModelFallback(
   apiKey: string,
@@ -1154,16 +1285,20 @@ async function generateContentWithModelFallback(
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i]
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let retriedUnavailable = false
+
+    for (;;) {
       try {
         const response = await ai.models.generateContent({
           model,
           contents: params.contents as never,
           config: params.config as never,
         })
-        if (i > 0 || attempt > 0) {
+        if (i > 0 || retriedUnavailable) {
           console.warn(
-            `[AI-Sync] ${label} ok via model=${model} (tentativa ${attempt + 1})`,
+            `[AI-Sync] ${label} ok via model=${model}${
+              retriedUnavailable ? ' (após retentativa)' : ''
+            }`,
           )
         }
         return response
@@ -1171,20 +1306,37 @@ async function generateContentWithModelFallback(
         lastError = err
         const message = err instanceof Error ? err.message : String(err)
         console.warn(`[AI-Sync] ${label} model=${model} failed:`, message)
+
+        const hasNext = i < models.length - 1
+
+        // 404: modelo inexistente — pula imediatamente sem retentar
+        if (isGeminiModelNotFoundError(err)) {
+          if (!hasNext) throw err
+          console.warn(
+            `[AI-Sync] ${label} 404 NOT_FOUND → pulando para ${models[i + 1]}`,
+          )
+          break
+        }
+
         const unavailable = isGeminiUnavailableError(err)
-        if (unavailable && attempt === 0) {
+        if (unavailable && !retriedUnavailable) {
+          retriedUnavailable = true
           console.warn(
             `[AI-Sync] ${label} 503/429 → retentando ${model} em ${GEMINI_RETRY_DELAY_MS}ms`,
           )
-          await new Promise((resolve) => setTimeout(resolve, GEMINI_RETRY_DELAY_MS))
+          await new Promise((resolve) =>
+            setTimeout(resolve, GEMINI_RETRY_DELAY_MS),
+          )
           continue
         }
-        const hasNext = i < models.length - 1
-        if (!hasNext || !(unavailable || isGeminiModelNotFoundError(err))) {
-          throw err
+
+        // Após 1 retentativa (ou erro não-retryável de carga): próximo modelo
+        if (unavailable && hasNext) {
+          console.warn(`[AI-Sync] ${label} → tentando ${models[i + 1]}`)
+          break
         }
-        console.warn(`[AI-Sync] ${label} → tentando ${models[i + 1]}`)
-        break
+
+        throw err
       }
     }
   }
@@ -1232,7 +1384,7 @@ function enforceMonotonicTimestamps(
 
 /**
  * Interpola trechos com salto > 35s entre âncoras vizinhas válidas.
- * Se ainda houver anomalia → distribuição proporcional limpa (sem stretch).
+ * Nunca cai em proportional-fallback — força monotonia + teto de duração.
  */
 function sanitizeSyncedTimestamps(
   synced: AiSyncedLine[],
@@ -1289,15 +1441,93 @@ function sanitizeSyncedTimestamps(
     durationSec,
   )
 
-  if (!hasTimestampAnomalies(next, durationSec)) return next
+  if (hasTimestampAnomalies(next, durationSec)) {
+    console.warn(
+      '[AI-Sync] Timestamps ainda distorcidos — monotonia forçada (sem proportional-fallback)',
+    )
+  }
+  return next
+}
 
-  console.warn(
-    '[AI-Sync] Timestamps ainda distorcidos — fallback proporcional limpo (sem stretch)',
-  )
-  return buildProportionalSyncedLines(
-    synced.map((line) => line.text),
-    durationSec,
-  )
+/**
+ * Valida alignments JSON do Gemini:
+ * - mesma quantidade de linhas (índices 0…n-1)
+ * - timestamps estritamente crescentes
+ * - nenhum startTime ultrapassa durationSeconds
+ */
+function validateAlignmentTimestamps(
+  alignments: Array<{ index?: unknown; startTime?: unknown }>,
+  lineCount: number,
+  durationSeconds: number | null,
+): { ok: true; times: number[] } | { ok: false; reason: string } {
+  if (!Array.isArray(alignments) || alignments.length === 0) {
+    return { ok: false, reason: 'alignments vazio' }
+  }
+
+  const byIndex = new Map<number, number>()
+  for (const row of alignments) {
+    const index = Number(row?.index)
+    const startTime = Number(row?.startTime)
+    if (!Number.isInteger(index) || index < 0 || index >= lineCount) continue
+    if (!Number.isFinite(startTime) || startTime < 0) continue
+    byIndex.set(index, Number(startTime.toFixed(2)))
+  }
+
+  if (byIndex.size < lineCount) {
+    return {
+      ok: false,
+      reason: `cobertura incompleta (${byIndex.size}/${lineCount})`,
+    }
+  }
+
+  const times: number[] = []
+  for (let i = 0; i < lineCount; i++) {
+    const t = byIndex.get(i)
+    if (t == null) {
+      return { ok: false, reason: `índice ausente: ${i}` }
+    }
+    if (
+      durationSeconds != null &&
+      durationSeconds > 0 &&
+      t > durationSeconds + 1e-6
+    ) {
+      return {
+        ok: false,
+        reason: `startTime[${i}]=${t} > durationSeconds=${durationSeconds}`,
+      }
+    }
+    if (i > 0 && !(t > times[i - 1])) {
+      return {
+        ok: false,
+        reason: `não-crescente em ${i}: ${t} ≤ ${times[i - 1]}`,
+      }
+    }
+    times.push(t)
+  }
+
+  return { ok: true, times }
+}
+
+/** Confirma syncedLines com timestamps estritamente crescentes e ≤ duration. */
+function isValidSyncedTimestamps(
+  synced: AiSyncedLine[],
+  expectedLineCount: number,
+  durationSeconds: number | null,
+): boolean {
+  if (synced.length !== expectedLineCount) return false
+  for (let i = 0; i < synced.length; i++) {
+    const t = synced[i]?.time
+    if (!Number.isFinite(t) || t < 0) return false
+    if (
+      durationSeconds != null &&
+      durationSeconds > 0 &&
+      t > durationSeconds + 1e-6
+    ) {
+      return false
+    }
+    if (i > 0 && !(t > synced[i - 1].time)) return false
+  }
+  return true
 }
 
 /**
@@ -1551,56 +1781,54 @@ function buildAlignmentPrompt(
 
   const retryBlock = retry
     ? `
-RETRY OBRIGATÓRIO — a resposta anterior veio INCOMPLETA (faltaram índices).
-Você DEVE retornar alignments com TODOS os índices de 0 até ${lines.length - 1}, sem exceção.
+RETRY OBRIGATÓRIO — a resposta anterior veio INCOMPLETA ou com timestamps inválidos.
+Você DEVE retornar alignments com TODOS os índices de 0 até ${lines.length - 1},
+timestamps estritamente crescentes e nenhum startTime > durationSeconds.
 `
     : ''
 
-  return `Ouça atentamente a faixa de áudio COMPLETA e alinhe CADA índice da letra com o segundo exato (startTime, número decimal) em que a voz começa a cantar aquela linha.
+  return `Você recebeu o áudio REAL (mono) desta faixa. Sua única tarefa é ouvir a entrada VOCAL e marcar o timestamp EXATO da primeira sílaba cantada de CADA verso.
 ${retryBlock}
-DADOS OBRIGATÓRIOS DA FAIXA:
+DADOS OBRIGATÓRIOS:
+- Faixa: "${title}" — ${artist}
 - durationSeconds (exato): ${durationExact ?? 'null'} (${durationLabel})
 - gênero/idioma inferido: ${genreHint}
-- totalLines: ${lines.length}
+- totalLines: ${lines.length} (preserve RIGOROSAMENTE esta quantidade e ordem)
 
-NÃO distribua as linhas linearmente de 0:00 até o fim. Use a estrutura REAL:
-introdução instrumental (~${introHint.toFixed(1)}s, faixa típica 8–22s conforme estilo) → versos → refrões → pausas instrumentais entre estrofes → ponte → refrão final → outro.
+ÂNCORA NA ENTRADA VOCAL REAL (obrigatório):
+1. Identifique INTRODUÇÕES INSTRUMENTAIS (sem voz) — a 1ª linha NÃO começa em 0.00s se houver intro.
+2. Identifique QUEBRAS DE BATIDA / DROPS — linhas após um drop entram no onset vocal pós-drop, não no beat instrumental.
+3. Identifique ENCERRAMENTOS / OUTROS instrumentais — a última linha cantada termina antes do fade/outro (~${LAST_LINE_OUTRO_MIN}–${LAST_LINE_OUTRO_MAX}s antes do fim; alvo ~${
+    durationExact ? (durationExact - outroHint).toFixed(2) : 'fim−8'
+  }s).
+4. Para CADA índice, startTime = segundo EXATO (2 casas decimais) da PRIMEIRA SÍLABA CANTADA daquela linha (equivalente LRC [mm:ss.xx]).
+   Ex.: voz entra em 0:12.40 → startTime 12.40
+
+ESTRUTURA TEMPORAL REAL (NÃO linear 0→fim):
+intro instrumental (~${introHint.toFixed(1)}s típico) → versos → refrões → pausas/drops → ponte → refrão final → outro.
 
 REGRAS DE TIMING:
-1. Primeira linha cantada DEPOIS da intro instrumental (não em 0.0s salvo se a voz entrar imediatamente).
-2. Pausas instrumentais entre estrofes/refrões quando o áudio silencia ou só tem beat.
-3. Última linha cantada ~${LAST_LINE_OUTRO_MIN}–${LAST_LINE_OUTRO_MAX}s antes do fim (alvo ~${
-    durationExact ? (durationExact - outroHint).toFixed(1) : 'fim−8'
-  }s).
-4. startTime estritamente crescentes: t[i] > t[i-1] + ${MIN_GAP_SEC}.
-5. Nenhum startTime > durationSeconds - ${HARD_CAP_TAIL_SEC}${
-    lastCap != null ? ` (= ${lastCap.toFixed(1)}s)` : ''
+1. startTime estritamente crescentes: t[i] > t[i-1] + ${MIN_GAP_SEC}.
+2. Nenhum startTime pode ultrapassar durationSeconds${
+    durationExact != null ? ` (= ${durationExact.toFixed(2)}s)` : ''
+  }; preferencialmente ≤ durationSeconds - ${HARD_CAP_TAIL_SEC}${
+    lastCap != null ? ` (= ${lastCap.toFixed(2)}s)` : ''
   }.
+3. Pausas instrumentais entre estrofes quando o áudio só tem beat/silêncio.
 
 REGRAS — LETRA INTEGRAL:
-1. Nunca resuma, abrevie ou omita refrões, pontes, outro ou qualquer linha.
-2. Retorne TODAS as ${lines.length} linhas (índices 0…${lines.length - 1}).
-3. Preserve a letra de referência linha a linha — não invente, não funda, não pule.
-4. alignments com exatamente um objeto por índice.
-5. Ignore só intros instrumentais sem voz; NÃO ignore linhas listadas.
+1. Retorne EXATAMENTE ${lines.length} itens em alignments (índices 0…${lines.length - 1}), na mesma ordem recebida.
+2. Nunca invente, funda, resuma ou omita linhas.
+3. Ignore só trechos instrumentais sem voz; NÃO ignore linhas listadas.
 
 COMPATIBILIDADE áudio↔letra:
 matchesAudio: true só se a letra corresponder ao áudio; false se for outra música/tradução intercalada.
-
-ÁUDIO-ANCORADO:
-Você recebeu o áudio real (mono) da faixa. Marque startTime no segundo EXATO em que a voz começa cada verso (equivalente ao timestamp LRC [mm:ss.xx]).
-Ex.: voz entra em 0:12.40 → startTime 12.4
-
-Faixa: "${title}" — ${artist}
-durationSeconds: ${durationExact ?? 'null'}
-totalLines: ${lines.length}
-genreHint: ${genreHint}
 
 Versos numerados (NÃO OMITA NENHUM):
 ${numbered}
 
 Responda apenas JSON: { "matchesAudio": boolean, "alignments": [{ "index": number, "startTime": number }] }
-O array alignments deve ter ${lines.length} itens (um por índice). startTime em segundos (precisão centésimos, como [mm:ss.xx]).`
+O array alignments deve ter ${lines.length} itens. startTime em segundos com 2 casas decimais.`
 }
 
 type GeminiParseResult = {
@@ -1709,26 +1937,6 @@ function resolveGeminiKey(): string {
   return key
 }
 
-function proportionalSyncResult(
-  lines: string[],
-  durationSeconds: number | null,
-  reason: string,
-): GeminiSyncResult {
-  const syncedLines = buildProportionalSyncedLines(lines, durationSeconds)
-  console.warn(
-    '[Azuri Lyrics]',
-    'gemini.sync',
-    'proportional-fallback',
-    { reason, lines: syncedLines.length, durationSeconds },
-  )
-  return {
-    ok: true,
-    syncedLines,
-    source: 'gemini',
-    durationSeconds,
-  }
-}
-
 export async function trySyncPlainLyricsWithGemini(input: {
   title: string
   artist: string
@@ -1748,14 +1956,6 @@ export async function trySyncPlainLyricsWithGemini(input: {
 }): Promise<GeminiSyncResult> {
   const apiKey = resolveGeminiKey()
   if (!apiKey) {
-    const lines = input.lines.map((l) => l.trim()).filter(Boolean)
-    if (lines.length > 0) {
-      return proportionalSyncResult(
-        lines,
-        input.durationSeconds ?? null,
-        'GEMINI_API_KEY ausente',
-      )
-    }
     return { ok: false, reason: 'GEMINI_API_KEY / VITE_GEMINI_API_KEY ausente' }
   }
 
@@ -1874,7 +2074,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
 
   try {
     let parsed: GeminiParseResult | null = null
-    let covered = 0
+    let syncedLines: AiSyncedLine[] | null = null
 
     for (let attempt = 0; attempt < MAX_GEMINI_ATTEMPTS; attempt++) {
       const isRetry = attempt > 0
@@ -1900,11 +2100,46 @@ export async function trySyncPlainLyricsWithGemini(input: {
           reason: 'A letra encontrada não corresponde ao áudio da faixa.',
         }
       }
-      covered = countCoveredIndices(parsed.alignments ?? [], lines.length)
-      if (covered >= lines.length) break
+
+      const validation = validateAlignmentTimestamps(
+        parsed.alignments ?? [],
+        lines.length,
+        durationSeconds,
+      )
+      if (!validation.ok) {
+        console.warn(
+          '[Azuri Lyrics]',
+          'gemini.sync',
+          'invalid-json',
+          validation.reason,
+        )
+        continue
+      }
+
+      const rebuilt = rebuildSyncedLines(
+        lines,
+        parsed.alignments ?? [],
+        durationSeconds,
+      )
+      if (!rebuilt || rebuilt.length !== lines.length) continue
+
+      const normalized = normalizeAiTimestamps(rebuilt, durationSeconds)
+      if (
+        !isValidSyncedTimestamps(normalized, lines.length, durationSeconds)
+      ) {
+        console.warn(
+          '[Azuri Lyrics]',
+          'gemini.sync',
+          'invalid-after-normalize',
+        )
+        continue
+      }
+
+      syncedLines = normalized
+      break
     }
 
-    if (!parsed || parsed.matchesAudio === false) {
+    if (!syncedLines) {
       console.warn('[Azuri Lyrics]', 'gemini.sync', 'empty→duration-sync')
       return trySyncPlainLyricsByDuration({
         apiKey,
@@ -1917,29 +2152,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
       })
     }
 
-    const rebuilt = rebuildSyncedLines(
-      lines,
-      parsed.alignments ?? [],
-      durationSeconds,
-    )
-    if (!rebuilt || rebuilt.length !== lines.length) {
-      console.warn(
-        '[Azuri Lyrics]',
-        'gemini.sync',
-        'incomplete→duration-sync',
-      )
-      return trySyncPlainLyricsByDuration({
-        apiKey,
-        title,
-        artist,
-        lines,
-        durationSeconds,
-        trackId,
-        videoId,
-      })
-    }
-    const syncedLines = normalizeAiTimestamps(rebuilt, durationSeconds)
-
+    // Cache persistente (disco + memória) por trackId e videoId
     writeCachedLines(
       artist,
       title,
@@ -1992,11 +2205,10 @@ async function trySyncPlainLyricsByDuration(input: {
   const { apiKey, title, artist, lines, durationSeconds, trackId, videoId } =
     input
   if (!durationSeconds || durationSeconds <= 0) {
-    return proportionalSyncResult(
-      lines,
-      durationSeconds,
-      'durationSeconds ausente — proporcional puro',
-    )
+    return {
+      ok: false,
+      reason: 'durationSeconds ausente — sem proportional-fallback',
+    }
   }
 
   console.debug('[Azuri Lyrics]', 'gemini.duration-sync', 'start', {
@@ -2060,23 +2272,46 @@ async function trySyncPlainLyricsByDuration(input: {
 
     const rawText = response.text?.trim()
     if (!rawText) {
-      return proportionalSyncResult(lines, durationSeconds, 'duration-sync vazio')
+      return {
+        ok: false,
+        reason: 'duration-sync vazio — sem proportional-fallback',
+      }
     }
 
     const parsed = JSON.parse(rawText) as GeminiParseResult
+    const validation = validateAlignmentTimestamps(
+      parsed.alignments ?? [],
+      lines.length,
+      durationSeconds,
+    )
+    if (!validation.ok) {
+      console.warn(
+        '[Azuri Lyrics]',
+        'gemini.duration-sync',
+        'invalid-json',
+        validation.reason,
+      )
+      // Aceita cobertura parcial: rebuild interpola; valida resultado final
+    }
+
     const rebuilt = rebuildSyncedLines(
       lines,
       parsed.alignments ?? [],
       durationSeconds,
     )
     if (!rebuilt || rebuilt.length !== lines.length) {
-      return proportionalSyncResult(
-        lines,
-        durationSeconds,
-        'Alignments incompletos no duration-sync',
-      )
+      return {
+        ok: false,
+        reason: 'Alignments incompletos no duration-sync — sem proportional-fallback',
+      }
     }
     const syncedLines = normalizeAiTimestamps(rebuilt, durationSeconds)
+    if (!isValidSyncedTimestamps(syncedLines, lines.length, durationSeconds)) {
+      return {
+        ok: false,
+        reason: 'Timestamps inválidos no duration-sync — sem proportional-fallback',
+      }
+    }
 
     writeCachedLines(
       artist,
@@ -2103,11 +2338,13 @@ async function trySyncPlainLyricsByDuration(input: {
     }
   } catch (err) {
     console.warn('[Azuri Lyrics]', 'gemini.duration-sync', err)
-    return proportionalSyncResult(
-      lines,
-      durationSeconds,
-      err instanceof Error ? err.message : 'duration-sync falhou',
-    )
+    return {
+      ok: false,
+      reason:
+        err instanceof Error
+          ? err.message
+          : 'duration-sync falhou — sem proportional-fallback',
+    }
   }
 }
 
