@@ -468,9 +468,10 @@ export async function upsertListeningHistoryRemote(
   userId: string,
   item: ListeningHistoryItem,
 ): Promise<void> {
-  // Visitante / Explorar: sem account.$id → zero requests à listening_history.
+  // Sem userId / sessão: zero requests à listening_history (evita 401).
+  if (!userId?.trim()) return
   if (!hasActiveAppwriteSession()) return
-  if (!userId || !item?.id || item.type !== 'track') return
+  if (!item?.id || item.type !== 'track') return
 
   const key = upsertKey(userId, item.id, item.type)
   const previous = upsertInFlight.get(key)
@@ -584,10 +585,11 @@ export async function incrementListenedSecondsRemote(
     seconds: number
   },
 ): Promise<void> {
-  // Visitante / Explorar: sem sessão Appwrite → não grava (evita 401).
+  // Sem userId / sessão: zero requests ao Appwrite (evita 401 em visitante).
+  if (!userId?.trim()) return
   if (!hasActiveAppwriteSession()) return
   const seconds = Math.floor(input.seconds)
-  if (!userId || !input.trackId || !(seconds > 0)) return
+  if (!input.trackId || !(seconds > 0)) return
 
   const key = `seconds:${userId}:${input.trackId}`
   const previous = secondsInFlight.get(key)
@@ -742,7 +744,9 @@ export const incrementListenedSeconds = incrementListenedSecondsRemote
  */
 export function recordListeningPlay(input: RecordListeningInput): void {
   const userId = resolveListeningUserId()
-  if (!userId || !input?.id || !input.title) return
+  // Visitante sem sessão: não grava nem agenda upsert Appwrite.
+  if (!userId?.trim() || !hasActiveAppwriteSession()) return
+  if (!input?.id || !input.title) return
 
   const subtitle = input.subtitle?.trim() || ''
   const coverUrl = input.coverUrl?.trim() || ''

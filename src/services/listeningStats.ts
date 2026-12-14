@@ -536,7 +536,7 @@ function scheduleListenedSecondsFlush() {
 
 function sendPendingListenedSeconds(entry: PendingListenedSeconds): void {
   const seconds = Math.floor(entry.seconds)
-  if (!(seconds > 0)) return
+  if (!entry.userId?.trim() || !(seconds > 0)) return
 
   void incrementListenedSecondsRemote(entry.userId, {
     trackId: entry.trackId,
@@ -583,7 +583,8 @@ export function appendListeningSeconds(
   if (!track?.id || !(seconds > 0)) return
 
   const userId = resolveListeningUserId()
-  if (!userId) return
+  // Sem sessão autenticada: não acumula nem envia ao Appwrite (evita 401).
+  if (!userId?.trim()) return
 
   ensureVisibilityFlushListener()
 

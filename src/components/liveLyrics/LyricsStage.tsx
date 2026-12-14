@@ -277,8 +277,8 @@ function StageLyrics({
       )}
 
       {isPreviewTrack && previewStatus === 'error' && (
-        <p className="mx-4 mt-3 text-xs text-[#94A3B8] sm:mx-6">
-          Não encontramos uma fonte de áudio para esta prévia agora. A letra continua disponível abaixo.
+        <p className="mx-4 mt-3 text-xs text-rose-300/90 sm:mx-6">
+          Prévia indisponível. A letra continua disponível abaixo.
         </p>
       )}
 

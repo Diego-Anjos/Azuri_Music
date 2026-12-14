@@ -5,15 +5,20 @@ import {
   registerYoutubeEmbedHost,
 } from '../../services/youtubeEmbedPlayer'
 
-/** Nunca display:none / 1×1px — o Chrome bloqueia áudio em iframes ocultos. */
+/**
+ * Sempre montado no DOM (nunca display:none nem desmontado condicionalmente).
+ * 1×1 + opacity-0: o YT.Player precisa de um nó conectado; pointer-events-none
+ * evita interceptar cliques.
+ */
 const HOST_STYLE: CSSProperties = {
   position: 'fixed',
   bottom: 0,
   right: 0,
-  width: '200px',
-  height: '200px',
-  opacity: 0.01,
+  width: 1,
+  height: 1,
+  opacity: 0,
   pointerEvents: 'none',
+  overflow: 'hidden',
   zIndex: -1,
 }
 

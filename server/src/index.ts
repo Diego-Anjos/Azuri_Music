@@ -2257,6 +2257,15 @@ function withHardTimeout<T>(
 
 /** Teto global de /api/stream/resolve (evita inFlight preso 60–70s). */
 const STREAM_RESOLVE_HARD_TIMEOUT_MS = 12_000
+/**
+ * Sem stream direto até aqui, mas com YouTube já ranqueado na requisição →
+ * devolve youtube-embed em vez de esperar o 404 do timeout de 12s.
+ */
+const STREAM_RESOLVE_EMBED_FALLBACK_MS = 8_000
+/**
+ * bypassCache=1 não invalida resolução fresca (evita re-spawn yt-dlp no anti-bot).
+ */
+const BYPASS_CACHE_RESPECT_FRESH_MS = 10 * 60 * 1000
 /** Teto global de /api/video (busca de videoclipe). */
 const VIDEO_RESOLVE_HARD_TIMEOUT_MS = 8_000
 
@@ -2656,6 +2665,11 @@ async function collectStreamCandidates(
 async function collectStreamCandidatesOnce(
   input: StreamResolveInput,
 ): Promise<CollectedStreamCandidates> {
+  // Render sem cookies: anti-bot é inevitável — busca leve desde o 1º tick
+  if (isRenderWithoutYoutubeCookies() && !isYoutubeBotBlocked()) {
+    markYoutubeBotBlocked('render-sem-cookies')
+  }
+
   const discardReasons: StreamDiscardNote[] = []
   const expectedTitle = (input.title ?? input.query).trim()
   const expectedArtist = (input.artist ?? '').trim()
@@ -3342,17 +3356,57 @@ async function resolveStreamResult(
     return result
   }
 
-  // Timeout 12s + finally obrigatório: libera inFlight mesmo se yt-dlp continuar
+  // Timeout 12s + fallback embed 8s + finally: libera inFlight mesmo se yt-dlp continuar
+  const progress: { bestYoutubeEmbed: ResolvedStream | null } = {
+    bestYoutubeEmbed: null,
+  }
   let promise!: Promise<ResolvedStream | null>
   promise = (async (): Promise<ResolvedStream | null> => {
     try {
+      const work = resolveStreamResultUncached(
+        input,
+        quality,
+        clientKey,
+        prefetch,
+        progress,
+      )
       return await withHardTimeout(
-        resolveStreamResultUncached(input, quality, clientKey, prefetch),
+        (async (): Promise<ResolvedStream | null> => {
+          const softDeadline = new Promise<'soft'>((resolve) => {
+            setTimeout(() => resolve('soft'), STREAM_RESOLVE_EMBED_FALLBACK_MS)
+          })
+          const first = await Promise.race([
+            work.then((result) => ({ tag: 'work' as const, result })),
+            softDeadline.then(() => ({ tag: 'soft' as const })),
+          ])
+          if (first.tag === 'work') return first.result
+
+          const embed = progress.bestYoutubeEmbed
+          if (embed && input.excludeSource !== 'youtube') {
+            console.warn(
+              `[stream.resolve] fallback emergência ${STREAM_RESOLVE_EMBED_FALLBACK_MS}ms → youtube-embed "${embed.title}" (${embed.videoId})`,
+            )
+            // Embed já resolve a requisição — engole erro tardio do yt-dlp
+            void work.catch(() => undefined)
+            return embed
+          }
+          // Sem videoId ainda: continua até o hard timeout de 12s
+          return await work
+        })(),
         STREAM_RESOLVE_HARD_TIMEOUT_MS,
         () => {
+          const embed = progress.bestYoutubeEmbed
+          if (embed && input.excludeSource !== 'youtube') {
+            console.warn(
+              `[stream.resolve] timeout global ${STREAM_RESOLVE_HARD_TIMEOUT_MS}ms → youtube-embed "${embed.title}" (${embed.videoId})`,
+            )
+            void work.catch(() => undefined)
+            return embed
+          }
           console.warn(
             `[stream.resolve] timeout global ${STREAM_RESOLVE_HARD_TIMEOUT_MS}ms → ${key.slice(0, 120)}`,
           )
+          void work.catch(() => undefined)
           return null
         },
       )
@@ -3366,21 +3420,78 @@ async function resolveStreamResult(
   return promise
 }
 
+function rememberBestYoutubeEmbed(
+  progress: { bestYoutubeEmbed: ResolvedStream | null } | undefined,
+  ranked: ResolvedStream[],
+): void {
+  if (!progress) return
+  const embed = buildYoutubeEmbedFallback(ranked)
+  if (
+    embed &&
+    (!progress.bestYoutubeEmbed ||
+      embed.score > progress.bestYoutubeEmbed.score)
+  ) {
+    progress.bestYoutubeEmbed = embed
+  }
+}
+
+/** Cache fresco (<10min): bypassCache=1 não deve reexecutar yt-dlp. */
+function readFreshStreamCacheDespiteBypass(
+  input: StreamResolveInput,
+): { candidate: ResolvedStream; ageMs: number; isHls: boolean } | null {
+  const cacheKey = streamCacheKey(input)
+  const winnerHit = streamWinnerCache.get(cacheKey)
+  if (winnerHit && winnerHit.ageMs < BYPASS_CACHE_RESPECT_FRESH_MS) {
+    return {
+      candidate: winnerHit.value.candidate,
+      ageMs: winnerHit.ageMs,
+      isHls: winnerHit.value.isHls,
+    }
+  }
+  const resolveHit = streamResolveCache.get(cacheKey)
+  if (resolveHit && resolveHit.ageMs < BYPASS_CACHE_RESPECT_FRESH_MS) {
+    return {
+      candidate: resolveHit.value,
+      ageMs: resolveHit.ageMs,
+      isHls: resolveHit.value.source === 'soundcloud',
+    }
+  }
+  return null
+}
+
 async function resolveStreamResultUncached(
   input: StreamResolveInput,
   quality: StreamQuality,
   clientKey: string,
   prefetch: boolean,
+  progress?: { bestYoutubeEmbed: ResolvedStream | null },
 ): Promise<ResolvedStream | null> {
   const startedAt = Date.now()
-  if (input.bypassCache && !readWinnerFromSameAttempt(input)) {
+  if (isRenderWithoutYoutubeCookies() && !isYoutubeBotBlocked()) {
+    markYoutubeBotBlocked('render-sem-cookies')
+  }
+
+  const sameAttempt = readWinnerFromSameAttempt(input)
+  const freshDespiteBypass =
+    input.bypassCache && !sameAttempt
+      ? readFreshStreamCacheDespiteBypass(input)
+      : null
+  if (freshDespiteBypass) {
+    console.log(
+      `[stream] Ignorando bypassCache=1 — cache válido há ${Math.round(freshDespiteBypass.ageMs / 1000)}s (<10min)`,
+    )
+  }
+
+  if (input.bypassCache && !sameAttempt && !freshDespiteBypass) {
     clearStreamWinner(input)
   } else {
     const cacheKey = streamCacheKey(input)
     const winner = readStreamWinner(input)
     const cached = winner
       ? winner.candidate
-      : (streamResolveCache.get(cacheKey)?.value ?? null)
+      : (freshDespiteBypass?.candidate ??
+        streamResolveCache.get(cacheKey)?.value ??
+        null)
     if (cached && isExcludedVideoId(input, cached.videoId)) {
       // Embed bloqueado no cliente: o vencedor em cache não serve mais
       clearStreamWinner(input)
@@ -3395,10 +3506,14 @@ async function resolveStreamResultUncached(
         console.warn(
           `[stream] Fallback youtube-embed (anti-bot, cache) → "${cached.title}" (${cached.videoId})`,
         )
-        return { ...cached, youtubeEmbed: { alternatives: [] } }
+        const embed = { ...cached, youtubeEmbed: { alternatives: [] } }
+        rememberBestYoutubeEmbed(progress, [embed])
+        return embed
       }
     } else if (cached) {
-      const cachedIsHls = winner ? winner.isHls : cached.source === 'soundcloud'
+      const cachedIsHls = winner
+        ? winner.isHls
+        : (freshDespiteBypass?.isHls ?? cached.source === 'soundcloud')
       if (!cachedIsHls) return cached
       if (shouldSkipSoundCloudTranscode(input) && !isHlsMp3AlreadyWarm(cached)) {
         console.warn(
@@ -3425,6 +3540,11 @@ async function resolveStreamResultUncached(
   )
   const { primaryQuery, expectedDuration, ranked, rawCount, discardReasons } =
     collected
+  rememberBestYoutubeEmbed(progress, ranked)
+  rememberBestYoutubeEmbed(
+    progress,
+    rankYoutubeByTitleAndDuration(collected, input),
+  )
 
   // excludeSource=soundcloud sem YouTube no ranking (ex.: canal ≠ uploader SC):
   // ranking secundário só título + duração para o embed em vez de 404
@@ -3486,8 +3606,31 @@ async function resolveStreamResultUncached(
     }
   }
 
-  // Anti-bot ativo: embed já (< 1s), salvo MP3 direto SC (HTTP, sem DRM) obtido
-  // dentro do orçamento. Nunca inicia pipes yt-dlp|ffmpeg (~18s na CPU do Render).
+  // Anti-bot (cooldown ou render-sem-cookies): YouTube score>=120 → embed
+  // imediato, sem extrair stream direto nem esperar o loop/timeout de 12s.
+  if (isYoutubeBotBlocked() && input.excludeSource !== 'youtube') {
+    const bestYoutube = ranked.find(
+      (item) =>
+        item.source === 'youtube' &&
+        YOUTUBE_EMBED_ID_RE.test(item.videoId) &&
+        item.score >= LIGHT_MIN_ACCEPT_SCORE,
+    )
+    if (bestYoutube) {
+      const embed =
+        buildYoutubeEmbedFallback(ranked) ??
+        buildYoutubeEmbedFallback(
+          rankYoutubeByTitleAndDuration(collected, input),
+        )
+      if (embed) {
+        console.warn(
+          `[stream] Fallback youtube-embed imediato (anti-bot ativo) score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
+        )
+        return embed
+      }
+    }
+  }
+
+  // Anti-bot ativo sem YT score>=120: tenta MP3 direto SC no orçamento; senão embed fraco
   if (shouldSkipSoundCloudTranscode(input)) {
     const scUsable = hasSoundCloudCandidate && input.excludeSource !== 'soundcloud'
     const embed =
@@ -3510,7 +3653,7 @@ async function resolveStreamResultUncached(
     }
     if (embed) {
       console.warn(
-        `[stream] Fallback youtube-embed imediato (anti-bot ativo) score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
+        `[stream] Fallback youtube-embed (anti-bot, score baixo) score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
       )
       return embed
     }
@@ -5878,7 +6021,19 @@ app.get('/api/stream/resolve', async (req, res) => {
     input.mode = 'audio'
 
     const quality = parseStreamQuality(req.query.quality)
-    if (!input.bypassCache) {
+    const responseCacheKey = streamResolveResponseCacheKey(input, quality)
+    const responseHit = streamResolveResponseCache.get(responseCacheKey)
+    const ignoreBypassForFreshCache =
+      Boolean(input.bypassCache) &&
+      Boolean(responseHit) &&
+      responseHit!.ageMs < BYPASS_CACHE_RESPECT_FRESH_MS
+
+    if (!input.bypassCache || ignoreBypassForFreshCache) {
+      if (ignoreBypassForFreshCache) {
+        console.log(
+          `[stream.resolve] Ignorando bypassCache=1 — cache válido há ${Math.round(responseHit!.ageMs / 1000)}s (<10min)`,
+        )
+      }
       const cached = readCachedStreamResolve(
         input,
         quality,
@@ -5887,7 +6042,10 @@ app.get('/api/stream/resolve', async (req, res) => {
       )
       if (cached) {
         setStreamCorsHeaders(res)
-        res.setHeader('X-Azuri-Cache', 'HIT')
+        res.setHeader(
+          'X-Azuri-Cache',
+          ignoreBypassForFreshCache ? 'HIT-BYPASS-IGNORED' : 'HIT',
+        )
         res.json(cached.body)
         return
       }

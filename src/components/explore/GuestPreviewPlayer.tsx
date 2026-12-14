@@ -16,7 +16,11 @@ type GuestPreviewPlayerProps = {
 
 export function GuestPreviewPlayer({ preview, onSeek, onGate }: GuestPreviewPlayerProps) {
   const { track, status, isPlaying, currentTime, previewWindow, isLimited } = preview
-  if (!track) return null
+
+  // Host do YT.Player sempre montado (mesmo sem faixa) — nunca display:none / unmount.
+  if (!track) {
+    return <YoutubeEmbedHost />
+  }
 
   const isLoading = status === 'loading'
   const isEnded = status === 'limit'
@@ -37,7 +41,7 @@ export function GuestPreviewPlayer({ preview, onSeek, onGate }: GuestPreviewPlay
     )
   } else if (status === 'error') {
     subtitle = (
-      <span className="truncate text-rose-300">Não foi possível carregar a prévia</span>
+      <span className="truncate text-rose-300">Prévia indisponível</span>
     )
   }
 

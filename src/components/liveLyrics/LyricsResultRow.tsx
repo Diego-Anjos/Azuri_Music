@@ -30,13 +30,17 @@ export function LyricsAvailabilityBadge({ availability }: { availability: Lyrics
           Sem letra
         </span>
       )
-    default:
+    case 'checking':
       return (
         <span className={`${BADGE_BASE} border-white/5 bg-white/[0.03] text-[#94A3B8]`}>
           <Loader2 className="h-3 w-3 animate-spin" strokeWidth={2.25} />
           Verificando
         </span>
       )
+    case 'unknown':
+    default:
+      // Sem probe automático no lrclib — badge só após o clique / letra Studio.
+      return null
   }
 }
 
@@ -70,14 +74,16 @@ export function LyricsResultRow({ track, availability, isSelected, onSelect }: L
             {track.title}
           </p>
           <p className="mt-0.5 truncate text-xs text-[#94A3B8]">{trackArtistLabel(track)}</p>
-          <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-2">
-            <LyricsAvailabilityBadge availability={availability} />
-            {track.isStudio && (
-              <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#94A3B8]">
-                Azuri Studio
-              </span>
-            )}
-          </div>
+          {(availability !== 'unknown' || track.isStudio) && (
+            <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-2">
+              <LyricsAvailabilityBadge availability={availability} />
+              {track.isStudio && (
+                <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#94A3B8]">
+                  Azuri Studio
+                </span>
+              )}
+            </div>
+          )}
         </div>
         <span className="shrink-0 self-start pt-0.5 text-xs tabular-nums text-[#94A3B8]">
           {track.durationSec > 0 ? formatPreviewTime(track.durationSec) : '—'}

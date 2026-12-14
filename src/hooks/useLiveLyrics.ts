@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useAuth } from '../contexts/AuthContext'
 import {
   loadLiveLyrics,
-  lyricsAvailability,
+  localLyricsAvailability,
   searchLiveLyricsTracks,
   type LiveLyricsData,
   type LiveLyricsTrack,
@@ -11,8 +11,6 @@ import {
 
 export const LIVE_LYRICS_DEBOUNCE_MS = 400
 export const LIVE_LYRICS_MIN_CHARS = 2
-/** Verificações simultâneas de letra — evita disparar a cascata para 20 faixas de uma vez. */
-const PROBE_CONCURRENCY = 3
 
 export type LiveLyricsSearchState = {
   isActive: boolean
@@ -33,7 +31,6 @@ export function useLiveLyricsSearch(rawQuery: string): LiveLyricsSearchState {
   const trimmed = rawQuery.trim()
   const [debounced, setDebounced] = useState(trimmed)
   const [data, setData] = useState<SearchData>(IDLE_SEARCH)
-  const [availability, setAvailability] = useState<Record<string, LyricsAvailability>>({})
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebounced(trimmed), LIVE_LYRICS_DEBOUNCE_MS)
@@ -60,32 +57,14 @@ export function useLiveLyricsSearch(rawQuery: string): LiveLyricsSearchState {
     return () => controller.abort()
   }, [debounced, isActive, asGuest, isInitializing])
 
-  useEffect(() => {
-    const { results } = data
-    if (results.length === 0) return
-    let cancelled = false
-    let cursor = 0
-
-    setAvailability((prev) => {
-      const next = { ...prev }
-      for (const track of results) next[track.id] ??= 'checking'
-      return next
-    })
-
-    const worker = async () => {
-      while (!cancelled && cursor < results.length) {
-        const track = results[cursor++]
-        const lyrics = await loadLiveLyrics(track)
-        if (cancelled) return
-        setAvailability((prev) => ({ ...prev, [track.id]: lyricsAvailability(lyrics) }))
-      }
+  // Sem probe em massa no lrclib: só badge local (Studio) ou "unknown" até o clique.
+  const availability = useMemo(() => {
+    const next: Record<string, LyricsAvailability> = {}
+    for (const track of data.results) {
+      next[track.id] = localLyricsAvailability(track)
     }
-    for (let i = 0; i < PROBE_CONCURRENCY; i++) void worker()
-
-    return () => {
-      cancelled = true
-    }
-  }, [data])
+    return next
+  }, [data.results])
 
   const isTyping = trimmed !== debounced && trimmed.length >= LIVE_LYRICS_MIN_CHARS
 

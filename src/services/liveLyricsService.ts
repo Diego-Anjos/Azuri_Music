@@ -24,7 +24,7 @@ const GLOBAL_RESULTS_LIMIT = 16
 /** Faixa pesquisável no palco: Studio traz a letra nativa cadastrada pelo artista. */
 export type LiveLyricsTrack = ExploreTrack & { nativeLyrics?: string }
 
-export type LyricsAvailability = 'checking' | 'synced' | 'plain' | 'none'
+export type LyricsAvailability = 'checking' | 'synced' | 'plain' | 'none' | 'unknown'
 
 export type LiveLyricsData = {
   /** Versos com timestamp reais (LRC oficial / Azuri AI); vazio em letra completa. */
@@ -206,6 +206,15 @@ export function loadLiveLyrics(track: LiveLyricsTrack): Promise<LiveLyricsData |
 export function lyricsAvailability(data: LiveLyricsData | null): LyricsAvailability {
   if (!data) return 'none'
   return data.isSynced ? 'synced' : 'plain'
+}
+
+/**
+ * Disponibilidade sem rede: só Studio (nativeLyrics). Catálogo global fica
+ * `unknown` até o usuário clicar e `loadLiveLyrics` buscar no lrclib.
+ */
+export function localLyricsAvailability(track: LiveLyricsTrack): LyricsAvailability {
+  if (!track.nativeLyrics?.trim()) return 'unknown'
+  return lyricsAvailability(fromNativeLyrics(track.nativeLyrics))
 }
 
 /** Busca binária do verso ativo para o relógio da prévia. */

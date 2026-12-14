@@ -2,8 +2,8 @@
  * Player YouTube IFrame (fallback `mode: 'youtube-embed'`) — instância única.
  *
  * O iframe é criado no 1º gesto do usuário (antes de qualquer fetch de resolve)
- * com allow="autoplay; encrypted-media", e depois só recebe loadVideoById.
- * O host precisa continuar "visível" para o Chrome: nada de display:none / 1×1px.
+ * com allow="autoplay; encrypted-media". loadVideoById / playVideo só rodam após
+ * onReady e com o iframe ainda conectado ao DOM (senão o videoId fica pendente).
  */
 
 const IFRAME_API_SRC = 'https://www.youtube.com/iframe_api'
@@ -35,6 +35,7 @@ interface YTPlayer {
   seekTo: (seconds: number, allowSeekAhead: boolean) => void
   getCurrentTime: () => number
   getDuration: () => number
+  getIframe?: () => HTMLElement
   getVideoLoadedFraction?: () => number
   getVideoData?: () => { video_id?: string }
 }
@@ -123,8 +124,30 @@ function embedSrc(): string {
   return `https://www.youtube.com/embed/?${params.toString()}`
 }
 
+/** true quando o YT.Player está pronto e o iframe ainda está no documento. */
+function isPlayerAttached(): boolean {
+  if (!player || !playerReady) return false
+  try {
+    const frame = player.getIframe?.() ?? iframe
+    return Boolean(frame?.isConnected)
+  } catch {
+    return false
+  }
+}
+
+function resetDetachedPlayer(): void {
+  iframe = null
+  player = null
+  playerReady = false
+  playerState = YT_STATE.UNSTARTED
+}
+
 function createIframe(): void {
-  if (iframe || !host) return
+  if (!host) return
+  if (iframe && !iframe.isConnected) resetDetachedPlayer()
+  // Já há iframe (ou criação em andamento) — não duplica.
+  if (iframe) return
+
   const el = document.createElement('iframe')
   el.setAttribute('allow', IFRAME_ALLOW)
   el.setAttribute('title', 'Azuri YouTube audio')
@@ -140,33 +163,40 @@ function createIframe(): void {
 
   void loadYoutubeIframeApi().then((YT) => {
     if (iframe !== el || player) return
-    player = new YT.Player(el, {
-      // Sem origin o postMessage da IFrame API mira youtube.com e o navegador bloqueia
-      playerVars: { origin: window.location.origin },
-      events: {
-        onReady: () => {
-          playerReady = true
-          applyVolume()
-          applyPending()
+    try {
+      player = new YT.Player(el, {
+        // Sem origin o postMessage da IFrame API mira youtube.com e o navegador bloqueia
+        playerVars: { origin: window.location.origin },
+        events: {
+          onReady: () => {
+            playerReady = true
+            applyVolume()
+            applyPending()
+          },
+          onStateChange: (event) => {
+            playerState = event.data
+            if (!currentVideoId) return
+            handlers.onStateChange?.(event.data)
+          },
+          onError: (event) => {
+            if (!currentVideoId) return
+            handlers.onError?.(event.data)
+          },
         },
-        onStateChange: (event) => {
-          playerState = event.data
-          if (!currentVideoId) return
-          handlers.onStateChange?.(event.data)
-        },
-        onError: (event) => {
-          if (!currentVideoId) return
-          handlers.onError?.(event.data)
-        },
-      },
-    })
+      })
+    } catch (error) {
+      console.warn('[Azuri] YouTube embed: falha ao criar YT.Player', error)
+      resetDetachedPlayer()
+    }
   })
 }
 
-/** Container visível (renderizado pelo React) onde o iframe é anexado. */
+/** Container React onde o iframe é anexado — deve permanecer montado. */
 export function registerYoutubeEmbedHost(el: HTMLDivElement | null): void {
   host = el
-  if (el && preinitRequested) createIframe()
+  if (!el) return
+  if (iframe && !iframe.isConnected) resetDetachedPlayer()
+  if (preinitRequested) createIframe()
 }
 
 /**
@@ -184,35 +214,44 @@ export function setYoutubeEmbedHandlers(next: YoutubeEmbedHandlers): void {
 }
 
 function applyVolume(): void {
-  if (!player || !playerReady) return
+  if (!isPlayerAttached()) return
   try {
     if (volumeState.muted || volumeState.volume <= 0) {
-      player.mute()
-      player.setVolume(0)
+      player!.mute()
+      player!.setVolume(0)
       return
     }
-    player.unMute()
-    player.setVolume(Math.round(volumeState.volume * 100))
+    player!.unMute()
+    player!.setVolume(Math.round(volumeState.volume * 100))
   } catch {
     // player ainda inicializando
   }
 }
 
+/**
+ * Consome o videoId pendente só com onReady + iframe.isConnected.
+ * Se ainda não estiver anexado, mantém `pending` para o próximo onReady/retry.
+ */
 function applyPending(): void {
-  if (!player || !playerReady || !pending) return
+  if (!pending) return
+  if (!isPlayerAttached()) return
   const { videoId, autoplay } = pending
   pending = null
   try {
     if (autoplay) {
-      player.loadVideoById(videoId)
+      player!.loadVideoById(videoId)
       applyVolume()
-      player.playVideo()
+      player!.playVideo()
     } else {
-      player.cueVideoById(videoId)
+      player!.cueVideoById(videoId)
       applyVolume()
     }
   } catch (error) {
     console.warn('[Azuri] YouTube embed: falha ao carregar vídeo', error)
+    // Recoloca na fila se o DOM foi desconectado no meio da chamada.
+    if (!isPlayerAttached()) {
+      pending = { videoId, autoplay }
+    }
   }
 }
 
@@ -221,26 +260,28 @@ export function loadYoutubeEmbedVideo(
   videoId: string,
   options: { autoplay: boolean },
 ): void {
-  if (currentVideoId === videoId && !pending) {
+  if (currentVideoId === videoId && !pending && isPlayerAttached()) {
     if (options.autoplay) playYoutubeEmbed()
     return
   }
   currentVideoId = videoId
   playerState = YT_STATE.UNSTARTED
+  // Guarda o videoId até onReady + iframe conectado.
   pending = { videoId, autoplay: options.autoplay }
-  if (!iframe) preinitYoutubeEmbedPlayer()
+  if (!iframe?.isConnected) preinitYoutubeEmbedPlayer()
   applyPending()
 }
 
 export function playYoutubeEmbed(): void {
   if (pending) {
     pending.autoplay = true
+    applyPending()
     return
   }
-  if (!player || !playerReady || !currentVideoId) return
+  if (!isPlayerAttached() || !currentVideoId) return
   try {
     applyVolume()
-    player.playVideo()
+    player!.playVideo()
   } catch {
     // ignore
   }
@@ -251,9 +292,9 @@ export function pauseYoutubeEmbed(): void {
     pending.autoplay = false
     return
   }
-  if (!player || !playerReady || !currentVideoId) return
+  if (!isPlayerAttached() || !currentVideoId) return
   try {
-    player.pauseVideo()
+    player!.pauseVideo()
   } catch {
     // ignore
   }
@@ -264,12 +305,17 @@ export function stopYoutubeEmbed(): void {
   if (!currentVideoId) return
   currentVideoId = null
   playerState = YT_STATE.UNSTARTED
-  if (!player || !playerReady) return
+  if (!isPlayerAttached()) return
   try {
-    player.stopVideo()
+    player!.stopVideo()
   } catch {
     // ignore
   }
+}
+
+/** true após onReady com iframe ainda no DOM. */
+export function isYoutubeEmbedReady(): boolean {
+  return isPlayerAttached()
 }
 
 export function setYoutubeEmbedVolume(volume: number, muted: boolean): void {
@@ -278,11 +324,11 @@ export function setYoutubeEmbedVolume(volume: number, muted: boolean): void {
 }
 
 export function seekYoutubeEmbed(fraction: number): boolean {
-  if (!player || !playerReady || !currentVideoId) return false
+  if (!isPlayerAttached() || !currentVideoId) return false
   try {
-    const duration = player.getDuration()
+    const duration = player!.getDuration()
     if (!Number.isFinite(duration) || duration <= 0) return false
-    player.seekTo(Math.max(0, Math.min(1, fraction)) * duration, true)
+    player!.seekTo(Math.max(0, Math.min(1, fraction)) * duration, true)
     return true
   } catch {
     return false
@@ -291,11 +337,11 @@ export function seekYoutubeEmbed(fraction: number): boolean {
 
 /** Seek absoluto em segundos (prévias 0–30s / restart). */
 export function seekYoutubeEmbedSeconds(seconds: number): boolean {
-  if (!player || !playerReady || !currentVideoId) return false
+  if (!isPlayerAttached() || !currentVideoId) return false
   try {
-    const duration = Number(player.getDuration()) || 0
+    const duration = Number(player!.getDuration()) || 0
     const max = duration > 0 ? duration : Number.POSITIVE_INFINITY
-    player.seekTo(Math.max(0, Math.min(seconds, max)), true)
+    player!.seekTo(Math.max(0, Math.min(seconds, max)), true)
     return true
   } catch {
     return false
@@ -304,7 +350,12 @@ export function seekYoutubeEmbedSeconds(seconds: number): boolean {
 
 /** YT.Player em reprodução (state === 1) com um vídeo do fallback carregado. */
 export function isYoutubeEmbedPlaying(): boolean {
-  return Boolean(currentVideoId) && !pending && playerState === YT_STATE.PLAYING
+  return (
+    Boolean(currentVideoId) &&
+    !pending &&
+    isPlayerAttached() &&
+    playerState === YT_STATE.PLAYING
+  )
 }
 
 /** Estado bruto do YT.Player (−1…5). */
@@ -318,14 +369,14 @@ export function getYoutubeEmbedProgress(): {
   /** Vídeo que o YT.Player de fato carregou (null = API não informou). */
   loadedVideoId: string | null
 } {
-  if (!player || !playerReady || !currentVideoId || pending) {
+  if (!isPlayerAttached() || !currentVideoId || pending) {
     return { currentTime: 0, duration: 0, loadedVideoId: null }
   }
   try {
     return {
-      currentTime: Number(player.getCurrentTime()) || 0,
-      duration: Number(player.getDuration()) || 0,
-      loadedVideoId: player.getVideoData?.()?.video_id || null,
+      currentTime: Number(player!.getCurrentTime()) || 0,
+      duration: Number(player!.getDuration()) || 0,
+      loadedVideoId: player!.getVideoData?.()?.video_id || null,
     }
   } catch {
     return { currentTime: 0, duration: 0, loadedVideoId: null }
@@ -334,9 +385,9 @@ export function getYoutubeEmbedProgress(): {
 
 /** Fração 0–1 já bufferizada no YT.Player (getVideoLoadedFraction). */
 export function getYoutubeEmbedLoadedFraction(): number {
-  if (!player || !playerReady || !currentVideoId || pending) return 0
+  if (!isPlayerAttached() || !currentVideoId || pending) return 0
   try {
-    const fraction = player.getVideoLoadedFraction?.()
+    const fraction = player!.getVideoLoadedFraction?.()
     if (typeof fraction !== 'number' || !Number.isFinite(fraction)) return 0
     return Math.min(1, Math.max(0, fraction))
   } catch {

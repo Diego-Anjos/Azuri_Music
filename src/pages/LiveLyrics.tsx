@@ -294,7 +294,7 @@ function ResultsPanel({
             <LyricsResultRow
               key={track.id}
               track={track}
-              availability={search.availability[track.id] ?? 'checking'}
+              availability={search.availability[track.id] ?? 'unknown'}
               isSelected={track.id === selectedId}
               onSelect={() => onSelect(track)}
             />
