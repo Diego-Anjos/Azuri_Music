@@ -224,11 +224,10 @@ export const APPWRITE_PULSE_READINGS_TABLE_ID = PULSE_READINGS_TABLE_ID
 /**
  * Tabela playlists (azuri_db) — playlists do usuário (isolamento por user_id).
  * Override: VITE_APPWRITE_PLAYLISTS_TABLE_ID
- * Fallback: custom ID `playlists` (nome da tabela no Console).
  */
 export const PLAYLISTS_TABLE_ID = envTableId(
   import.meta.env.VITE_APPWRITE_PLAYLISTS_TABLE_ID,
-  'playlists',
+  '6b1ff00f002a09e7b941',
 )
 
 export const APPWRITE_PLAYLISTS_TABLE_ID = PLAYLISTS_TABLE_ID
@@ -236,11 +235,10 @@ export const APPWRITE_PLAYLISTS_TABLE_ID = PLAYLISTS_TABLE_ID
 /**
  * Tabela playlist_tracks (azuri_db) — faixas de cada playlist.
  * Override: VITE_APPWRITE_PLAYLIST_TRACKS_TABLE_ID
- * Fallback: custom ID `playlist_tracks`.
  */
 export const PLAYLIST_TRACKS_TABLE_ID = envTableId(
   import.meta.env.VITE_APPWRITE_PLAYLIST_TRACKS_TABLE_ID,
-  'playlist_tracks',
+  '6b1ff16e003b3e026727',
 )
 
 export const APPWRITE_PLAYLIST_TRACKS_TABLE_ID = PLAYLIST_TRACKS_TABLE_ID

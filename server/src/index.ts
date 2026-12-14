@@ -9302,10 +9302,10 @@ function resolveAppwriteServerConfig(): {
       '6b12f4d2002d57e3bcc6',
     process.env.APPWRITE_PLAYLISTS_TABLE_ID ||
       process.env.VITE_APPWRITE_PLAYLISTS_TABLE_ID ||
-      'playlists',
+      '6b1ff00f002a09e7b941',
     process.env.APPWRITE_PLAYLIST_TRACKS_TABLE_ID ||
       process.env.VITE_APPWRITE_PLAYLIST_TRACKS_TABLE_ID ||
-      'playlist_tracks',
+      '6b1ff16e003b3e026727',
   ]
     .map((id) => String(id || '').trim())
     .filter(Boolean)
