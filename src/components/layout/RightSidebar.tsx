@@ -1122,21 +1122,47 @@ export function RightSidebar({
             ])
       const first = album?.tracks?.[0]
       if (first?.id) {
-        const playerTrack = albumTrackToPlayerTrack(first, release)
-        const queue = (album.tracks as Array<{
-          id: string
-          name: string
+        const normalizeAlbumTrack = (track: {
+          id?: string | null
+          name?: string | null
           duration_ms?: number
-          artists?: Array<{ id?: string; name: string }>
+          artists?: Array<{ id?: string | null; name?: string | null }> | null
           album?: {
-            id?: string
-            name?: string
+            id?: string | null
+            name?: string | null
             images?: Array<{ url: string }> | null
-            release_date?: string
-          }
-        }>)
+            release_date?: string | null
+          } | null
+        }) =>
+          albumTrackToPlayerTrack(
+            {
+              id: String(track.id ?? ''),
+              name: String(track.name ?? ''),
+              duration_ms: track.duration_ms,
+              artists: (track.artists ?? []).map((a) => ({
+                id: String(a.id ?? ''),
+                name: String(a.name ?? ''),
+              })),
+              album: track.album
+                ? {
+                    id: track.album.id != null ? String(track.album.id) : undefined,
+                    name:
+                      track.album.name != null ? String(track.album.name) : undefined,
+                    images: track.album.images ?? undefined,
+                    release_date:
+                      track.album.release_date != null
+                        ? String(track.album.release_date)
+                        : undefined,
+                  }
+                : undefined,
+            },
+            release,
+          )
+
+        const playerTrack = normalizeAlbumTrack(first)
+        const queue = (album?.tracks ?? [])
           .filter((t) => t?.id)
-          .map((t) => albumTrackToPlayerTrack(t, release))
+          .map((t) => normalizeAlbumTrack(t))
         await playTrack(playerTrack, queue.length > 0 ? queue : [playerTrack])
         return
       }
