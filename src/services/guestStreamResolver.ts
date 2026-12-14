@@ -1,10 +1,22 @@
 import { buildStreamProxyUrl, type StreamProxyParams } from './audioSettingsService'
 import type { ExploreTrack } from './exploreCatalog'
-import { resolveAudioStream, type ResolveYoutubeOptions } from './youtubeResolveService'
+import {
+  resolveAudioStream,
+  type ResolvedAudioMatch,
+  type ResolveYoutubeOptions,
+} from './youtubeResolveService'
+
+/** Alias pedido: mesma consulta a `/api/stream/resolve`. */
+export const resolveTrackStream = resolveAudioStream
 
 export type GuestStreamSources = {
   /** URLs em ordem de tentativa: a próxima entra se o <audio> der erro. */
   urls: string[]
+  /**
+   * Fallback youtube-embed (anti-bot): sem URL de /api/stream — tocar via
+   * YT.Player oculto quando preview_url falha ou está vazia.
+   */
+  youtubeEmbedVideoId?: string
 }
 
 type RecoveryOptions = Pick<
@@ -28,11 +40,23 @@ const SOUNDCLOUD_TRANSCODE: RecoveryOptions = {
   forceTranscode: true,
 }
 
+function embedVideoId(match: ResolvedAudioMatch | null | undefined): string | null {
+  const id = match?.videoId?.trim()
+  if (!id) return null
+  if (match?.mode === 'youtube-embed') return id
+  return null
+}
+
+function isProxyable(match: ResolvedAudioMatch | null | undefined): boolean {
+  return Boolean(match?.videoId) && match?.mode !== 'youtube-embed'
+}
+
 /**
  * Mesmo pipeline do player principal (usePlayerStore.startPlayback +
  * handleStreamLoadFailure): resolve no :3001 e toca pelo proxy /api/stream.
- * Studio/vitrine tocam o audioUrl direto; o preview_url do Spotify (quase
- * sempre null) só entra quando o :3001 não encontra nenhuma fonte.
+ * Studio/vitrine tocam o audioUrl direto; preview_url do Spotify entra como
+ * 1ª tentativa; se o resolve vier como youtube-embed, devolve o videoId para
+ * o YT.Player oculto das prévias.
  */
 export async function resolveGuestStream(
   track: ExploreTrack,
@@ -59,16 +83,17 @@ export async function resolveGuestStream(
     buildStreamProxyUrl({ ...baseParams, ...options })
 
   const urls: string[] = []
+  let youtubeEmbedVideoId: string | undefined
 
-  // Prévia usa só <audio> — youtube-embed (anti-bot) não tem URL de /api/stream
-  const isProxyable = (match: Awaited<ReturnType<typeof resolveAudioStream>>) =>
-    Boolean(match?.videoId) && match?.mode !== 'youtube-embed'
+  // Prévia do Spotify (quando existe) tenta primeiro no <audio>
+  if (track.previewUrl) urls.push(track.previewUrl)
 
-  const primary = await resolveAudioStream(resolveTrack, { signal }).catch(() => null)
+  const primary = await resolveTrackStream(resolveTrack, { signal }).catch(() => null)
   if (signal.aborted) return null
 
-  if (primary?.mode === 'youtube-embed') {
-    // Sem /api/stream nem recovery SoundCloud — só a prévia do Spotify
+  const primaryEmbed = embedVideoId(primary)
+  if (primaryEmbed) {
+    youtubeEmbedVideoId = primaryEmbed
   } else if (isProxyable(primary)) {
     urls.push(proxyUrl())
     if (primary?.source === 'soundcloud') {
@@ -78,16 +103,20 @@ export async function resolveGuestStream(
     }
   } else {
     // Validação local rígida rejeitou (ou 404): recovery do backend aceita match frouxo.
-    const recovery = await resolveAudioStream(resolveTrack, {
+    const recovery = await resolveTrackStream(resolveTrack, {
       signal,
       ...YOUTUBE_RECOVERY,
     }).catch(() => null)
     if (signal.aborted) return null
-    if (isProxyable(recovery)) {
+
+    const recoveryEmbed = embedVideoId(recovery)
+    if (recoveryEmbed) {
+      youtubeEmbedVideoId = recoveryEmbed
+    } else if (isProxyable(recovery)) {
       urls.push(proxyUrl(YOUTUBE_RECOVERY), proxyUrl(SOUNDCLOUD_RECOVERY))
     }
   }
 
-  if (track.previewUrl) urls.push(track.previewUrl)
-  return urls.length > 0 ? { urls } : null
+  if (urls.length === 0 && !youtubeEmbedVideoId) return null
+  return { urls, youtubeEmbedVideoId }
 }

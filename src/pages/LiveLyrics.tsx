@@ -7,6 +7,7 @@ import { LandingFooter } from '../components/landing/LandingFooter'
 import { LandingHeader, type LandingNavTarget } from '../components/landing/LandingHeader'
 import { LyricsResultRow } from '../components/liveLyrics/LyricsResultRow'
 import { LyricsStage } from '../components/liveLyrics/LyricsStage'
+import { YoutubeEmbedHost } from '../components/layout/YoutubeEmbedHost'
 import { useAuth } from '../contexts/AuthContext'
 import { useGuestPreview } from '../hooks/useGuestPreview'
 import {
@@ -107,6 +108,7 @@ export function LiveLyrics() {
 
   return (
     <div className="min-h-dvh w-full max-w-full overflow-x-hidden bg-[#080B12] text-[#F8FAFC] supports-[overflow:clip]:overflow-x-clip">
+      <YoutubeEmbedHost />
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(34,211,238,0.08),_transparent_55%)]" />
 
       <LandingHeader

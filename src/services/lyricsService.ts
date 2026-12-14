@@ -1,10 +1,22 @@
 import { STREAM_API_URL } from '../lib/apiConfig'
+import {
+  APPWRITE_DATABASE_ID,
+  ID,
+  LYRICS_CACHE_TABLE_ID,
+  Permission,
+  Query,
+  Role,
+  tablesDB,
+} from '../lib/appwrite'
 
 const API_BASE = STREAM_API_URL
 const LYRICS_API = `${API_BASE}/api/lyrics`
 const LYRICS_SEARCH_API = `${API_BASE}/api/lyrics/search`
 const LYRICS_CANDIDATE_API = `${API_BASE}/api/lyrics/candidate`
 const LYRICS_AI_SYNC_API = `${API_BASE}/api/lyrics/ai-sync`
+
+/** Lookup compartilhado deve responder rápido — senão segue a cascata local/rede. */
+const APPWRITE_LYRICS_LOOKUP_MS = 150
 
 function lyricsDebug(step: string, status: string, detail?: unknown) {
   if (detail !== undefined) {
@@ -518,6 +530,227 @@ export function buildLyricsTrackKey(
 ): string {
   const q = normalizeTrackQuery(title, artist)
   return `${trackId}:${q.titleExact}:${q.artistExact}`
+}
+
+/**
+ * Chave compartilhada Appwrite lyrics_cache: `artist::title` normalizados.
+ * Independente do Spotify/Deezer trackId — todos os usuários reutilizam o mesmo row.
+ */
+export function buildSharedLyricsTrackKey(
+  artist: string,
+  title: string,
+): string {
+  const q = normalizeTrackQuery(title, artist)
+  const artistKey = normalizeArtistForMatch(q.artistExact || q.artist)
+  const titleKey = normalizeStrictTitle(q.title || q.titleExact)
+  return `${artistKey}::${titleKey}`
+}
+
+type SharedLyricsCacheRow = {
+  $id: string
+  track_key?: string
+  synced_json?: string | null
+  source?: string | null
+  plain_lyrics?: string | null
+  is_ai_synced?: boolean | null
+  updated_at?: string | number | null
+}
+
+type SharedSyncedJson = {
+  lines: LyricLine[]
+  synced?: boolean
+  isEstimated?: boolean
+  isAiSynced?: boolean
+  needsGeminiSync?: boolean
+  plainText?: string | null
+  source?: string
+  suggestedOffset?: number
+  lrcDuration?: number | null
+}
+
+function parseSharedSyncedJson(raw: unknown): SharedSyncedJson | null {
+  if (raw == null) return null
+  try {
+    const parsed =
+      typeof raw === 'string'
+        ? (JSON.parse(raw) as SharedSyncedJson)
+        : (raw as SharedSyncedJson)
+    if (!parsed || typeof parsed !== 'object') return null
+    if (!Array.isArray(parsed.lines) || parsed.lines.length === 0) return null
+    const lines = parsed.lines
+      .map((line) => ({
+        time: Number((line as LyricLine).time),
+        text: String((line as LyricLine).text ?? '').trim(),
+      }))
+      .filter(
+        (line) => line.text && Number.isFinite(line.time) && line.time >= 0,
+      )
+    if (lines.length === 0) return null
+    return { ...parsed, lines }
+  } catch {
+    return null
+  }
+}
+
+function sharedJsonToLyricsResult(
+  parsed: SharedSyncedJson,
+  durationSec?: number,
+): LyricsResult | null {
+  const isAiSynced = parsed.isAiSynced === true
+  const isEstimated = !isAiSynced && parsed.isEstimated === true
+  const result: LyricsResult = {
+    lines: parsed.lines,
+    synced: true,
+    isEstimated,
+    needsGeminiSync: isAiSynced
+      ? false
+      : parsed.needsGeminiSync === true || isEstimated,
+    isAiSynced,
+    plainText: parsed.plainText?.trim() || parsed.lines.map((l) => l.text).join('\n'),
+    source: parsed.source || (isAiSynced ? 'gemini' : 'lrclib-synced'),
+    suggestedOffset: parsed.suggestedOffset,
+    lrcDuration: parsed.lrcDuration,
+  }
+  if (isAiSyncCoverageStale(result, durationSec)) return null
+  // Cache compartilhado só serve sync definitivo (não proporcional)
+  if (result.isEstimated || result.needsGeminiSync) return null
+  return result
+}
+
+/**
+ * Consulta lyrics_cache no Appwrite por track_key.
+ * Timeout rígido de 150ms — se demorar, segue LRCLIB/backend.
+ */
+async function fetchSharedLyricsFromAppwrite(
+  sharedKey: string,
+  durationSec?: number,
+): Promise<LyricsResult | null> {
+  if (!LYRICS_CACHE_TABLE_ID || !sharedKey.includes('::')) return null
+
+  const lookup = (async (): Promise<LyricsResult | null> => {
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: LYRICS_CACHE_TABLE_ID,
+      queries: [Query.equal('track_key', sharedKey), Query.limit(1)],
+    })
+    const row = result.rows[0] as unknown as SharedLyricsCacheRow | undefined
+    if (!row?.synced_json) return null
+    const parsed = parseSharedSyncedJson(row.synced_json)
+    if (!parsed) return null
+    if (row.is_ai_synced === true) parsed.isAiSynced = true
+    if (row.source?.trim()) parsed.source = row.source.trim()
+    if (row.plain_lyrics?.trim() && !parsed.plainText) {
+      parsed.plainText = row.plain_lyrics.trim()
+    }
+    return sharedJsonToLyricsResult(parsed, durationSec)
+  })()
+
+  const timedOut = new Promise<null>((resolve) => {
+    window.setTimeout(() => resolve(null), APPWRITE_LYRICS_LOOKUP_MS)
+  })
+
+  try {
+    const hit = await Promise.race([lookup, timedOut])
+    if (hit) {
+      lyricsDebug('appwrite.lyrics_cache', 'hit', { track_key: sharedKey })
+    } else {
+      lyricsDebug('appwrite.lyrics_cache', 'miss', { track_key: sharedKey })
+    }
+    return hit
+  } catch (error) {
+    lyricsWarn('appwrite.lyrics_cache', error)
+    return null
+  }
+}
+
+function isAppwriteConflictError(error: unknown): boolean {
+  const err = error as { code?: number | string; message?: string; type?: string }
+  const code = String(err?.code ?? '')
+  const type = String(err?.type ?? '').toLowerCase()
+  const message = String(err?.message ?? error ?? '').toLowerCase()
+  return (
+    code === '409' ||
+    type.includes('conflict') ||
+    /unique|duplicate|conflict|already exists|document_already_exists|row_already_exists/.test(
+      `${message} ${type}`,
+    )
+  )
+}
+
+/**
+ * Salva/atualiza lyrics_cache após sync LRCLIB ou Gemini.
+ * Conflitos (outro usuário gravou a mesma faixa) são ignorados.
+ */
+function persistSharedLyricsToAppwrite(
+  sharedKey: string,
+  lyrics: LyricsResult,
+): void {
+  if (!LYRICS_CACHE_TABLE_ID || !sharedKey.includes('::')) return
+  // Só sync definitivo — nunca timestamps proporcionais
+  if (!lyrics.synced || lyrics.isEstimated || lyrics.needsGeminiSync) return
+  if (lyrics.lines.length === 0) return
+
+  const payload = {
+    track_key: sharedKey,
+    synced_json: JSON.stringify({
+      lines: lyrics.lines,
+      synced: true,
+      isEstimated: false,
+      isAiSynced: lyrics.isAiSynced === true,
+      needsGeminiSync: false,
+      plainText: lyrics.plainText,
+      source: lyrics.source,
+      suggestedOffset: lyrics.suggestedOffset,
+      lrcDuration: lyrics.lrcDuration,
+    } satisfies SharedSyncedJson),
+    source: String(lyrics.source || '').slice(0, 64),
+    plain_lyrics: (lyrics.plainText || '').slice(0, 100_000),
+    is_ai_synced: lyrics.isAiSynced === true,
+    updated_at: new Date().toISOString(),
+  }
+
+  const permissions = [
+    Permission.read(Role.any()),
+    Permission.update(Role.any()),
+    Permission.delete(Role.any()),
+  ]
+
+  void (async () => {
+    try {
+      const existing = await tablesDB.listRows({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: LYRICS_CACHE_TABLE_ID,
+        queries: [Query.equal('track_key', sharedKey), Query.limit(1)],
+      })
+      const row = existing.rows[0] as unknown as SharedLyricsCacheRow | undefined
+      if (row?.$id) {
+        await tablesDB.updateRow({
+          databaseId: APPWRITE_DATABASE_ID,
+          tableId: LYRICS_CACHE_TABLE_ID,
+          rowId: row.$id,
+          data: payload,
+        })
+        lyricsDebug('appwrite.lyrics_cache', 'updated', { track_key: sharedKey })
+        return
+      }
+      await tablesDB.createRow({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: LYRICS_CACHE_TABLE_ID,
+        rowId: ID.unique(),
+        data: payload,
+        permissions,
+      })
+      lyricsDebug('appwrite.lyrics_cache', 'created', { track_key: sharedKey })
+    } catch (error) {
+      if (isAppwriteConflictError(error)) {
+        lyricsDebug('appwrite.lyrics_cache', 'conflict-ignored', {
+          track_key: sharedKey,
+        })
+        return
+      }
+      lyricsWarn('appwrite.lyrics_cache.write', error)
+    }
+  })()
 }
 
 type SessionLyricsEntry = LyricsResult | 'not_found'
@@ -2185,6 +2418,26 @@ export async function fetchLyrics(input: {
     return null
   }
 
+  // 1b) Appwrite lyrics_cache compartilhado — antes de LRCLIB / Render / Gemini
+  const sharedKey = buildSharedLyricsTrackKey(cleanArtist, cleanTitle)
+  if (!forceRefresh && LYRICS_CACHE_TABLE_ID) {
+    const sharedHit = await fetchSharedLyricsFromAppwrite(
+      sharedKey,
+      durationSec,
+    )
+    if (sharedHit) {
+      writeMemoryLyrics(input.trackId, sharedHit)
+      writeLyricsSession(trackKey, sharedHit)
+      writeLyricsCache(input.trackId, {
+        syncedLyrics: linesToLrc(sharedHit.lines),
+        plainLyrics: sharedHit.plainText,
+        source: String(sharedHit.source || 'appwrite'),
+        isAiSynced: sharedHit.isAiSynced === true,
+      })
+      return sharedHit
+    }
+  }
+
   // Duração estável (inteiro) — evita re-get 233↔234 por flicker do YouTube
   const stableDurationSec =
     durationSec != null && durationSec > 0
@@ -2257,6 +2510,19 @@ export async function fetchLyrics(input: {
           )
         } catch (err) {
           lyricsWarn('cache.write', err)
+        }
+        // LRCLIB (ou backend) com LRC real → compartilha no Appwrite
+        const sourceLower = String(result.source || '').toLowerCase()
+        const isLrclibSynced =
+          Boolean(winner.syncedLyrics?.trim()) &&
+          (sourceLower.includes('lrclib-synced') ||
+            sourceLower.includes('lrclib'))
+        if (
+          isLrclibSynced &&
+          !result.isEstimated &&
+          !result.needsGeminiSync
+        ) {
+          persistSharedLyricsToAppwrite(sharedKey, result)
         }
         lyricsDebug('parallel', 'done', {
           source: result.source,
@@ -2613,6 +2879,11 @@ export async function syncLyricsWithGemini(
         lyrics,
       )
       writeMemoryLyrics(track.id, lyrics)
+      // Gemini AI Sync concluído → cache compartilhado Appwrite
+      persistSharedLyricsToAppwrite(
+        buildSharedLyricsTrackKey(artist, cleanTitle),
+        lyrics,
+      )
       notifyAiLyricsSynced(track.id, lyrics)
 
       lyricsDebug('backend.ai-sync', 'hit', {

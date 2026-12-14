@@ -1,5 +1,6 @@
 import { STREAM_API_URL } from '../lib/apiConfig'
 import { fetchWithColdStartRetry } from '../lib/apiFetch'
+import { registerSecondaryRequest } from '../lib/navigationPriority'
 import { getAudioSettings } from './audioSettingsService'
 
 const RESOLVE_URL = `${STREAM_API_URL}/api/stream/resolve`
@@ -527,18 +528,42 @@ export async function resolveAudioStream(
     }
   }
 
-  const params = buildResolveSearchParams(track, options)
+  // Prefetch de fila = secundário: abortável ao abrir Artista/Álbum
+  let prefetchUnregister: (() => void) | null = null
+  let resolveOptions = options
+  if (options.prefetch) {
+    const prefetchController = new AbortController()
+    prefetchUnregister = registerSecondaryRequest(prefetchController, 'prefetch')
+    const parent = options.signal
+    if (parent) {
+      const onParentAbort = () => {
+        try {
+          prefetchController.abort(parent.reason)
+        } catch {
+          // ignore
+        }
+      }
+      if (parent.aborted) onParentAbort()
+      else parent.addEventListener('abort', onParentAbort, { once: true })
+    }
+    resolveOptions = { ...options, signal: prefetchController.signal }
+  }
+
+  const params = buildResolveSearchParams(track, resolveOptions)
   const inFlightKey = `${cacheKey(track)}?${params.toString()}`
   let shared = resolveInFlight.get(inFlightKey)
   if (!shared) {
-    shared = fetchResolvedMatch(track, options, params).finally(() => {
+    shared = fetchResolvedMatch(track, resolveOptions, params).finally(() => {
+      prefetchUnregister?.()
       if (resolveInFlight.get(inFlightKey) === shared) {
         resolveInFlight.delete(inFlightKey)
       }
     })
     resolveInFlight.set(inFlightKey, shared)
+  } else {
+    prefetchUnregister?.()
   }
-  return raceWithSignal(shared, options.signal)
+  return raceWithSignal(shared, resolveOptions.signal)
 }
 
 /**
@@ -570,9 +595,11 @@ async function fetchResolvedMatch(
   params: URLSearchParams,
 ): Promise<ResolvedAudioMatch | null> {
   try {
+    if (options.signal?.aborted) return null
+
     const response = await fetchWithColdStartRetry(
       `${RESOLVE_URL}?${params.toString()}`,
-      { headers: { Accept: 'application/json' } },
+      { headers: { Accept: 'application/json' }, signal: options.signal },
     )
 
     let data: ResolveResponse | null = null
@@ -585,7 +612,7 @@ async function fetchResolvedMatch(
     } else {
       const legacy = await fetch(
         `${STREAM_BASE}?${params.toString()}&resolve=1`,
-        { headers: { Accept: 'application/json' } },
+        { headers: { Accept: 'application/json' }, signal: options.signal },
       )
       if (legacy.status === 404) return null
       if (!legacy.ok) {

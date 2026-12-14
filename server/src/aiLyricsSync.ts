@@ -22,6 +22,12 @@ import {
   safePlayDlYoutubeSearch,
   ytDlpCookieArgs,
 } from './youtubeGuard.js'
+import { LRUCache } from './memoryCache.js'
+import {
+  HeavyTaskOverloadedError,
+  isHeavyTaskOverloaded,
+  runHeavyTask,
+} from './heavyTaskLimiter.js'
 
 const SERVER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CACHE_DIR = resolve(SERVER_ROOT, 'cache')
@@ -106,23 +112,26 @@ type AiSyncCacheStore = Record<
   }
 >
 
-const memoryCache = new Map<
-  string,
-  {
-    syncedLines: AiSyncedLine[]
-    durationSeconds?: number
-    expectedLineCount?: number
-    audioSynced?: boolean
-  }
->()
+type AiSyncMemoryEntry = {
+  syncedLines: AiSyncedLine[]
+  durationSeconds?: number
+  expectedLineCount?: number
+  audioSynced?: boolean
+}
+
+/** Sync Gemini: máx. 1000, TTL 24h. */
+const memoryCache = new LRUCache<string, AiSyncMemoryEntry>(
+  1000,
+  24 * 60 * 60 * 1000,
+)
 
 type CapturedAudio = { base64: string; mimeType: string; bytes: number }
 
 /** Cache temporário de áudio por trackId — evita re-download em retries. */
-const audioBufferCache = new Map<
-  string,
-  CapturedAudio & { cachedAt: number }
->()
+const audioBufferCache = new LRUCache<string, CapturedAudio>(
+  200,
+  AUDIO_CACHE_TTL_MS,
+)
 
 function cacheKey(artist: string, title: string): string {
   // v8 — invalida syncs antigos / proportional-fallback / flash-lite 404
@@ -143,19 +152,15 @@ function readAudioBufferCache(trackId?: string): CapturedAudio | null {
   if (!trackId) return null
   const hit = audioBufferCache.get(trackId)
   if (!hit) return null
-  if (Date.now() - hit.cachedAt > AUDIO_CACHE_TTL_MS) {
-    audioBufferCache.delete(trackId)
-    return null
-  }
   console.log(
-    `[AI-Sync] Cache de áudio hit trackId=${trackId} (${hit.bytes} bytes)`,
+    `[AI-Sync] Cache de áudio hit trackId=${trackId} (${hit.value.bytes} bytes)`,
   )
-  return { base64: hit.base64, mimeType: hit.mimeType, bytes: hit.bytes }
+  return hit.value
 }
 
 function writeAudioBufferCache(trackId: string | undefined, audio: CapturedAudio) {
   if (!trackId) return
-  audioBufferCache.set(trackId, { ...audio, cachedAt: Date.now() })
+  audioBufferCache.set(trackId, audio)
 }
 
 function loadDiskCache(): AiSyncCacheStore {
@@ -198,7 +203,8 @@ function readCacheEntry(
   durationSeconds: number | null,
   requireAudioSynced: boolean,
 ): AiSyncedLine[] | null {
-  const mem = memoryCache.get(key)
+  const memHit = memoryCache.get(key)
+  const mem = memHit?.value
   if (mem?.syncedLines?.length) {
     if (requireAudioSynced && mem.audioSynced !== true) {
       memoryCache.delete(key)
@@ -2249,18 +2255,55 @@ export async function trySyncPlainLyricsWithGemini(input: {
     })
   }
 
-  // Orçamento: yt-dlp→arquivo→ffmpeg a partir de stream/videoId/SoundCloud
-  const audio = await captureAudioWithBudget({
-    audioUrl: input.audioUrl ?? '',
-    streamUrl,
-    title,
-    artist,
-    trackId,
-    videoId,
-    soundcloudUrl,
-    allowInternalStream:
-      requireAudio && !resolvedAudioUrl && !videoId && !soundcloudUrl,
-  })
+  // Load shedding: fila yt-dlp/ffmpeg cheia → sync leve por duração (sem áudio)
+  if (isHeavyTaskOverloaded()) {
+    console.warn(
+      '[AI-Sync] load-shed: fila pesada cheia — sync por durationSeconds (sem áudio)',
+    )
+    return trySyncPlainLyricsByDuration({
+      apiKey,
+      title,
+      artist,
+      lines,
+      durationSeconds,
+      trackId,
+      videoId,
+    })
+  }
+
+  // Orçamento: yt-dlp→arquivo→ffmpeg sob o semáforo global (sem reentrar via /api/stream)
+  let audio: CapturedAudio | null = null
+  try {
+    audio = await runHeavyTask(() =>
+      captureAudioWithBudget({
+        audioUrl: input.audioUrl ?? '',
+        streamUrl,
+        title,
+        artist,
+        trackId,
+        videoId,
+        soundcloudUrl,
+        // false: evita nest no semáforo (pipe de /api/stream)
+        allowInternalStream: false,
+      }),
+    )
+  } catch (error) {
+    if (error instanceof HeavyTaskOverloadedError) {
+      console.warn(
+        '[AI-Sync] load-shed: slot pesado indisponível — sync por durationSeconds',
+      )
+      return trySyncPlainLyricsByDuration({
+        apiKey,
+        title,
+        artist,
+        lines,
+        durationSeconds,
+        trackId,
+        videoId,
+      })
+    }
+    throw error
+  }
 
   if (!audio) {
     console.warn(

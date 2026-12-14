@@ -4,28 +4,50 @@ export const MEMORY_CACHE_TTL_MS = 30 * 60 * 1000
 
 type Entry<V> = { value: V; at: number; expiresAt: number }
 
-/** Map com TTL por entrada e teto de tamanho (descarta as mais antigas). */
-export class TtlCache<V> {
-  private readonly entries = new Map<string, Entry<V>>()
+/**
+ * Cache LRU com TTL: get promove a entrada; set descarta a mais antiga
+ * quando `maxEntries` é excedido. Dados expirados podem ser lidos via `peekStale`.
+ */
+export class LRUCache<K, V> {
+  private readonly entries = new Map<K, Entry<V>>()
 
   constructor(
-    private readonly defaultTtlMs = MEMORY_CACHE_TTL_MS,
-    private readonly maxEntries = 500,
+    private readonly maxEntries: number,
+    private readonly defaultTtlMs: number,
   ) {}
 
-  get(key: string): { value: V; ageMs: number } | null {
+  get size(): number {
+    return this.entries.size
+  }
+
+  /** HIT fresco; promove no LRU. Expirado → null (mantém entrada para peekStale). */
+  get(key: K): { value: V; ageMs: number } | null {
     const entry = this.entries.get(key)
     if (!entry) return null
     const now = Date.now()
-    if (now >= entry.expiresAt) {
-      this.entries.delete(key)
-      return null
-    }
+    if (now >= entry.expiresAt) return null
+    this.entries.delete(key)
+    this.entries.set(key, entry)
     return { value: entry.value, ageMs: now - entry.at }
   }
 
-  set(key: string, value: V, ttlMs = this.defaultTtlMs): void {
-    if (!(ttlMs > 0)) return
+  /**
+   * Lê mesmo expirado (fallback de emergência). Não promove.
+   * `fresh` indica se ainda está dentro do TTL.
+   */
+  peekStale(key: K): { value: V; ageMs: number; fresh: boolean } | null {
+    const entry = this.entries.get(key)
+    if (!entry) return null
+    const now = Date.now()
+    return {
+      value: entry.value,
+      ageMs: now - entry.at,
+      fresh: now < entry.expiresAt,
+    }
+  }
+
+  set(key: K, value: V, ttlMs = this.defaultTtlMs): void {
+    if (!(ttlMs > 0) || this.maxEntries <= 0) return
     const now = Date.now()
     this.entries.delete(key)
     this.entries.set(key, { value, at: now, expiresAt: now + ttlMs })
@@ -36,13 +58,46 @@ export class TtlCache<V> {
     }
   }
 
-  delete(key: string): void {
+  delete(key: K): void {
     this.entries.delete(key)
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+/** Alias compatível: chave string + mesmo contrato get/set/delete do TtlCache antigo. */
+export class TtlCache<V> {
+  private readonly lru: LRUCache<string, V>
+
+  constructor(
+    private readonly defaultTtlMs = MEMORY_CACHE_TTL_MS,
+    maxEntries = 500,
+  ) {
+    this.lru = new LRUCache<string, V>(maxEntries, defaultTtlMs)
+  }
+
+  get(key: string): { value: V; ageMs: number } | null {
+    return this.lru.get(key)
+  }
+
+  peekStale(key: string): { value: V; ageMs: number; fresh: boolean } | null {
+    return this.lru.peekStale(key)
+  }
+
+  set(key: string, value: V, ttlMs = this.defaultTtlMs): void {
+    this.lru.set(key, value, ttlMs)
+  }
+
+  delete(key: string): void {
+    this.lru.delete(key)
   }
 }
 
 type JsonCacheOptions = {
   ttlMs?: number
+  maxEntries?: number
   /** TTL derivado do corpo (ex.: tokens com expires_in). */
   ttlForBody?: (body: unknown) => number
 }
@@ -61,7 +116,7 @@ function withElapsedExpiry(body: unknown, ageMs: number): unknown {
 /** Cache de respostas JSON 200 de GET, chaveado pela URL original. */
 export function cacheJsonGetResponses(options: JsonCacheOptions = {}) {
   const ttlMs = options.ttlMs ?? MEMORY_CACHE_TTL_MS
-  const cache = new TtlCache<unknown>(ttlMs)
+  const cache = new TtlCache<unknown>(ttlMs, options.maxEntries ?? 500)
 
   return (req: Request, res: Response, next: NextFunction) => {
     if (req.method !== 'GET') {

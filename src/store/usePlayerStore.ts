@@ -1602,14 +1602,33 @@ function peekUpcomingTrack(state: PlayerState): PlayerTrack | null {
 
 /** Uma pré-carga por play request (evita repetir a cada tick de progresso). */
 let prefetchedForRequestId = -1
+let prefetchDelayTimer: ReturnType<typeof setTimeout> | null = null
 
 /** Segundos estáveis de reprodução antes do prefetch da próxima da fila. */
 export const UPCOMING_PREFETCH_AFTER_SEC = 5
 
 /**
+ * Atraso de rede para o prefetch: prioriza stream atual + página ativa.
+ */
+export const UPCOMING_PREFETCH_NETWORK_DELAY_MS = 2000
+
+/**
+ * Libera o slot de prefetch para nova tentativa (ex.: após abort por navegação).
+ */
+export function resetUpcomingPrefetchSlot(): void {
+  prefetchedForRequestId = -1
+  if (prefetchDelayTimer != null) {
+    clearTimeout(prefetchDelayTimer)
+    prefetchDelayTimer = null
+  }
+}
+
+/**
  * Pré-carrega o resolve da próxima faixa da fila com &prefetch=1.
  * Não interrompe o stream atual; grava no cache em memória do resolve.
  * Chamar após ~5s de reprodução estável (não no 1º frame de `playing`).
+ * Rede só dispara após UPCOMING_PREFETCH_NETWORK_DELAY_MS (prioridade ao atual).
+ * Abortável via prioritizePageNavigation() (pedido secundário).
  */
 export function prefetchUpcomingTrack(): void {
   const state = usePlayerStore.getState()
@@ -1624,7 +1643,33 @@ export function prefetchUpcomingTrack(): void {
   if (upcoming.audioUrl?.trim()) return
 
   prefetchedForRequestId = requestId
-  void resolveAudioStream(upcoming, { prefetch: true }).catch(() => undefined)
+  if (prefetchDelayTimer != null) clearTimeout(prefetchDelayTimer)
+  prefetchDelayTimer = setTimeout(() => {
+    prefetchDelayTimer = null
+    const latest = usePlayerStore.getState()
+    if (latest.playRequestId !== requestId || !latest.isPlaying) {
+      prefetchedForRequestId = -1
+      return
+    }
+    const stillUpcoming = peekUpcomingTrack(latest)
+    if (
+      !stillUpcoming ||
+      stillUpcoming.id !== upcoming.id ||
+      stillUpcoming.id === latest.currentTrack?.id
+    ) {
+      prefetchedForRequestId = -1
+      return
+    }
+    void resolveAudioStream(stillUpcoming, { prefetch: true })
+      .catch(() => undefined)
+      .finally(() => {
+        // Se abortou por navegação, permite retry quando a reprodução continuar
+        const stillSame = usePlayerStore.getState().playRequestId === requestId
+        if (!stillSame) {
+          prefetchedForRequestId = -1
+        }
+      })
+  }, UPCOMING_PREFETCH_NETWORK_DELAY_MS)
 }
 
 /** Aplica preferências externas (user_last_played / local) no store + localStorage. */

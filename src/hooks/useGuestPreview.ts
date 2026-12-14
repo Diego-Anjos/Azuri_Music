@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExploreTrack } from '../services/exploreCatalog'
 import { resolveGuestStream } from '../services/guestStreamResolver'
+import {
+  getYoutubeEmbedProgress,
+  isYoutubeEmbedPlaying,
+  loadYoutubeEmbedVideo,
+  pauseYoutubeEmbed,
+  playYoutubeEmbed,
+  preinitYoutubeEmbedPlayer,
+  seekYoutubeEmbedSeconds,
+  setYoutubeEmbedHandlers,
+  stopYoutubeEmbed,
+  YT_STATE,
+} from '../services/youtubeEmbedPlayer'
 
 export const GUEST_PREVIEW_LIMIT_SEC = 30
 
@@ -63,6 +75,8 @@ export type GuestPreview = {
   seek: (seconds: number) => boolean
 }
 
+type PlaybackEngine = 'audio' | 'youtube-embed'
+
 /**
  * A duração da faixa original manda: o trecho de 30s do Spotify tem mídia
  * curta, mas a música continua sendo limitada.
@@ -106,10 +120,15 @@ export function useGuestPreview({
   const trackRef = useRef<ExploreTrack | null>(null)
   const limitHitRef = useRef(false)
   const rafRef = useRef<number | null>(null)
+  const ytPollRef = useRef<number | null>(null)
   const onLimitRef = useRef(onLimitReached)
   const resolveAbortRef = useRef<AbortController | null>(null)
   const pendingUrlsRef = useRef<string[]>([])
-  /** Faixa cujo stream está no <audio> — o src anterior fica até haver URL válida. */
+  /** Fallback youtube-embed quando as URLs de <audio> esgotam. */
+  const pendingYoutubeEmbedRef = useRef<string | null>(null)
+  const engineRef = useRef<PlaybackEngine>('audio')
+  const youtubeVideoIdRef = useRef<string | null>(null)
+  /** Faixa cujo stream está no <audio>/YT — o src anterior fica até haver URL válida. */
   const loadedTrackIdRef = useRef<string | null>(null)
 
   const [track, setTrack] = useState<ExploreTrack | null>(null)
@@ -125,7 +144,21 @@ export function useGuestPreview({
     unlimitedRef.current = unlimited
   }, [unlimited])
 
-  const hitLimit = useCallback((audio: HTMLAudioElement) => {
+  const stopYtPoll = useCallback(() => {
+    if (ytPollRef.current != null) {
+      window.clearTimeout(ytPollRef.current)
+      ytPollRef.current = null
+    }
+  }, [])
+
+  const stopLoop = useCallback(() => {
+    if (rafRef.current != null) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+  }, [])
+
+  const hitLimitAudio = useCallback((audio: HTMLAudioElement) => {
     if (limitHitRef.current) return
     limitHitRef.current = true
     audio.pause()
@@ -136,8 +169,20 @@ export function useGuestPreview({
     if (current) onLimitRef.current?.(current)
   }, [])
 
+  const hitLimitYoutube = useCallback(() => {
+    if (limitHitRef.current) return
+    limitHitRef.current = true
+    pauseYoutubeEmbed()
+    // Reinicia a amostra para 0:00 (comportamento de prévia de 30s).
+    seekYoutubeEmbedSeconds(0)
+    setCurrentTime(GUEST_PREVIEW_LIMIT_SEC)
+    setStatus('limit')
+    const current = trackRef.current
+    if (current) onLimitRef.current?.(current)
+  }, [])
+
   /** Corta em 0:30; devolve true se a prévia acabou de ser encerrada. */
-  const enforceLimit = useCallback((): boolean => {
+  const enforceLimitAudio = useCallback((): boolean => {
     const audio = audioRef.current
     if (!audio) return false
     // timeupdate tardio do src anterior não pode mexer no progresso da próxima faixa.
@@ -151,31 +196,130 @@ export function useGuestPreview({
       unlimitedRef.current,
     )
     if (limited && t >= GUEST_PREVIEW_LIMIT_SEC) {
-      hitLimit(audio)
+      hitLimitAudio(audio)
       return true
     }
     setCurrentTime(t)
     return false
-  }, [hitLimit])
-
-  const stopLoop = useCallback(() => {
-    if (rafRef.current != null) {
-      window.cancelAnimationFrame(rafRef.current)
-      rafRef.current = null
-    }
-  }, [])
+  }, [hitLimitAudio])
 
   const startLoop = useCallback(() => {
     stopLoop()
     const tick = () => {
-      if (enforceLimit()) {
+      if (enforceLimitAudio()) {
         rafRef.current = null
         return
       }
       rafRef.current = window.requestAnimationFrame(tick)
     }
     rafRef.current = window.requestAnimationFrame(tick)
-  }, [enforceLimit, stopLoop])
+  }, [enforceLimitAudio, stopLoop])
+
+  const startYoutubePoll = useCallback(() => {
+    stopYtPoll()
+    const tick = () => {
+      if (engineRef.current !== 'youtube-embed') {
+        ytPollRef.current = null
+        return
+      }
+      if (loadedTrackIdRef.current !== trackRef.current?.id) {
+        ytPollRef.current = null
+        return
+      }
+
+      const playing = isYoutubeEmbedPlaying()
+      const { currentTime: t, duration } = getYoutubeEmbedProgress()
+      if (duration > 0) setMediaDuration(duration)
+
+      const limited = isLimitedDuration(
+        duration,
+        trackRef.current?.durationSec ?? 0,
+        unlimitedRef.current,
+      )
+      if (limited && t >= GUEST_PREVIEW_LIMIT_SEC) {
+        hitLimitYoutube()
+        ytPollRef.current = null
+        return
+      }
+
+      setCurrentTime(t)
+      ytPollRef.current = window.setTimeout(tick, playing ? 100 : 400)
+    }
+    ytPollRef.current = window.setTimeout(tick, 100)
+  }, [hitLimitYoutube, stopYtPoll])
+
+  const stopYoutubeEngine = useCallback(() => {
+    stopYtPoll()
+    if (engineRef.current === 'youtube-embed') {
+      stopYoutubeEmbed()
+      setYoutubeEmbedHandlers({})
+    }
+    youtubeVideoIdRef.current = null
+    engineRef.current = 'audio'
+  }, [stopYtPoll])
+
+  const startYoutubeEmbed = useCallback(
+    (videoId: string, trackId: string) => {
+      engineRef.current = 'youtube-embed'
+      youtubeVideoIdRef.current = videoId
+      pendingYoutubeEmbedRef.current = null
+      loadedTrackIdRef.current = trackId
+      limitHitRef.current = false
+      setCurrentTime(0)
+      setStatus('loading')
+
+      preinitYoutubeEmbedPlayer()
+      setYoutubeEmbedHandlers({
+        onStateChange: (ytState) => {
+          if (engineRef.current !== 'youtube-embed') return
+          if (loadedTrackIdRef.current !== trackRef.current?.id) return
+          if (ytState === YT_STATE.PLAYING) {
+            setStatus('playing')
+            startYoutubePoll()
+          } else if (ytState === YT_STATE.BUFFERING) {
+            setStatus('loading')
+          } else if (ytState === YT_STATE.PAUSED) {
+            stopYtPoll()
+            if (!limitHitRef.current) setStatus('paused')
+          } else if (ytState === YT_STATE.ENDED) {
+            stopYtPoll()
+            if (limitHitRef.current) return
+            if (
+              isLimitedDuration(
+                getYoutubeEmbedProgress().duration,
+                trackRef.current?.durationSec ?? 0,
+                unlimitedRef.current,
+              )
+            ) {
+              hitLimitYoutube()
+              return
+            }
+            setStatus('finished')
+          }
+        },
+        onError: () => {
+          if (engineRef.current !== 'youtube-embed') return
+          if (loadedTrackIdRef.current !== trackRef.current?.id) return
+          stopYtPoll()
+          setStatus('error')
+        },
+      })
+
+      loadYoutubeEmbedVideo(videoId, { autoplay: true })
+      startYoutubePoll()
+    },
+    [hitLimitYoutube, startYoutubePoll, stopYtPoll],
+  )
+
+  const tryFallbackYoutubeEmbed = useCallback(() => {
+    const videoId = pendingYoutubeEmbedRef.current
+    const current = trackRef.current
+    if (!videoId || !current) {
+      setStatus('error')
+      return
+    }
+    startYoutubeEmbed(videoId, current.id)
+  }, [startYoutubeEmbed])
 
   const getAudio = useCallback((): HTMLAudioElement => {
     if (audioRef.current) return audioRef.current
@@ -190,14 +334,17 @@ export function useGuestPreview({
     audio.addEventListener('pause', () => {
       stopLoop()
       if (resolveAbortRef.current) return
+      if (engineRef.current !== 'audio') return
       if (!limitHitRef.current && !audio.ended) setStatus('paused')
     })
     // rAF é estrangulado em abas em segundo plano; timeupdate garante o corte.
     audio.addEventListener('timeupdate', () => {
-      enforceLimit()
+      if (engineRef.current !== 'audio') return
+      enforceLimitAudio()
     })
     audio.addEventListener('ended', () => {
       stopLoop()
+      if (engineRef.current !== 'audio') return
       if (limitHitRef.current) return
       if (
         isLimitedDuration(
@@ -206,18 +353,20 @@ export function useGuestPreview({
           unlimitedRef.current,
         )
       ) {
-        hitLimit(audio)
+        hitLimitAudio(audio)
         return
       }
       setStatus('finished')
     })
     audio.addEventListener('durationchange', () => {
+      if (engineRef.current !== 'audio') return
       setMediaDuration(Number.isFinite(audio.duration) ? audio.duration : 0)
     })
     audio.addEventListener('error', () => {
       stopLoop()
       // Erros do src anterior enquanto a próxima faixa resolve não contam.
       if (resolveAbortRef.current || loadedTrackIdRef.current !== trackRef.current?.id) return
+      if (engineRef.current !== 'audio') return
       if (!audio.getAttribute('src')) return
       const next = pendingUrlsRef.current.shift()
       if (next) {
@@ -226,22 +375,53 @@ export function useGuestPreview({
         playAudio(audio, setStatus)
         return
       }
-      setStatus('error')
+      // preview_url / proxy falharam → youtube-embed se o resolve trouxe videoId
+      tryFallbackYoutubeEmbed()
     })
 
     audioRef.current = audio
     return audio
-  }, [enforceLimit, hitLimit, startLoop, stopLoop])
+  }, [
+    enforceLimitAudio,
+    hitLimitAudio,
+    startLoop,
+    stopLoop,
+    tryFallbackYoutubeEmbed,
+  ])
 
   const startPlayback = useCallback((audio: HTMLAudioElement) => {
     playAudio(audio, setStatus)
   }, [])
 
   const toggle = useCallback(() => {
-    const audio = audioRef.current
     const current = trackRef.current
-    if (!audio || !current || resolveAbortRef.current) return
+    if (!current || resolveAbortRef.current) return
     if (loadedTrackIdRef.current !== current.id) return
+
+    if (engineRef.current === 'youtube-embed') {
+      const videoId = youtubeVideoIdRef.current
+      if (!videoId) return
+      if (isYoutubeEmbedPlaying() && !limitHitRef.current) {
+        pauseYoutubeEmbed()
+        return
+      }
+      if (
+        limitHitRef.current ||
+        (!unlimitedRef.current &&
+          getYoutubeEmbedProgress().currentTime >= GUEST_PREVIEW_LIMIT_SEC)
+      ) {
+        limitHitRef.current = false
+        seekYoutubeEmbedSeconds(0)
+        setCurrentTime(0)
+      }
+      setStatus('loading')
+      playYoutubeEmbed()
+      startYoutubePoll()
+      return
+    }
+
+    const audio = audioRef.current
+    if (!audio) return
     if (!audio.paused) {
       audio.pause()
       return
@@ -258,7 +438,7 @@ export function useGuestPreview({
     }
     setStatus('loading')
     startPlayback(audio)
-  }, [startPlayback])
+  }, [startPlayback, startYoutubePoll])
 
   const playTrack = useCallback(
     (next: ExploreTrack) => {
@@ -269,11 +449,12 @@ export function useGuestPreview({
           return
         }
       }
-      const audio = getAudio()
-      audio.pause()
+
       resolveAbortRef.current?.abort()
       resolveAbortRef.current = null
       pendingUrlsRef.current = []
+      pendingYoutubeEmbedRef.current = null
+      stopYoutubeEngine()
       limitHitRef.current = false
       trackRef.current = next
       setTrack(next)
@@ -281,7 +462,11 @@ export function useGuestPreview({
       setMediaDuration(0)
       setStatus('loading')
 
-      const load = (urls: string[]) => {
+      const audio = getAudio()
+      audio.pause()
+
+      const loadAudioUrls = (urls: string[]) => {
+        engineRef.current = 'audio'
         const [first, ...rest] = urls
         pendingUrlsRef.current = rest
         loadedTrackIdRef.current = next.id
@@ -290,7 +475,7 @@ export function useGuestPreview({
       }
 
       if (next.audioUrl) {
-        load([next.audioUrl])
+        loadAudioUrls([next.audioUrl])
         return
       }
 
@@ -302,25 +487,64 @@ export function useGuestPreview({
         .then((sources) => {
           if (controller.signal.aborted || trackRef.current?.id !== next.id) return
           resolveAbortRef.current = null
-          const urls = sources?.urls.filter((url) => /^https?:\/\//i.test(url)) ?? []
-          if (urls.length === 0) {
-            setStatus('error')
+
+          const urls =
+            sources?.urls.filter((url) => /^https?:\/\//i.test(url)) ?? []
+          const embedId = sources?.youtubeEmbedVideoId?.trim() || null
+          pendingYoutubeEmbedRef.current = embedId
+
+          if (urls.length > 0) {
+            loadAudioUrls(urls)
             return
           }
-          load(urls)
+
+          if (embedId) {
+            startYoutubeEmbed(embedId, next.id)
+            return
+          }
+
+          setStatus('error')
         })
     },
-    [getAudio, startPlayback, toggle],
+    [getAudio, startPlayback, startYoutubeEmbed, stopYoutubeEngine, toggle],
   )
 
   const pause = useCallback(() => {
+    if (engineRef.current === 'youtube-embed') {
+      pauseYoutubeEmbed()
+      return
+    }
     audioRef.current?.pause()
   }, [])
 
   const seek = useCallback((seconds: number): boolean => {
-    const audio = audioRef.current
     const current = trackRef.current
-    if (!audio || !current) return false
+    if (!current) return false
+
+    if (engineRef.current === 'youtube-embed') {
+      const { duration } = getYoutubeEmbedProgress()
+      const limited = isLimitedDuration(
+        duration,
+        current.durationSec,
+        unlimitedRef.current,
+      )
+      if (limited && seconds >= GUEST_PREVIEW_LIMIT_SEC) return false
+      const max =
+        Number.isFinite(duration) && duration > 0
+          ? duration
+          : GUEST_PREVIEW_LIMIT_SEC
+      const target = Math.max(0, Math.min(seconds, max))
+      if (!seekYoutubeEmbedSeconds(target)) return false
+      setCurrentTime(target)
+      if (limitHitRef.current) {
+        limitHitRef.current = false
+        setStatus('paused')
+      }
+      return true
+    }
+
+    const audio = audioRef.current
+    if (!audio) return false
     const limited = isLimitedDuration(
       audio.duration,
       current.durationSec,
@@ -344,7 +568,9 @@ export function useGuestPreview({
   useEffect(() => {
     return () => {
       stopLoop()
+      stopYtPoll()
       resolveAbortRef.current?.abort()
+      stopYoutubeEngine()
       const audio = audioRef.current
       if (audio) {
         audio.pause()
@@ -353,7 +579,7 @@ export function useGuestPreview({
       }
       audioRef.current = null
     }
-  }, [stopLoop])
+  }, [stopLoop, stopYoutubeEngine, stopYtPoll])
 
   const isLimited = isLimitedDuration(
     mediaDuration,

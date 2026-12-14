@@ -16,13 +16,17 @@ import {
   APPWRITE_DATABASE_ID,
   APPWRITE_PROFILES_TABLE_ID,
   cleanUsername,
+  clearAppwriteSessionCache,
   findProfileByUserId,
   findProfileByUsername,
   getAppwriteErrorMessage,
+  getCurrentAccount,
   ID,
   MIN_AGE_ERROR_MESSAGE,
   Permission,
   Role,
+  setCachedAccount,
+  setCachedProfileRow,
   tablesDB,
   uploadProfileBanner,
   uploadProfileImage,
@@ -408,17 +412,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setIsSigningOut(false)
   }, [])
 
-  const hydrateFromSession = useCallback(async () => {
+  const hydrateFromSession = useCallback(async (options?: { force?: boolean }) => {
     try {
-      let current: Models.User<Models.Preferences>
+      let current: Models.User<Models.Preferences> | null
       try {
         current = await withTimeout(
-          account.get(),
+          getCurrentAccount({ force: options?.force }),
           AUTH_BOOT_FAILSAFE_MS,
           'account.get',
         )
       } catch {
         // Sem sessão, 401, timeout, CORS → visitante (não trava a UI).
+        clearAppwriteSessionCache()
+        setUser(null)
+        setHasRemoteProfile(false)
+        setProfile(clearAuthenticatedSession())
+        return
+      }
+
+      if (!current) {
         setUser(null)
         setHasRemoteProfile(false)
         setProfile(clearAuthenticatedSession())
@@ -428,7 +440,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       let row: ProfileRow | null = null
       try {
         row = await withTimeout(
-          findProfileByUserId(current.$id),
+          findProfileByUserId(current.$id, { force: options?.force }),
           AUTH_BOOT_FAILSAFE_MS,
           'findProfileByUserId',
         )
@@ -468,6 +480,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       quietSync(loadUserSettings(current.$id))
       restoreLastPlayedForUser(current.$id)
     } catch {
+      clearAppwriteSessionCache()
       setUser(null)
       setHasRemoteProfile(false)
       setProfile(clearAuthenticatedSession())
@@ -477,7 +490,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refreshSession = useCallback(async () => {
     setIsInitializing(true)
     try {
-      await hydrateFromSession()
+      // Revalidação explícita — bypass do singleton de sessão/perfil.
+      clearAppwriteSessionCache()
+      await hydrateFromSession({ force: true })
     } finally {
       setIsInitializing(false)
     }
@@ -544,17 +559,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         await account.createEmailPasswordSession(normalizedEmail, password)
 
-        const current = await account.get()
-        const row = await findProfileByUserId(current.$id)
+        clearAppwriteSessionCache()
+        const current = await getCurrentAccount({ force: true })
+        if (!current) {
+          setUser(null)
+          setHasRemoteProfile(false)
+          setProfile(clearAuthenticatedSession())
+          throw new Error('Não foi possível validar a sessão. Tente novamente.')
+        }
+        const row = await findProfileByUserId(current.$id, { force: true })
 
         if (!row) {
           await clearCurrentSessionQuietly()
+          clearAppwriteSessionCache()
           setUser(null)
           setHasRemoteProfile(false)
           setProfile(clearAuthenticatedSession())
           throw new Error(PROFILE_MISSING_ERROR)
         }
 
+        setCachedAccount(current)
+        setCachedProfileRow(current.$id, row)
         setUser(current)
         setHasRemoteProfile(true)
         setProfile(mapRowToLocal(row, current.email))
@@ -595,6 +620,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           console.warn('[Azuri] account.deleteSession falhou:', error)
         }
 
+        clearAppwriteSessionCache()
         setAuthModalOpen(false)
         setUser(null)
         setHasRemoteProfile(false)
@@ -619,6 +645,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { deleteAccountCompletely } = await import('../services/accountService')
     await deleteAccountCompletely(userId)
 
+    clearAppwriteSessionCache()
     setIsSigningOut(true)
     setAuthModalOpen(false)
     setUser(null)
@@ -723,6 +750,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             console.warn('[Azuri] Limpeza de conta órfã falhou:', cleanupError)
           }
           await clearCurrentSessionQuietly()
+          clearAppwriteSessionCache()
           setUser(null)
           setHasRemoteProfile(false)
           setProfile(clearAuthenticatedSession())
@@ -793,11 +821,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           await abortOrphan(error)
         }
 
-        const row = await findProfileByUserId(created.$id)
+        const row = await findProfileByUserId(created.$id, { force: true })
         if (!row) {
           return abortOrphan(new Error(PROFILE_MISSING_ERROR))
         }
 
+        setCachedAccount(created)
+        setCachedProfileRow(created.$id, row)
         setUser(created)
         setHasRemoteProfile(true)
         setProfile(mapRowToLocal(row, email))
@@ -816,7 +846,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const updateProfileRemote = useCallback(
     async (input: UpdateProfileInput) => {
-      const currentUser = user ?? (await account.get())
+      const currentUser = user ?? (await getCurrentAccount())
+      if (!currentUser) {
+        throw new Error('Nenhuma sessão ativa para atualizar o perfil.')
+      }
       const current = getUserProfile()
 
       const nextFirstName =
@@ -949,6 +982,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         bannerUrl,
         acceptedTerms: current.acceptedTerms,
         createdAt: current.createdAt,
+      })
+
+      setCachedAccount({
+        ...currentUser,
+        name: fullName || currentUser.name,
+      })
+      setCachedProfileRow(currentUser.$id, {
+        $id: currentUser.$id,
+        user_id: currentUser.$id,
+        first_name: nextFirstName,
+        last_name: nextLastName,
+        username,
+        email: current.email || currentUser.email,
+        birth_date: current.birthDate,
+        cpf: current.cpf,
+        favorite_genres: input.favoriteGenres ?? current.favoriteGenres,
+        account_type: accountType,
+        bio,
+        location,
+        avatar_url: avatarUrl,
+        banner_url: bannerUrl,
+        onboarding_completed: true,
       })
 
       setUser((prev) =>

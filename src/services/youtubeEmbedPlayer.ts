@@ -289,6 +289,19 @@ export function seekYoutubeEmbed(fraction: number): boolean {
   }
 }
 
+/** Seek absoluto em segundos (prévias 0–30s / restart). */
+export function seekYoutubeEmbedSeconds(seconds: number): boolean {
+  if (!player || !playerReady || !currentVideoId) return false
+  try {
+    const duration = Number(player.getDuration()) || 0
+    const max = duration > 0 ? duration : Number.POSITIVE_INFINITY
+    player.seekTo(Math.max(0, Math.min(seconds, max)), true)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** YT.Player em reprodução (state === 1) com um vídeo do fallback carregado. */
 export function isYoutubeEmbedPlaying(): boolean {
   return Boolean(currentVideoId) && !pending && playerState === YT_STATE.PLAYING

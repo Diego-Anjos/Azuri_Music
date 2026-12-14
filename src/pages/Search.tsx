@@ -20,6 +20,7 @@ import {
   getFollowingArtists,
 } from '../services/libraryStorage'
 import { getListeningEntries } from '../services/listeningHistoryService'
+import { createPageLoadSignal } from '../lib/pageData'
 import {
   EMPTY_CATALOG_RESULTS,
   mergeSearchResults,
@@ -37,7 +38,7 @@ import {
 } from '../store/usePlayerStore'
 
 const ICON_STROKE = 1.5
-const DEBOUNCE_MS = 450
+const DEBOUNCE_MS = 350
 const emptyResults = EMPTY_CATALOG_RESULTS
 
 function matchesQuery(haystack: string, query: string): boolean {
@@ -329,6 +330,7 @@ export function Search() {
     }
 
     const controller = new AbortController()
+    const pageLoad = createPageLoadSignal(controller.signal)
 
     async function runSearch() {
       try {
@@ -339,7 +341,10 @@ export function Search() {
         const local = searchLocalCatalog(debouncedQuery)
         setResults(local)
 
-        const global = await searchGlobalCatalog(debouncedQuery, controller.signal)
+        const global = await searchGlobalCatalog(
+          debouncedQuery,
+          pageLoad.signal,
+        )
         if (controller.signal.aborted) return
 
         setResults(mergeSearchResults(local, global))
@@ -355,6 +360,7 @@ export function Search() {
           setError(err instanceof Error ? err.message : 'Erro na pesquisa')
         }
       } finally {
+        pageLoad.dispose()
         if (!controller.signal.aborted) setIsLoading(false)
       }
     }
@@ -362,6 +368,7 @@ export function Search() {
     void runSearch()
 
     return () => {
+      pageLoad.dispose()
       controller.abort()
     }
   }, [debouncedQuery])
@@ -373,24 +380,24 @@ export function Search() {
       return
     }
 
-    let cancelled = false
+    const controller = new AbortController()
     setCommunityResults([])
     setIsCommunityLoading(true)
     searchCommunityReleases(debouncedQuery)
       .then((found) => {
-        if (!cancelled) setCommunityResults(found)
+        if (!controller.signal.aborted) setCommunityResults(found)
       })
       .catch((err) => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         console.warn('[search] Lançamentos da comunidade indisponíveis:', err)
         setCommunityResults([])
       })
       .finally(() => {
-        if (!cancelled) setIsCommunityLoading(false)
+        if (!controller.signal.aborted) setIsCommunityLoading(false)
       })
 
     return () => {
-      cancelled = true
+      controller.abort()
     }
   }, [debouncedQuery])
 

@@ -219,6 +219,13 @@ export const spotifyRateLimiter = createRateLimiter({
   max: () => readPositiveInt(process.env.RATE_LIMIT_SPOTIFY_PER_MIN, 60),
 })
 
+/** Teto global /api/*: impede um cliente em loop de travar os demais. */
+export const apiRateLimiter = createRateLimiter({
+  name: 'api',
+  windowMs: 60_000,
+  max: () => readPositiveInt(process.env.RATE_LIMIT_API_PER_MIN, 60),
+})
+
 /* -------------------------------------------------------------------------- */
 /*  Sanitização de entrada                                                     */
 /* -------------------------------------------------------------------------- */

@@ -1,4 +1,5 @@
 import { STREAM_API_URL } from '../lib/apiConfig'
+import { registerSecondaryRequest } from '../lib/navigationPriority'
 
 const VIDEO_API = `${STREAM_API_URL}/api/video`
 const CACHE_PREFIX = 'azuri_stream_video_'
@@ -214,6 +215,41 @@ export function clearPinnedVideoId(title: string, artist: string) {
   }
 }
 
+function combineAbortSignals(
+  ...signals: Array<AbortSignal | null | undefined>
+): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController()
+  const cleanups: Array<() => void> = []
+
+  for (const signal of signals) {
+    if (!signal) continue
+    if (signal.aborted) {
+      try {
+        controller.abort(signal.reason)
+      } catch {
+        // ignore
+      }
+      continue
+    }
+    const onAbort = () => {
+      try {
+        controller.abort(signal.reason)
+      } catch {
+        // ignore
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    cleanups.push(() => signal.removeEventListener('abort', onAbort))
+  }
+
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const cleanup of cleanups) cleanup()
+    },
+  }
+}
+
 export async function resolveOfficialMusicVideo(input: {
   title: string
   artist: string
@@ -247,9 +283,24 @@ export async function resolveOfficialMusicVideo(input: {
     params.set('mode', 'video')
     if (input.refresh) params.set('refresh', '1')
 
-    const res = await fetch(`${VIDEO_API}?${params.toString()}`, {
-      signal: input.signal,
-    })
+    // Pedido secundário: pode ser abortado ao abrir Artista/Álbum
+    const localController = new AbortController()
+    const unregister = registerSecondaryRequest(localController, 'video')
+    const combined = combineAbortSignals(input.signal, localController.signal)
+
+    let res: Response
+    try {
+      res = await fetch(`${VIDEO_API}?${params.toString()}`, {
+        signal: combined.signal,
+      })
+    } catch (error) {
+      combined.dispose()
+      unregister()
+      throw error
+    }
+    combined.dispose()
+    unregister()
+
     if (!res.ok) {
       if (!pinned) return null
       return {

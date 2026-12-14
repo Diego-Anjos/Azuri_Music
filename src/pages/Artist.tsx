@@ -3,6 +3,12 @@ import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { showToast } from '../components/AzuriToast'
 import { TrackRow } from '../components/TrackRow'
+import { prioritizePageNavigation } from '../lib/navigationPriority'
+import {
+  createPageLoadSignal,
+  isAbortError,
+  isTimeoutError,
+} from '../lib/pageData'
 import {
   isFollowingArtist,
   subscribeLibraryUpdates,
@@ -11,6 +17,8 @@ import {
 import {
   getAllArtistTracks,
   getArtistProfile,
+  getArtistProfileStaleOrLocal,
+  peekArtistProfileCache,
   type ArtistProfile,
   type ArtistProfileTrack,
 } from '../services/spotify'
@@ -173,22 +181,34 @@ export function Artist() {
   // Nome opcional da navegação — lido via ref (não como dependência do efeito)
   // para evitar reload quando o state muda sem mudar o id da rota.
   const tracksSectionRef = useRef<HTMLDivElement | null>(null)
-  const requestIdRef = useRef(0)
   const artistNameHintRef = useRef<string | undefined>(undefined)
   artistNameHintRef.current =
     (location.state as ArtistLocationState | null)?.artistName || undefined
 
-  const [artist, setArtist] = useState<ArtistProfile | null>(null)
-  const [loading, setLoading] = useState(true)
+  const artistNameHint =
+    (location.state as ArtistLocationState | null)?.artistName || undefined
+  const cachedProfile =
+    id ? peekArtistProfileCache(id, artistNameHint) : null
+
+  const [artist, setArtist] = useState<ArtistProfile | null>(cachedProfile)
+  const [loading, setLoading] = useState(!cachedProfile)
   const [isFollowing, setIsFollowing] = useState(false)
   const [followersDelta, setFollowersDelta] = useState(0)
-  const [allTracks, setAllTracks] = useState<ArtistProfileTrack[]>([])
+  const [allTracks, setAllTracks] = useState<ArtistProfileTrack[]>(
+    () => cachedProfile?.topTracks ?? [],
+  )
   const [currentPage, setCurrentPage] = useState(1)
   const [showAllTracks, setShowAllTracks] = useState(false)
-  const [isLoadingTracks, setIsLoadingTracks] = useState(false)
+  const [isLoadingTracks, setIsLoadingTracks] = useState(!cachedProfile)
   const [isBioExpanded, setIsBioExpanded] = useState(false)
-  const [bannerSrc, setBannerSrc] = useState<string | null>(null)
-  const [isOfficialBanner, setIsOfficialBanner] = useState(false)
+  const [bannerSrc, setBannerSrc] = useState<string | null>(() => {
+    if (!cachedProfile) return null
+    return resolveInitialBanner(cachedProfile).src
+  })
+  const [isOfficialBanner, setIsOfficialBanner] = useState(() => {
+    if (!cachedProfile) return false
+    return resolveInitialBanner(cachedProfile).isOfficial
+  })
 
   useEffect(() => {
     if (!id) return
@@ -202,81 +222,126 @@ export function Artist() {
   useEffect(() => {
     if (!id) return
     const artistId = id
-
-    const requestId = ++requestIdRef.current
     const artistNameHint = artistNameHintRef.current
 
-    async function loadData() {
-      setLoading(true)
-      setIsBioExpanded(false)
-      setBannerSrc(null)
-      setIsOfficialBanner(false)
-      setAllTracks([])
-      setCurrentPage(1)
-      setShowAllTracks(false)
-      setIsLoadingTracks(true)
-      setFollowersDelta(0)
+    // Libera /api/video e prefetch de fila para a nova tela
+    prioritizePageNavigation()
 
-      const data = await getArtistProfile(artistId, artistNameHint)
-      if (requestId !== requestIdRef.current) return
+    const controller = new AbortController()
+    const { signal } = controller
 
+    function applyProfile(data: ArtistProfile) {
       setArtist(data)
       setIsFollowing(isFollowingArtist(artistId))
+      const resolved = resolveInitialBanner(data)
+      setBannerSrc(resolved.src)
+      setIsOfficialBanner(resolved.isOfficial)
+      setAllTracks(data.topTracks ?? [])
+    }
 
-      if (data) {
-        const resolved = resolveInitialBanner(data)
-        setBannerSrc(resolved.src)
-        setIsOfficialBanner(resolved.isOfficial)
-
-        // Mostra topTracks imediatamente enquanto o catálogo completo carrega
-        setAllTracks(data.topTracks ?? [])
-
-        // Fallback multi-fonte já traz faixas suficientes — evita novas
-        // chamadas Spotify em cooldown e corridas de estado.
-        if (data.isFallback) {
-          setIsLoadingTracks(false)
-          setLoading(false)
-          return
-        }
-
-        try {
-          const catalog = await getAllArtistTracks(data.id, data.name, {
-            artistImageUrl: data.images?.[0]?.url ?? null,
-          })
-          if (requestId !== requestIdRef.current) return
-
-          const unified =
-            catalog.tracks.length > 0 ? catalog.tracks : data.topTracks ?? []
-          // Resumo e lista ficam iguais: max(catálogo unificado, SoundCloud)
-          const syncedTotal = Math.max(
-            unified.length,
-            catalog.soundcloudTotal,
-            catalog.total,
-          )
-
-          setAllTracks(unified)
-          setArtist({
-            ...data,
-            topTracks: unified,
-            totalTracksCount: syncedTotal,
-          })
-        } catch (error) {
-          console.error('Erro ao carregar catálogo completo:', error)
-        } finally {
-          if (requestId === requestIdRef.current) {
-            setIsLoadingTracks(false)
-          }
-        }
-      } else if (requestId === requestIdRef.current) {
-        setIsLoadingTracks(false)
+    async function loadData() {
+      const stale = peekArtistProfileCache(artistId, artistNameHint)
+      if (stale) {
+        // Stale-while-revalidate: UI instantânea, refresh em background
+        applyProfile(stale)
+        setLoading(false)
+        setIsLoadingTracks(!stale.isFallback)
+        setIsBioExpanded(false)
+        setCurrentPage(1)
+        setShowAllTracks(false)
+        setFollowersDelta(0)
+      } else {
+        setLoading(true)
+        setIsBioExpanded(false)
+        setBannerSrc(null)
+        setIsOfficialBanner(false)
+        setAllTracks([])
+        setCurrentPage(1)
+        setShowAllTracks(false)
+        setIsLoadingTracks(true)
+        setFollowersDelta(0)
       }
 
-      if (requestId === requestIdRef.current) {
-        setLoading(false)
+      const profileLoad = createPageLoadSignal(signal)
+      try {
+        const data = await getArtistProfile(artistId, artistNameHint, {
+          signal: profileLoad.signal,
+        })
+        if (signal.aborted) return
+
+        if (data) {
+          applyProfile(data)
+
+          if (data.isFallback) {
+            setIsLoadingTracks(false)
+            setLoading(false)
+            return
+          }
+
+          const catalogLoad = createPageLoadSignal(signal)
+          try {
+            const catalog = await getAllArtistTracks(data.id, data.name, {
+              artistImageUrl: data.images?.[0]?.url ?? null,
+              signal: catalogLoad.signal,
+            })
+            if (signal.aborted) return
+
+            const unified =
+              catalog.tracks.length > 0 ? catalog.tracks : data.topTracks ?? []
+            const syncedTotal = Math.max(
+              unified.length,
+              catalog.soundcloudTotal,
+              catalog.total,
+            )
+
+            setAllTracks(unified)
+            setArtist({
+              ...data,
+              topTracks: unified,
+              totalTracksCount: syncedTotal,
+            })
+          } catch (error) {
+            if (signal.aborted) return
+            if (isAbortError(error) || isTimeoutError(error)) {
+              // Timeout / abort do catálogo: mantém topTracks do perfil
+            } else {
+              console.error('Erro ao carregar catálogo completo:', error)
+            }
+          } finally {
+            catalogLoad.dispose()
+            if (!signal.aborted) setIsLoadingTracks(false)
+          }
+        } else if (!signal.aborted) {
+          if (!stale) setArtist(null)
+          setIsLoadingTracks(false)
+        }
+      } catch (error) {
+        if (signal.aborted) return
+        // Timeout / falha de rede: mantém stale ou cai para catálogo local
+        if (!stale) {
+          try {
+            const fallback = await getArtistProfileStaleOrLocal(
+              artistId,
+              artistNameHint,
+            )
+            if (!signal.aborted && fallback) applyProfile(fallback)
+            else if (!signal.aborted) setArtist(null)
+          } catch {
+            if (!signal.aborted) setArtist(null)
+          }
+        }
+        if (!signal.aborted) setIsLoadingTracks(false)
+      } finally {
+        profileLoad.dispose()
+        if (!signal.aborted) setLoading(false)
       }
     }
 
     void loadData()
+
+    return () => {
+      controller.abort()
+    }
   }, [id])
 
   const avatarUrl = artist?.images?.[0]?.url

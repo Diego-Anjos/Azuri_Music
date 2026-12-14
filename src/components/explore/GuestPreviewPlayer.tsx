@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import type { GuestPreview } from '../../hooks/useGuestPreview'
 import { trackArtistLabel } from '../../services/exploreCatalog'
 import { CoverImage } from '../CoverImage'
+import { YoutubeEmbedHost } from '../layout/YoutubeEmbedHost'
 import type { GuestGateReason } from './GuestConversionModal'
 import { PreviewTag, StudioBadge } from './GuestTrackActions'
 import { PreviewProgressBar } from './PreviewProgressBar'
@@ -74,6 +75,8 @@ export function GuestPreviewPlayer({ preview, onSeek, onGate }: GuestPreviewPlay
       role="region"
       aria-label="Player de prévia (Modo Visitante)"
     >
+      {/* Host do YT.Player (fallback youtube-embed) — Explorar não monta o MusicPlayer */}
+      <YoutubeEmbedHost />
       <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-400/60 to-transparent" />
 
       <div className="mx-auto grid w-full max-w-7xl gap-2 px-3 py-2.5 sm:px-6 md:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_minmax(0,1fr)] md:items-center md:gap-6 md:py-3 lg:px-8">

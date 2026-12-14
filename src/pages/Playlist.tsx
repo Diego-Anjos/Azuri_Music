@@ -89,7 +89,7 @@ function spotifyTrackToPlayerTrack(track: SpotifyTrack): PlayerTrack {
 }
 
 const ICON_STROKE = 1.5
-const SEARCH_DEBOUNCE_MS = 400
+const SEARCH_DEBOUNCE_MS = 350
 
 function formatDuration(ms: number) {
   const totalSeconds = Math.floor(ms / 1000)

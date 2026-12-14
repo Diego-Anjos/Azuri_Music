@@ -7,6 +7,7 @@ import {
   Role,
   Storage,
   TablesDB,
+  type Models,
 } from 'appwrite'
 import { isRateLimitError, RATE_LIMIT_MESSAGE } from '../utils/authSecurity'
 
@@ -243,6 +244,20 @@ export const PLAYLIST_TRACKS_TABLE_ID = envTableId(
 
 export const APPWRITE_PLAYLIST_TRACKS_TABLE_ID = PLAYLIST_TRACKS_TABLE_ID
 
+/**
+ * Tabela lyrics_cache (azuri_db) — letras sincronizadas compartilhadas (track_key).
+ * Override: VITE_APPWRITE_LYRICS_TABLE_ID (sem fallback — só ativa se configurada).
+ */
+const rawLyricsCacheTableId =
+  typeof import.meta.env.VITE_APPWRITE_LYRICS_TABLE_ID === 'string'
+    ? import.meta.env.VITE_APPWRITE_LYRICS_TABLE_ID.trim()
+    : ''
+export const LYRICS_CACHE_TABLE_ID = isValidAppwriteTableId(rawLyricsCacheTableId)
+  ? rawLyricsCacheTableId
+  : ''
+
+export const APPWRITE_LYRICS_TABLE_ID = LYRICS_CACHE_TABLE_ID
+
 export type PlaylistRow = {
   $id: string
   user_id: string
@@ -377,6 +392,88 @@ export const tablesDB = new TablesDB(client)
 export const storage = new Storage(client)
 
 export { client, ID, Permission, Query, Role }
+
+/**
+ * Singleton de sessão Appwrite: account.get() e profiles uma vez por ciclo
+ * (boot / login), compartilhados entre StrictMode e callers — sem refetch
+ * a cada troca de página.
+ */
+type AppwriteAccount = Models.User<Models.Preferences>
+
+/** undefined = ainda não resolvido; null = visitante sem sessão. */
+let cachedAccount: AppwriteAccount | null | undefined = undefined
+let accountInFlight: Promise<AppwriteAccount | null> | null = null
+
+const profileByUserIdCache = new Map<string, ProfileRow | null>()
+const profileByUserIdInFlight = new Map<string, Promise<ProfileRow | null>>()
+
+/** Injeta a conta já obtida (login/register) — evita novo account.get(). */
+export function setCachedAccount(user: AppwriteAccount | null): void {
+  cachedAccount = user
+  accountInFlight = null
+}
+
+/** Atualiza o cache de profiles após create/update remoto. */
+export function setCachedProfileRow(
+  userId: string,
+  row: ProfileRow | null,
+): void {
+  const id = userId.trim()
+  if (!id) return
+  profileByUserIdCache.set(id, row)
+  profileByUserIdInFlight.delete(id)
+}
+
+/** Limpa sessão + profiles em memória (logout / troca de conta). */
+export function clearAppwriteSessionCache(): void {
+  cachedAccount = null
+  accountInFlight = null
+  profileByUserIdCache.clear()
+  profileByUserIdInFlight.clear()
+}
+
+/** `$id` da sessão Appwrite em cache — null se visitante / ainda sem boot. */
+export function getCachedAccountId(): string | null {
+  const id = cachedAccount?.$id?.trim()
+  return id || null
+}
+
+/** true só com account.$id conhecido (evita writes Appwrite em modo visitante). */
+export function hasActiveAppwriteSession(): boolean {
+  return Boolean(getCachedAccountId())
+}
+
+/**
+ * account.get() com coalesce in-flight + cache em memória.
+ * `force: true` ignora cache (refreshSession / revalidação explícita).
+ */
+export async function getCurrentAccount(options?: {
+  force?: boolean
+}): Promise<AppwriteAccount | null> {
+  if (!options?.force && cachedAccount !== undefined) {
+    return cachedAccount
+  }
+  if (!options?.force && accountInFlight) {
+    return accountInFlight
+  }
+
+  const flight = account
+    .get()
+    .then((user) => {
+      cachedAccount = user
+      return user
+    })
+    .catch(() => {
+      cachedAccount = null
+      return null
+    })
+    .finally(() => {
+      if (accountInFlight === flight) accountInFlight = null
+    })
+
+  accountInFlight = flight
+  return flight
+}
 
 export type AppwriteAccountType = 'listener' | 'artist'
 
@@ -632,17 +729,42 @@ export async function uploadProfileBanner(
   return storage.getFileView({ bucketId, fileId: uploadedFile.$id }).toString()
 }
 
+/**
+ * Leitura de profiles com cache + coalesce in-flight (uma rede por userId
+ * até invalidate / setCachedProfileRow / clearAppwriteSessionCache).
+ */
 export async function findProfileByUserId(
   userId: string,
+  options?: { force?: boolean },
 ): Promise<ProfileRow | null> {
-  const result = await tablesDB.listRows({
-    databaseId: APPWRITE_DATABASE_ID,
-    tableId: APPWRITE_PROFILES_TABLE_ID,
-    queries: [Query.equal('user_id', userId), Query.limit(1)],
+  const id = userId.trim()
+  if (!id) return null
+
+  if (!options?.force && profileByUserIdCache.has(id)) {
+    return profileByUserIdCache.get(id) ?? null
+  }
+
+  const existing = profileByUserIdInFlight.get(id)
+  if (!options?.force && existing) return existing
+
+  const flight = (async (): Promise<ProfileRow | null> => {
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: APPWRITE_PROFILES_TABLE_ID,
+      queries: [Query.equal('user_id', id), Query.limit(1)],
+    })
+
+    const row = (result.rows[0] as unknown as ProfileRow | undefined) ?? null
+    profileByUserIdCache.set(id, row)
+    return row
+  })().finally(() => {
+    if (profileByUserIdInFlight.get(id) === flight) {
+      profileByUserIdInFlight.delete(id)
+    }
   })
 
-  const row = result.rows[0] as unknown as ProfileRow | undefined
-  return row ?? null
+  profileByUserIdInFlight.set(id, flight)
+  return flight
 }
 
 /** Ping real de leitura mínima na tabela profiles (diagnóstico de CORS/permissões). */

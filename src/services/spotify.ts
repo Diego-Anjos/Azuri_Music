@@ -143,6 +143,8 @@ const SEARCH_TRACKS_CACHE_PREFIX = 'azuri_sp_tracks:'
 const SEARCH_CATALOG_CACHE_PREFIX = 'azuri_sp_catalog:'
 const ARTIST_PROFILE_CACHE_PREFIX = 'azuri_artist_profile_'
 const ARTIST_PROFILE_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const ALBUM_DETAILS_CACHE_PREFIX = 'azuri_album_details_'
+const ALBUM_DETAILS_CACHE_TTL_MS = 24 * 60 * 60 * 1000
 /** Cache persistente de entidades GET /v1/artists/{id} e /v1/tracks/{id}. */
 const SPOTIFY_ENTITY_CACHE_TTL_MS = 30 * 60 * 1000
 const SPOTIFY_ARTIST_ENTITY_PREFIX = 'azuri_sp_artist_entity:'
@@ -440,6 +442,10 @@ function matchSpotifyEntityCache(
 const SPOTIFY_ALBUM_PATH_RE =
   /^\/v1\/(albums\/[a-zA-Z0-9]{22}(?:\/tracks)?|artists\/[a-zA-Z0-9]{22}\/albums)$/
 
+/** GET /v1/artists/... ou /v1/albums/... — elegível ao HTTP cache do navegador. */
+const SPOTIFY_ARTIST_ALBUM_GET_RE =
+  /^\/v1\/(artists|albums)\//
+
 /**
  * Álbuns (/v1/albums/{id}[/tracks], /v1/artists/{id}/albums) passam pelo backend,
  * que usa o próprio token e cacheia 30 min em memória — evita 429 no navegador.
@@ -454,6 +460,32 @@ function toBackendAlbumUrl(url: string, init?: RequestInit): string | null {
   } catch {
     return null
   }
+}
+
+/**
+ * Reutiliza o HTTP cache do navegador em GET de artistas/álbuns (não força
+ * no-store). Respeita `cache` já definido pelo caller.
+ */
+function withBrowserHttpCache(
+  url: string,
+  init?: RequestInit,
+): RequestInit | undefined {
+  if ((init?.method ?? 'GET').toUpperCase() !== 'GET') return init
+  if (init?.cache) return init
+
+  let path = ''
+  try {
+    path = new URL(url).pathname
+  } catch {
+    return init
+  }
+
+  const isSpotifyArtistOrAlbum =
+    SPOTIFY_ARTIST_ALBUM_GET_RE.test(path) ||
+    /^\/api\/spotify\/(artists|albums)\//.test(path)
+  if (!isSpotifyArtistOrAlbum) return init
+
+  return { ...init, cache: 'force-cache' }
 }
 
 function jsonAsOkResponse(data: unknown): Response {
@@ -532,7 +564,9 @@ async function spotifyApiFetch(
 
   const fetchDirect = async (): Promise<Response | null> => {
     if (isSpotifyCoolingDown()) return null
-    return handleSpotifyResponse(await fetch(url, init))
+    return handleSpotifyResponse(
+      await fetch(url, withBrowserHttpCache(url, init)),
+    )
   }
 
   const handleSpotifyResponse = async (
@@ -576,8 +610,12 @@ async function spotifyApiFetch(
   const fetchViaBackend = async (proxyUrl: string): Promise<Response | null> => {
     let response: Response
     try {
-      response = await fetchWithColdStartRetry(proxyUrl)
-    } catch {
+      response = await fetchWithColdStartRetry(
+        proxyUrl,
+        withBrowserHttpCache(proxyUrl, { signal: init?.signal }),
+      )
+    } catch (error) {
+      if (init?.signal?.aborted) throw error
       // Backend offline (dev): cai para a api.spotify.com na fila sequencial
       return enqueueSpotifyRequest(fetchDirect)
     }
@@ -1212,7 +1250,7 @@ async function fetchSpotifyArtistAlbums(
 export async function getAllArtistTracks(
   artistId: string,
   artistName: string,
-  options?: { artistImageUrl?: string | null },
+  options?: { artistImageUrl?: string | null; signal?: AbortSignal | null },
 ): Promise<AllArtistTracksResult> {
   const name = artistName.trim()
   if (!name) {
@@ -1220,6 +1258,8 @@ export async function getAllArtistTracks(
   }
 
   try {
+    throwIfAborted(options?.signal)
+
     // IDs SoundCloud: só fontes locais / SC — evita 400 no Spotify.
     if (artistId.startsWith('sc-') || isSpotifyInCooldown()) {
       const soundcloud = await fetchSoundCloudArtistTracks(name)
@@ -1244,7 +1284,9 @@ export async function getAllArtistTracks(
       return { tracks: unified, total, soundcloudTotal: soundcloud.total }
     }
 
+    throwIfAborted(options?.signal)
     const token = await getAccessToken()
+    throwIfAborted(options?.signal)
     const filterQuery = `artist:"${name}"`
 
     const [page0, page10, page20, albums, soundcloud] = await Promise.all([
@@ -1254,6 +1296,7 @@ export async function getAllArtistTracks(
       fetchSpotifyArtistAlbums(token, artistId, name),
       fetchSoundCloudArtistTracks(name),
     ])
+    throwIfAborted(options?.signal)
 
     const searchRaw = [...page0, ...page10, ...page20].filter((item) =>
       trackMatchesArtist(item?.artists, artistId, name),
@@ -1721,6 +1764,65 @@ function readArtistProfileCache(keys: Array<string | undefined | null>): ArtistP
   return null
 }
 
+/** Leitura síncrona do cache 24h — stale-while-revalidate nas páginas. */
+export function peekArtistProfileCache(
+  id: string,
+  artistName?: string | null,
+): ArtistProfile | null {
+  return readArtistProfileCache([id, artistName])
+}
+
+function albumDetailsStorageKey(id: string): string {
+  return `${ALBUM_DETAILS_CACHE_PREFIX}${id.trim()}`
+}
+
+export type AlbumDetails = {
+  id: string
+  name: string
+  album_type?: string
+  release_date?: string
+  total_tracks?: number
+  label?: string
+  images?: Array<{ url: string }> | null
+  artists?: Array<{ id?: string; name?: string }>
+  copyrights?: Array<{ text?: string }>
+  tracks: Array<Record<string, unknown> & {
+    id?: string
+    name?: string
+    duration_ms?: number
+    artists?: Array<{ id?: string; name?: string }>
+    album?: {
+      id?: string
+      name?: string
+      images?: Array<{ url: string }> | null
+    }
+  }>
+}
+
+function readAlbumDetailsCache(id: string): AlbumDetails | null {
+  if (!id?.trim()) return null
+  return readLocalTimedCache<AlbumDetails>(
+    albumDetailsStorageKey(id),
+    ALBUM_DETAILS_CACHE_TTL_MS,
+  )
+}
+
+function writeAlbumDetailsCache(album: AlbumDetails) {
+  if (!album?.id) return
+  writeLocalTimedCache(albumDetailsStorageKey(album.id), album)
+}
+
+/** Leitura síncrona do cache de álbum (TTL 24h). */
+export function peekAlbumDetailsCache(id: string): AlbumDetails | null {
+  return readAlbumDetailsCache(id)
+}
+
+function throwIfAborted(signal?: AbortSignal | null) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  }
+}
+
 function writeArtistProfileCache(profile: ArtistProfile) {
   const keys = [profile.id, profile.name]
     .map((key) => key?.trim())
@@ -2116,6 +2218,16 @@ async function getArtistProfileFromCacheOrFallback(
   }
 }
 
+/**
+ * Cache 24h ou catálogo local/stream — usar em timeout / 429 sem travar a UI.
+ */
+export async function getArtistProfileStaleOrLocal(
+  id: string,
+  artistName?: string,
+): Promise<ArtistProfile | null> {
+  return getArtistProfileFromCacheOrFallback(id, artistName)
+}
+
 async function fetchArtistMeta(
   artistName: string,
 ): Promise<ArtistMetaResponse | null> {
@@ -2214,11 +2326,18 @@ async function fetchTracksFromDiscography(
   return merged
 }
 
+export type ArtistProfileLoadOptions = {
+  signal?: AbortSignal | null
+}
+
 export async function getArtistProfile(
   id: string,
   artistName?: string,
+  options?: ArtistProfileLoadOptions,
 ): Promise<ArtistProfile | null> {
   if (!id?.trim()) return null
+  const signal = options?.signal
+  throwIfAborted(signal)
 
   const resolvedNameHint =
     artistName?.trim() || artistNameFromSyntheticId(id) || undefined
@@ -2231,10 +2350,12 @@ export async function getArtistProfile(
       !isSpotifyCoolingDown()
     ) {
       try {
+        throwIfAborted(signal)
         const token = await getAccessToken()
+        throwIfAborted(signal)
         const searchRes = await spotifyApiFetch(
           `https://api.spotify.com/v1/search?q=${encodeURIComponent(resolvedNameHint)}&type=artist&limit=1`,
-          { headers: { Authorization: `Bearer ${token}` } },
+          { headers: { Authorization: `Bearer ${token}` }, signal: signal ?? undefined },
         )
         if (searchRes?.ok) {
           const searchData =
@@ -2245,10 +2366,11 @@ export async function getArtistProfile(
           )
           if (found?.id && isValidSpotifyId(found.id)) {
             // Continua o fluxo normal com o ID Spotify real
-            return getArtistProfile(found.id, found.name || resolvedNameHint)
+            return getArtistProfile(found.id, found.name || resolvedNameHint, options)
           }
         }
       } catch (error) {
+        if (signal?.aborted) throw error
         console.warn(
           '[spotify] Busca por nome (ID sintético) falhou:',
           error,
@@ -2264,14 +2386,16 @@ export async function getArtistProfile(
   }
 
   try {
+    throwIfAborted(signal)
     const token = await getAccessToken()
+    throwIfAborted(signal)
     const headers = { Authorization: `Bearer ${token}` }
     let artistData: SpotifyArtistApiPayload | null = null
 
     // 1. Tentar buscar pelo ID Spotify válido
     const artistRes = await spotifyApiFetch(
       `https://api.spotify.com/v1/artists/${id}`,
-      { headers },
+      { headers, signal: signal ?? undefined },
     )
 
     if (artistRes?.ok) {
@@ -2447,6 +2571,7 @@ export async function getArtistProfile(
     writeArtistProfileCache(profile)
     return profile
   } catch (error) {
+    if (signal?.aborted) throw error
     console.error('Erro ao carregar perfil:', error)
     return getArtistProfileFromCacheOrFallback(id, artistName)
   }
@@ -2513,32 +2638,93 @@ export async function getPlaylistDetails(
   }
 }
 
-export async function getAlbumDetails(id: string) {
+export type AlbumDetailsLoadOptions = {
+  signal?: AbortSignal | null
+}
+
+function normalizeAlbumDetails(data: {
+  id?: string
+  name?: string
+  album_type?: string
+  release_date?: string
+  total_tracks?: number
+  label?: string
+  images?: Array<{ url: string }> | null
+  artists?: Array<{ id?: string; name?: string }>
+  copyrights?: Array<{ text?: string }>
+  tracks?: {
+    items?: Array<Record<string, unknown> | null> | null
+  } | null
+}): AlbumDetails | null {
+  if (!data?.id || !data?.name) return null
+  const tracks = (data.tracks?.items ?? [])
+    .filter(
+      (track): track is Record<string, unknown> =>
+        track != null && Boolean((track as { id?: string }).id),
+    )
+    .map((track) => ({
+      ...track,
+      album: {
+        id: data.id,
+        name: data.name,
+        images: data.images,
+      },
+    }))
+
+  return {
+    id: data.id,
+    name: data.name,
+    album_type: data.album_type,
+    release_date: data.release_date,
+    total_tracks: data.total_tracks ?? tracks.length,
+    label: data.label,
+    images: data.images,
+    artists: data.artists,
+    copyrights: data.copyrights,
+    tracks,
+  }
+}
+
+export async function getAlbumDetails(
+  id: string,
+  options?: AlbumDetailsLoadOptions,
+): Promise<AlbumDetails | null> {
+  if (!id?.trim()) return null
+  const signal = options?.signal
+
   try {
-    if (isSpotifyCoolingDown()) return null
+    throwIfAborted(signal)
+
+    // Cooldown 429: serve cache stale imediatamente
+    if (isSpotifyCoolingDown()) {
+      return readAlbumDetailsCache(id)
+    }
 
     const token = await getAccessToken()
-    const res = await spotifyApiFetch(`https://api.spotify.com/v1/albums/${id}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    throwIfAborted(signal)
 
-    if (!res) return null
+    const res = await spotifyApiFetch(
+      `https://api.spotify.com/v1/albums/${id}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: signal ?? undefined,
+      },
+    )
+
+    throwIfAborted(signal)
+
+    // null = cooldown a meio / sem resposta — fallback para cache
+    if (!res) return readAlbumDetailsCache(id)
     if (!res.ok) throw new Error('Falha ao buscar álbum no Spotify')
 
-    const data = await res.json()
-
-    // Formatar para garantir compatibilidade com o nosso player e lista
-    return {
-      ...data,
-      tracks:
-        data.tracks?.items.map((track: any) => ({
-          ...track,
-          album: { id: data.id, name: data.name, images: data.images }, // Injetar a capa nas faixas para o player
-        })) || [],
-    }
+    const data = (await res.json()) as Parameters<typeof normalizeAlbumDetails>[0]
+    const album = normalizeAlbumDetails(data)
+    if (album) writeAlbumDetailsCache(album)
+    return album
   } catch (error) {
+    if (signal?.aborted) throw error
     console.error('Erro ao buscar detalhes do álbum:', error)
-    return null
+    return readAlbumDetailsCache(id)
   }
 }
 

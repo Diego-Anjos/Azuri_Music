@@ -1,18 +1,22 @@
 /**
  * Limite de pipes yt-dlp | ffmpeg simultâneos (Render 512 MB).
- * STREAM_MAX_PIPES=1|2 (padrão 2). Ao pedir um slot:
- *  1. encerra pipes anteriores do mesmo cliente com outra mídia (troca de faixa);
- *  2. encerra pipes de prefetch e depois pipes ociosos;
- *  3. espera na fila até MEDIA_PIPE_QUEUE_WAIT_MS;
- *  4. encerra o pipe mais antigo.
- * Prefetch (prefetch=1) nunca encerra nada: sem slot livre, é recusado.
+ * Usa o semáforo global heavyTaskLimiter (máx. 2 + fila 4) — load shedding
+ * quando a fila está cheia. Prefetch nunca encerra nem espera.
  */
+import {
+  acquireHeavySlot,
+  HeavyTaskOverloadedError,
+  isHeavyTaskOverloaded,
+} from './heavyTaskLimiter.js'
+
 const MEDIA_PIPE_QUEUE_WAIT_MS = 4000
 
 /** Lido sob demanda: os imports ESM rodam antes do loadDotenv() do index.ts. */
 export function getMediaPipeLimit(): number {
   return Math.min(2, Math.max(1, Number(process.env.STREAM_MAX_PIPES) || 2))
 }
+
+export { HeavyTaskOverloadedError }
 
 export class MediaPipeEvictedError extends Error {
   constructor(reason: string) {
@@ -36,12 +40,17 @@ export class MediaPipeLease {
   prefetch = false
   readonly startedAt = Date.now()
   private abortHandler: ((error: MediaPipeEvictedError) => void) | null = null
+  private releaseHeavy: (() => void) | null = null
 
   constructor(
     readonly id: number,
     readonly clientKey: string,
     readonly mediaKey: string,
   ) {}
+
+  attachHeavyRelease(release: () => void): void {
+    this.releaseHeavy = release
+  }
 
   /** Chamado quando o pipe é despejado para liberar memória. */
   onAbort(handler: (error: MediaPipeEvictedError) => void): void {
@@ -70,6 +79,13 @@ export class MediaPipeLease {
   release(): void {
     if (this.released) return
     this.released = true
+    const heavy = this.releaseHeavy
+    this.releaseHeavy = null
+    try {
+      heavy?.()
+    } catch {
+      /* ignore */
+    }
     activeLeases.delete(this.id)
     const waiters = slotWaiters.splice(0)
     for (const wake of waiters) wake()
@@ -117,11 +133,21 @@ export async function acquireMediaPipeSlot(
   mediaKey: string,
   options?: { prefetch?: boolean },
 ): Promise<MediaPipeLease> {
-  // Prefetch nunca encerra nem espera por outro pipe: ou há slot livre, ou é ignorado
+  // Prefetch nunca encerra nem espera: sem slot / fila cheia → Busy
   if (options?.prefetch) {
-    if (activeLeases.size > 0) throw new MediaPipeBusyError()
+    if (activeLeases.size > 0 || isHeavyTaskOverloaded()) {
+      throw new MediaPipeBusyError()
+    }
+    let releaseHeavy: (() => void) | null = null
+    try {
+      releaseHeavy = await acquireHeavySlot()
+    } catch (error) {
+      if (error instanceof HeavyTaskOverloadedError) throw new MediaPipeBusyError()
+      throw error
+    }
     const lease = new MediaPipeLease(nextLeaseId++, clientKey, mediaKey)
     lease.prefetch = true
+    lease.attachHeavyRelease(releaseHeavy)
     activeLeases.set(lease.id, lease)
     console.log(
       `[stream] Pipe #${lease.id} (prefetch) iniciado (${activeLeases.size}/${getMediaPipeLimit()}) → ${mediaKey.slice(0, 80)}`,
@@ -148,6 +174,12 @@ export async function acquireMediaPipeSlot(
       idle.abort('pipe ocioso — liberando memória')
       continue
     }
+    // Fila global de tarefas pesadas cheia → load shedding (não fica pendurado)
+    if (isHeavyTaskOverloaded()) {
+      throw new HeavyTaskOverloadedError(
+        'Fila de pipes cheia — fallback youtube-embed / sync leve',
+      )
+    }
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
       oldestLease(() => true)?.abort(
@@ -158,7 +190,10 @@ export async function acquireMediaPipeSlot(
     await waitForSlot(remaining)
   }
 
+  // Slot do semáforo global (2 + fila 4) — rejeita se sobrecarregado
+  const releaseHeavy = await acquireHeavySlot()
   const lease = new MediaPipeLease(nextLeaseId++, clientKey, mediaKey)
+  lease.attachHeavyRelease(releaseHeavy)
   activeLeases.set(lease.id, lease)
   console.log(
     `[stream] Pipe #${lease.id} iniciado (${activeLeases.size}/${limit}) → ${mediaKey.slice(0, 80)}`,

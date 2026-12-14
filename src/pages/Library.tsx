@@ -191,21 +191,21 @@ export function Library() {
   /** Garante 100% da biblioteca remota (Query.limit + cursor), não só os 25 default. */
   useEffect(() => {
     if (!userId) return
-    let cancelled = false
+    const controller = new AbortController()
 
     void (async () => {
       await Promise.all([
         syncLikedTracksFromRemote(userId),
         syncFollowedArtistsFromRemote(userId),
       ])
-      if (cancelled) return
+      if (controller.signal.aborted) return
       setLikedTracks(getLikedTracks())
       setFollowing(getFollowingArtists())
       setPlaylists(getPlaylists())
     })()
 
     return () => {
-      cancelled = true
+      controller.abort()
     }
   }, [userId])
 

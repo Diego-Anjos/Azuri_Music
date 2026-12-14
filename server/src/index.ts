@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { config as loadDotenv } from 'dotenv'
+import compression from 'compression'
 import cors from 'cors'
 import express from 'express'
 import ffmpegStaticImport from 'ffmpeg-static'
@@ -34,18 +35,31 @@ import {
   ytDlpCookieArgs,
 } from './youtubeGuard.js'
 import {
+  LRUCache,
   MEMORY_CACHE_TTL_MS,
   TtlCache,
   cacheJsonGetResponses,
 } from './memoryCache.js'
 import {
   type MediaPipeLease,
+  HeavyTaskOverloadedError,
   MediaPipeBusyError,
   acquireMediaPipeSlot,
   getMediaPipeLimit,
   hasActiveMediaPipes,
   promoteMediaPipe,
 } from './mediaPipeLimiter.js'
+import {
+  HEAVY_TASK_MAX_CONCURRENT,
+  HEAVY_TASK_MAX_QUEUE,
+  isHeavyTaskOverloaded,
+  runHeavyTaskOrFallback,
+} from './heavyTaskLimiter.js'
+import { coalesceAsync } from './requestCoalesce.js'
+import {
+  throttleLrclib,
+  throttleSpotifyAccounts,
+} from './outboundThrottle.js'
 
 // IPv6 sem rota → fetch para api.spotify.com dá ETIMEDOUT; resolve IPv4 primeiro
 dns.setDefaultResultOrder('ipv4first')
@@ -79,6 +93,7 @@ import {
   originGuard,
   sanitizeSearchText,
   securityHeaders,
+  apiRateLimiter,
   spotifyRateLimiter,
   streamRateLimiter,
 } from './security.js'
@@ -160,11 +175,14 @@ function serverLyricsLog(...args: unknown[]) {
 app.use(securityHeaders)
 app.use(originGuard)
 app.use(cors(corsOptions))
+app.use(compression())
 // Wake-up (Render free tier): nenhuma consulta externa
 app.get('/api/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.json({ ok: true })
 })
+// Teto global por IP (60/min) + limites específicos de stream/spotify
+app.use('/api', apiRateLimiter)
 app.use('/api/stream', streamRateLimiter)
 app.use('/api/spotify', spotifyRateLimiter)
 // Respostas repetidas do Spotify saem da memória (evita 429 no upstream)
@@ -833,16 +851,17 @@ function isExcludedVideoId(input: StreamResolveInput, videoId: string): boolean 
   return Boolean(input.excludeVideoIds?.includes(videoId))
 }
 
-const STREAM_RESOLVE_CACHE_TTL_MS = 1000 * 60 * 45
+/** Cache stream: máx. 500, TTL 30 min (RAM estável no Render). */
+const STREAM_RESOLVE_CACHE_TTL_MS = MEMORY_CACHE_TTL_MS
 /** Cache compartilhado /api/stream/resolve → /api/stream (evita re-busca). */
-const STREAM_WINNER_CACHE_TTL_MS = 1000 * 60 * 10
+const STREAM_WINNER_CACHE_TTL_MS = MEMORY_CACHE_TTL_MS
 /** Score mínimo para considerar candidato "confiável" (adiar HLS só se houver outro). */
 const RELIABLE_STREAM_SCORE = 160
 const STREAM_AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
-const streamResolveCache = new Map<
-  string,
-  { at: number; value: ResolvedStream }
->()
+const streamResolveCache = new LRUCache<string, ResolvedStream>(
+  500,
+  STREAM_RESOLVE_CACHE_TTL_MS,
+)
 
 type StreamWinnerCacheEntry = {
   at: number
@@ -855,7 +874,10 @@ type StreamWinnerCacheEntry = {
   paramsKey: string
 }
 
-const streamWinnerCache = new Map<string, StreamWinnerCacheEntry>()
+const streamWinnerCache = new LRUCache<string, StreamWinnerCacheEntry>(
+  500,
+  STREAM_WINNER_CACHE_TTL_MS,
+)
 
 /** Faixa + opções de recovery (sem quality): resolve e proxy da mesma tentativa. */
 function streamParamsKey(input: StreamResolveInput): string {
@@ -899,20 +921,14 @@ function rememberStreamWinner(
     paramsKey: streamParamsKey(input),
   }
   streamWinnerCache.set(key, entry)
-  streamResolveCache.set(key, { at: Date.now(), value: candidate })
+  streamResolveCache.set(key, candidate)
 }
 
 function readStreamWinner(
   input: StreamResolveInput,
 ): StreamWinnerCacheEntry | null {
   const key = streamCacheKey(input)
-  const entry = streamWinnerCache.get(key)
-  if (!entry) return null
-  if (Date.now() - entry.at > STREAM_WINNER_CACHE_TTL_MS) {
-    streamWinnerCache.delete(key)
-    return null
-  }
-  return entry
+  return streamWinnerCache.get(key)?.value ?? null
 }
 
 function clearStreamWinner(input: StreamResolveInput): void {
@@ -1058,12 +1074,24 @@ function relaxStreamTitle(title: string): string {
 }
 
 const EMBEDDED_TITLE_VERSION_RE =
-  /\b(remix|mix|edit|version|ver|cover|live|instrumental|karaoke|acoustic|remaster(?:ed)?|bootleg|flip|vip|extended|radio|sped|slowed|nightcore|reverb|feat|ft|prod)\b/i
+  /\b(remix|mix|edit|version|ver|cover|live|ao\s*vivo|instrumental|karaoke|acoustic|ac[uú]stico|remaster(?:ed)?|bootleg|flip|vip|extended|radio|sped(?:\s*up)?|speed(?:\s*up)?|slowed|nightcore|reverb|feat|ft|prod|official\s*audio)\b/i
+
+/** Segunda parte após " - " é só sufixo de versão (não é nome de faixa/artista). */
+function isTitleVersionSuffixPart(part: string): boolean {
+  const trimmed = part.trim()
+  if (!trimmed) return false
+  if (EMBEDDED_TITLE_VERSION_RE.test(trimmed)) return true
+  // Ex.: "Ao Vivo", "Official Audio", "Speed Up" como parte inteira
+  return /^(ao\s*vivo|live|remix|acoustic|ac[uú]stico|extended|slowed|sped\s*up|speed\s*up|official\s*audio)(\s*[([].*[)\]])?$/i.test(
+    trimmed,
+  )
+}
 
 /**
  * Upload SoundCloud de terceiro: title "ArtistaReal - Faixa" com uploader em
  * `artist` (ex.: "Usada Pekora - Peko Rap" / "Kusozako"). Separa o artista
  * embutido e o põe como principal; o uploader segue como crédito secundário.
+ * Não divide quando a 2ª parte é sufixo de versão ("OLHA A MORAL - Ao Vivo").
  */
 function withEmbeddedArtistFromTitle(
   input: StreamResolveInput,
@@ -1079,7 +1107,7 @@ function withEmbeddedArtistFromTitle(
     !trackTitle ||
     embeddedArtist.length > 60 ||
     embeddedArtist.split(/\s+/).length > 5 ||
-    EMBEDDED_TITLE_VERSION_RE.test(trackTitle)
+    isTitleVersionSuffixPart(trackTitle)
   ) {
     return input
   }
@@ -2203,8 +2231,39 @@ function withBudget<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T>
 }
 
 /**
+ * Timeout rígido: encerra a espera após `ms` (a Promise interna pode continuar,
+ * mas o caller e o mapa inFlight não ficam presos).
+ */
+function withHardTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeout: () => T,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  let timedOut = false
+  const budget = new Promise<T>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      resolve(onTimeout())
+    }, ms)
+  })
+  // Engole rejeição tardia após timeout (evita unhandledRejection)
+  const guarded = promise.catch((error) => {
+    if (timedOut) return onTimeout()
+    throw error
+  })
+  return Promise.race([guarded, budget]).finally(() => clearTimeout(timer))
+}
+
+/** Teto global de /api/stream/resolve (evita inFlight preso 60–70s). */
+const STREAM_RESOLVE_HARD_TIMEOUT_MS = 12_000
+/** Teto global de /api/video (busca de videoclipe). */
+const VIDEO_RESOLVE_HARD_TIMEOUT_MS = 8_000
+
+/**
  * Fallback de busca via yt-dlp (ytsearchN: / scsearchN:) quando play-dl
  * retorna vazio ou falha — cobre artistas independentes / SoundCloud.
+ * Sob load shedding (fila pesada cheia) devolve [] imediatamente.
  */
 function searchYtDlpCandidates(
   searchQuery: string,
@@ -2214,6 +2273,22 @@ function searchYtDlpCandidates(
   const trimmed = searchQuery.trim()
   if (!trimmed) return Promise.resolve([])
 
+  return runHeavyTaskOrFallback(
+    () => searchYtDlpCandidatesHeavy(trimmed, source, limit),
+    () => {
+      console.warn(
+        `[stream] load-shed: yt-dlp search pulado (fila cheia) → "${trimmed.slice(0, 80)}"`,
+      )
+      return []
+    },
+  )
+}
+
+function searchYtDlpCandidatesHeavy(
+  trimmed: string,
+  source: 'youtube' | 'soundcloud',
+  limit: number,
+): Promise<StreamCandidate[]> {
   const safeLimit = Math.max(1, Math.min(Math.round(limit) || 5, 20))
   const prefix =
     source === 'soundcloud' ? `scsearch${safeLimit}` : `ytsearch${safeLimit}`
@@ -3202,6 +3277,7 @@ async function collectStreamCandidatesOnce(
 /**
  * Lock in-flight: requisições simultâneas com a mesma chave (query/title/artist)
  * aguardam a mesma Promise em vez de abrir outro pipe yt-dlp/ffmpeg em paralelo.
+ * Sempre liberado no finally — inclusive após timeout rígido de 12s.
  */
 const streamResolveInFlight = new Map<
   string,
@@ -3266,16 +3342,26 @@ async function resolveStreamResult(
     return result
   }
 
-  const promise = resolveStreamResultUncached(
-    input,
-    quality,
-    clientKey,
-    prefetch,
-  ).finally(() => {
-    if (streamResolveInFlight.get(key)?.promise === promise) {
-      streamResolveInFlight.delete(key)
+  // Timeout 12s + finally obrigatório: libera inFlight mesmo se yt-dlp continuar
+  let promise!: Promise<ResolvedStream | null>
+  promise = (async (): Promise<ResolvedStream | null> => {
+    try {
+      return await withHardTimeout(
+        resolveStreamResultUncached(input, quality, clientKey, prefetch),
+        STREAM_RESOLVE_HARD_TIMEOUT_MS,
+        () => {
+          console.warn(
+            `[stream.resolve] timeout global ${STREAM_RESOLVE_HARD_TIMEOUT_MS}ms → ${key.slice(0, 120)}`,
+          )
+          return null
+        },
+      )
+    } finally {
+      if (streamResolveInFlight.get(key)?.promise === promise) {
+        streamResolveInFlight.delete(key)
+      }
     }
-  })
+  })()
   streamResolveInFlight.set(key, { promise, prefetch })
   return promise
 }
@@ -3294,12 +3380,7 @@ async function resolveStreamResultUncached(
     const winner = readStreamWinner(input)
     const cached = winner
       ? winner.candidate
-      : (() => {
-          const entry = streamResolveCache.get(cacheKey)
-          return entry && Date.now() - entry.at < STREAM_RESOLVE_CACHE_TTL_MS
-            ? entry.value
-            : null
-        })()
+      : (streamResolveCache.get(cacheKey)?.value ?? null)
     if (cached && isExcludedVideoId(input, cached.videoId)) {
       // Embed bloqueado no cliente: o vencedor em cache não serve mais
       clearStreamWinner(input)
@@ -3391,6 +3472,19 @@ async function resolveStreamResultUncached(
   const hasSoundCloudCandidate = ranked.some(
     (item) => item.source === 'soundcloud',
   )
+
+  // Load shedding: fila de yt-dlp/ffmpeg cheia → youtube-embed imediato (sem pendurar)
+  if (isHeavyTaskOverloaded() && input.excludeSource !== 'youtube') {
+    const embed =
+      buildYoutubeEmbedFallback(ranked) ??
+      buildYoutubeEmbedFallback(rankYoutubeByTitleAndDuration(collected, input))
+    if (embed) {
+      console.warn(
+        `[stream] load-shed: fila pesada cheia → youtube-embed "${embed.title}" (${embed.videoId})`,
+      )
+      return embed
+    }
+  }
 
   // Anti-bot ativo: embed já (< 1s), salvo MP3 direto SC (HTTP, sem DRM) obtido
   // dentro do orçamento. Nunca inicia pipes yt-dlp|ffmpeg (~18s na CPU do Render).
@@ -3554,6 +3648,19 @@ async function resolveStreamResultUncached(
         `[stream] Resolve candidato falhou (${attemptSource}):`,
         error instanceof Error ? error.message : error,
       )
+      if (error instanceof HeavyTaskOverloadedError) {
+        const embed =
+          buildYoutubeEmbedFallback(ranked) ??
+          buildYoutubeEmbedFallback(
+            rankYoutubeByTitleAndDuration(collected, input),
+          )
+        if (embed) {
+          console.warn(
+            `[stream] load-shed: pipe/ffmpeg sobrecarregado → youtube-embed "${embed.title}"`,
+          )
+          return embed
+        }
+      }
       if (attemptSource === 'youtube' && isYoutubeBotBlockError(error)) {
         markYoutubeBotBlocked('resolve')
         const embed = abortYoutubeAfterBotFailure(i)
@@ -4045,16 +4152,15 @@ async function resolveAndProxyPlayableStreamInner(
         if (res.headersSent) return false
       }
     } else {
-      const legacy = streamResolveCache.get(cacheKey)
+      const legacy = streamResolveCache.get(cacheKey)?.value
       if (
         legacy &&
-        Date.now() - legacy.at < STREAM_RESOLVE_CACHE_TTL_MS &&
         !(
-          legacy.value.source === 'youtube' &&
+          legacy.source === 'youtube' &&
           shouldSkipYoutubeDueToBotLock(input)
         )
       ) {
-        const cachedResult = await tryProxyCandidate(legacy.value)
+        const cachedResult = await tryProxyCandidate(legacy)
         if (cachedResult === 'ok') return true
         if (cachedResult === 'forbidden' || cachedResult === 'failed') {
           clearStreamWinner(input)
@@ -5885,6 +5991,17 @@ async function handleStreamRequest(
       }
       return
     }
+    if (error instanceof HeavyTaskOverloadedError) {
+      console.warn('[stream] load-shed no proxy — servidor sobrecarregado')
+      if (!res.headersSent) {
+        setStreamCorsHeaders(res)
+        res.status(503).json({
+          error: 'Servidor ocupado — tente youtube-embed ou aguarde',
+          loadShed: true,
+        })
+      }
+      return
+    }
     console.error('Erro detalhado:', error)
     if (!res.headersSent) {
       setStreamCorsHeaders(res)
@@ -5941,10 +6058,11 @@ type OfficialVideoResult = {
 const VIDEO_CACHE_TTL_MS = 1000 * 60 * 60 * 6
 const VIDEO_NEGATIVE_CACHE_TTL_MS = 1000 * 60 * 2
 const STREAM_VIDEO_CACHE_PREFIX = 'azuri_stream_video_'
-const videoResolveCache = new Map<
-  string,
-  { at: number; value: OfficialVideoResult | null }
->()
+/** Videoclipe: LRU 500 / 6h (null = miss negativo com TTL curto via wrapper). */
+const videoResolveCache = new LRUCache<string, OfficialVideoResult | null>(
+  500,
+  VIDEO_CACHE_TTL_MS,
+)
 /** Deduplica rajadas simultâneas com o mesmo title+artist. */
 const videoResolveInFlight = new Map<
   string,
@@ -6299,13 +6417,7 @@ async function resolveOfficialMusicVideo(input: {
   const cacheKey = videoCacheKey(title, artist)
   if (!input.refresh) {
     const cached = videoResolveCache.get(cacheKey)
-    if (cached) {
-      const ttl =
-        cached.value == null ? VIDEO_NEGATIVE_CACHE_TTL_MS : VIDEO_CACHE_TTL_MS
-      if (Date.now() - cached.at < ttl) {
-        return cached.value
-      }
-    }
+    if (cached) return cached.value
 
     const inflight = videoResolveInFlight.get(cacheKey)
     if (inflight) return inflight
@@ -6313,162 +6425,196 @@ async function resolveOfficialMusicVideo(input: {
     videoResolveCache.delete(cacheKey)
   }
 
-  const run = (async (): Promise<OfficialVideoResult | null> => {
-    const artistParts = parseStreamArtistParts(artist)
-    const primaryArtist = artistParts.primary
-    const groupOrLastArtist = artistParts.groupOrLast
-    const cleanTitle =
-      sanitizeYtSearchText(cleanLyricsTitle(title) || title) || title.trim()
-
-    // Queries focadas em clipes oficiais (sem hífens colados / negação YT)
-    const searchJobs: Array<{ query: string; limit: number }> = []
-    if (primaryArtist && cleanTitle) {
-      searchJobs.push({
-        query: `${primaryArtist} ${cleanTitle} official mv`,
-        limit: 6,
-      })
-    }
-    if (
-      groupOrLastArtist &&
-      cleanTitle &&
-      groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
-    ) {
-      searchJobs.push({
-        query: `${groupOrLastArtist} ${cleanTitle} mv`,
-        limit: 6,
-      })
-    }
-    if (cleanTitle && primaryArtist) {
-      searchJobs.push({
-        query: `${cleanTitle} ${primaryArtist} official video`,
-        limit: 5,
-      })
-    } else if (cleanTitle) {
-      searchJobs.push({
-        query: `${cleanTitle} official music video`,
-        limit: 5,
-      })
-    }
-
-    const uniqueJobs = [
-      ...new Map(searchJobs.map((job) => [job.query.toLowerCase(), job])).values(),
-    ]
-
-    const seenIds = new Set<string>()
-    const candidates: OfficialVideoCandidate[] = []
-
-    const pushCandidate = (candidate: OfficialVideoCandidate) => {
-      if (!candidate.videoId || seenIds.has(candidate.videoId)) return
-      seenIds.add(candidate.videoId)
-      candidates.push(candidate)
-    }
-
-    // play-dl + yt-dlp (ytsearch6 / ytsearch5) em paralelo por query
-    await Promise.all(
-      uniqueJobs.map(async (job) => {
-        const [playResults, ytDlpResults] = await Promise.all([
-          searchYoutubeVideoCandidates(job.query, job.limit),
-          searchYtDlpCandidates(job.query, 'youtube', job.limit),
-        ])
-        for (const item of playResults) pushCandidate(item)
-        for (const item of ytDlpResults) {
-          const mapped = streamCandidateToOfficialVideo(item)
-          if (mapped) pushCandidate(mapped)
-        }
-      }),
-    )
-
-    type Scored = {
-      candidate: OfficialVideoCandidate
-      score: number
-      kind: VideoKind
-      audioOnly: boolean
-    }
-
-    const scored: Scored[] = []
-    for (const candidate of candidates) {
-      const score = scoreVideoCandidate(
-        candidate,
-        cleanTitle || title,
-        artist,
-        input.expectedDuration,
-        artistParts,
+  let run!: Promise<OfficialVideoResult | null>
+  run = (async (): Promise<OfficialVideoResult | null> => {
+    try {
+      return await withHardTimeout(
+        resolveOfficialMusicVideoUncached(input, cacheKey, title, artist),
+        VIDEO_RESOLVE_HARD_TIMEOUT_MS,
+        () => {
+          console.warn(
+            `[video] timeout global ${VIDEO_RESOLVE_HARD_TIMEOUT_MS}ms → ${cacheKey.slice(0, 120)}`,
+          )
+          return null
+        },
       )
-      if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) continue
-      scored.push({
-        candidate,
-        score,
-        kind: detectVideoKind(candidate),
-        audioOnly: isAudioOnlyVideoCandidate(candidate),
-      })
+    } finally {
+      if (videoResolveInFlight.get(cacheKey) === run) {
+        videoResolveInFlight.delete(cacheKey)
+      }
     }
-
-    scored.sort((a, b) => b.score - a.score)
-
-    const visualCandidates = scored.filter((item) => !item.audioOnly)
-    const audioOnlyFallback = scored.filter((item) => item.audioOnly)
-
-    const best =
-      visualCandidates.find(
-        (item) => item.kind === 'official_clip' && item.score >= 20,
-      ) ??
-      visualCandidates.find(
-        (item) => item.kind === 'visualizer' && item.score >= 10,
-      ) ??
-      visualCandidates.find(
-        (item) => item.kind === 'lyric_video' && item.score >= 5,
-      ) ??
-      visualCandidates.find((item) => item.score >= 15) ??
-      audioOnlyFallback.find((item) => item.score >= -40) ??
-      null
-
-    if (!best) {
-      console.warn(
-        `[video] Nenhum videoclipe para "${uniqueJobs[0]?.query ?? title}" (duration=${input.expectedDuration || 'n/a'}, candidates=${candidates.length})`,
-      )
-      videoResolveCache.set(cacheKey, { at: Date.now(), value: null })
-      return null
-    }
-
-    const rankedForAlts = [
-      ...visualCandidates,
-      ...audioOnlyFallback.filter(
-        (item) => item.candidate.videoId !== best.candidate.videoId,
-      ),
-    ]
-    const alternatives = rankedForAlts
-      .filter((item) => item.candidate.videoId !== best.candidate.videoId)
-      .slice(0, 4)
-      .map((item) => toVideoAlternative(item.candidate))
-
-    const videoKind = best.kind
-    const isOfficialClip =
-      videoKind === 'official_clip' || videoKind === 'visualizer'
-    const value: OfficialVideoResult = {
-      videoId: best.candidate.videoId,
-      title: best.candidate.title,
-      channel: best.candidate.channel,
-      thumbnail: best.candidate.thumbnail,
-      isOfficialClip,
-      videoKind,
-      alternatives,
-    }
-
-    console.log(
-      `[video] Match score=${best.score.toFixed(1)} kind=${videoKind} → "${value.title}" (${value.videoId}) channel="${value.channel ?? ''}"`,
-    )
-    videoResolveCache.set(cacheKey, { at: Date.now(), value })
-    return value
   })()
 
   videoResolveInFlight.set(cacheKey, run)
-  try {
-    return await run
-  } finally {
-    if (videoResolveInFlight.get(cacheKey) === run) {
-      videoResolveInFlight.delete(cacheKey)
-    }
+  return run
+}
+
+async function resolveOfficialMusicVideoUncached(
+  input: {
+    title: string
+    artist: string
+    expectedDuration: number
+    refresh?: boolean
+  },
+  cacheKey: string,
+  title: string,
+  artist: string,
+): Promise<OfficialVideoResult | null> {
+  const artistParts = parseStreamArtistParts(artist)
+  const primaryArtist = artistParts.primary
+  const groupOrLastArtist = artistParts.groupOrLast
+  const cleanTitle =
+    sanitizeYtSearchText(cleanLyricsTitle(title) || title) || title.trim()
+
+  // Queries focadas em clipes oficiais (sem hífens colados / negação YT)
+  const searchJobs: Array<{ query: string; limit: number }> = []
+  if (primaryArtist && cleanTitle) {
+    searchJobs.push({
+      query: `${primaryArtist} ${cleanTitle} official mv`,
+      limit: 6,
+    })
   }
+  if (
+    groupOrLastArtist &&
+    cleanTitle &&
+    groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
+  ) {
+    searchJobs.push({
+      query: `${groupOrLastArtist} ${cleanTitle} mv`,
+      limit: 6,
+    })
+  }
+  if (cleanTitle && primaryArtist) {
+    searchJobs.push({
+      query: `${cleanTitle} ${primaryArtist} official video`,
+      limit: 5,
+    })
+  } else if (cleanTitle) {
+    searchJobs.push({
+      query: `${cleanTitle} official music video`,
+      limit: 5,
+    })
+  }
+
+  const uniqueJobs = [
+    ...new Map(searchJobs.map((job) => [job.query.toLowerCase(), job])).values(),
+  ]
+
+  const seenIds = new Set<string>()
+  const candidates: OfficialVideoCandidate[] = []
+
+  const pushCandidate = (candidate: OfficialVideoCandidate) => {
+    if (!candidate.videoId || seenIds.has(candidate.videoId)) return
+    seenIds.add(candidate.videoId)
+    candidates.push(candidate)
+  }
+
+  // Cooldown anti-bot: não spawnar yt-dlp (pode travar 60s+) — só play-dl rápido
+  const skipHeavyYtDlp = isYoutubeBotBlocked()
+  if (skipHeavyYtDlp) {
+    console.warn(
+      `[video] anti-bot ativo — pulando yt-dlp (só busca leve) → "${uniqueJobs[0]?.query ?? title}"`,
+    )
+  }
+
+  // play-dl (+ yt-dlp se anti-bot inativo) em paralelo por query
+  await Promise.all(
+    uniqueJobs.map(async (job) => {
+      const [playResults, ytDlpResults] = await Promise.all([
+        searchYoutubeVideoCandidates(job.query, job.limit),
+        skipHeavyYtDlp
+          ? Promise.resolve([] as StreamCandidate[])
+          : searchYtDlpCandidates(job.query, 'youtube', job.limit),
+      ])
+      for (const item of playResults) pushCandidate(item)
+      for (const item of ytDlpResults) {
+        const mapped = streamCandidateToOfficialVideo(item)
+        if (mapped) pushCandidate(mapped)
+      }
+    }),
+  )
+
+  type Scored = {
+    candidate: OfficialVideoCandidate
+    score: number
+    kind: VideoKind
+    audioOnly: boolean
+  }
+
+  const scored: Scored[] = []
+  for (const candidate of candidates) {
+    const score = scoreVideoCandidate(
+      candidate,
+      cleanTitle || title,
+      artist,
+      input.expectedDuration,
+      artistParts,
+    )
+    if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) continue
+    scored.push({
+      candidate,
+      score,
+      kind: detectVideoKind(candidate),
+      audioOnly: isAudioOnlyVideoCandidate(candidate),
+    })
+  }
+
+  scored.sort((a, b) => b.score - a.score)
+
+  const visualCandidates = scored.filter((item) => !item.audioOnly)
+  const audioOnlyFallback = scored.filter((item) => item.audioOnly)
+
+  const best =
+    visualCandidates.find(
+      (item) => item.kind === 'official_clip' && item.score >= 20,
+    ) ??
+    visualCandidates.find(
+      (item) => item.kind === 'visualizer' && item.score >= 10,
+    ) ??
+    visualCandidates.find(
+      (item) => item.kind === 'lyric_video' && item.score >= 5,
+    ) ??
+    visualCandidates.find((item) => item.score >= 15) ??
+    audioOnlyFallback.find((item) => item.score >= -40) ??
+    null
+
+  if (!best) {
+    console.warn(
+      `[video] Nenhum videoclipe para "${uniqueJobs[0]?.query ?? title}" (duration=${input.expectedDuration || 'n/a'}, candidates=${candidates.length})`,
+    )
+    videoResolveCache.set(cacheKey, null, VIDEO_NEGATIVE_CACHE_TTL_MS)
+    return null
+  }
+
+  const rankedForAlts = [
+    ...visualCandidates,
+    ...audioOnlyFallback.filter(
+      (item) => item.candidate.videoId !== best.candidate.videoId,
+    ),
+  ]
+  const alternatives = rankedForAlts
+    .filter((item) => item.candidate.videoId !== best.candidate.videoId)
+    .slice(0, 4)
+    .map((item) => toVideoAlternative(item.candidate))
+
+  const videoKind = best.kind
+  const isOfficialClip =
+    videoKind === 'official_clip' || videoKind === 'visualizer'
+  const value: OfficialVideoResult = {
+    videoId: best.candidate.videoId,
+    title: best.candidate.title,
+    channel: best.candidate.channel,
+    thumbnail: best.candidate.thumbnail,
+    isOfficialClip,
+    videoKind,
+    alternatives,
+  }
+
+  console.log(
+    `[video] Match score=${best.score.toFixed(1)} kind=${videoKind} → "${value.title}" (${value.videoId}) channel="${value.channel ?? ''}"`,
+  )
+  videoResolveCache.set(cacheKey, value)
+  return value
 }
 
 app.get('/api/video', async (req, res) => {
@@ -6806,6 +6952,7 @@ async function fetchSpotifyTokenWithRetry(basic: string): Promise<Response> {
   for (let attempt = 0; ; attempt += 1) {
     const canRetry = attempt < SPOTIFY_TOKEN_RETRIES
     try {
+      await throttleSpotifyAccounts()
       const res = await fetch('https://accounts.spotify.com/api/token', {
         method: 'POST',
         headers: {
@@ -6896,9 +7043,33 @@ const SPOTIFY_ALBUM_PROXY_QUERY_KEYS = [
   'include_groups',
 ] as const
 
+/** Cache 6h / máx. 1000 — dados expirados ficam como fallback de emergência. */
+const SPOTIFY_CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const spotifyCatalogCache = new LRUCache<string, unknown>(
+  1000,
+  SPOTIFY_CATALOG_CACHE_TTL_MS,
+)
+
+function spotifyCatalogCacheKey(upstreamPath: string, search: string): string {
+  return search ? `${upstreamPath}?${search}` : upstreamPath
+}
+
+function readSpotifyCatalogCache(
+  key: string,
+): { body: unknown; fresh: boolean; ageMs: number } | null {
+  const stale = spotifyCatalogCache.peekStale(key)
+  if (!stale) return null
+  return { body: stale.value, fresh: stale.fresh, ageMs: stale.ageMs }
+}
+
+function writeSpotifyCatalogCache(key: string, body: unknown): void {
+  spotifyCatalogCache.set(key, body)
+}
+
 /**
- * Álbuns do Spotify via servidor: token client-credentials + cache JSON de
- * 30 min do middleware `/api/spotify` (o navegador não bate mais na api.spotify.com).
+ * Álbuns/artistas do Spotify via servidor: token client-credentials + cache
+ * em memória de 6h (stale como fallback em 429). O middleware `/api/spotify`
+ * ainda cobre HIT curto; este mapa sobrevive ao cooldown do Spotify.
  */
 async function proxySpotifyAlbumRequest(
   req: express.Request,
@@ -6909,7 +7080,38 @@ async function proxySpotifyAlbumRequest(
     res.status(503).json({ error: 'Spotify não configurado no servidor' })
     return
   }
+
+  const params = new URLSearchParams()
+  for (const key of SPOTIFY_ALBUM_PROXY_QUERY_KEYS) {
+    const value = req.query[key]
+    if (typeof value === 'string' && value.trim()) params.set(key, value.trim())
+  }
+  const search = params.toString()
+  const cacheKey = spotifyCatalogCacheKey(upstreamPath, search)
+
+  const sendCached = (
+    cached: { body: unknown; fresh: boolean; ageMs: number },
+    reason: 'HIT' | 'STALE',
+  ) => {
+    res.setHeader('X-Azuri-Cache', reason)
+    if (reason === 'STALE') {
+      res.setHeader(
+        'X-Azuri-Cache-Age',
+        String(Math.round(cached.ageMs / 1000)),
+      )
+    }
+    res.status(200).json(cached.body)
+  }
+
   const sendCooldown = () => {
+    const stale = readSpotifyCatalogCache(cacheKey)
+    if (stale) {
+      console.warn(
+        `[spotify] 429/cooldown — servindo cache ${stale.fresh ? 'fresco' : 'expirado'} → ${cacheKey}`,
+      )
+      sendCached(stale, stale.fresh ? 'HIT' : 'STALE')
+      return
+    }
     const retryAfter = Math.max(
       1,
       Math.ceil((serverSpotifyCooldownUntil - Date.now()) / 1000),
@@ -6917,6 +7119,13 @@ async function proxySpotifyAlbumRequest(
     res.setHeader('Retry-After', String(retryAfter))
     res.status(429).json({ error: 'Spotify temporariamente indisponível', retryAfter })
   }
+
+  const fresh = readSpotifyCatalogCache(cacheKey)
+  if (fresh?.fresh) {
+    sendCached(fresh, 'HIT')
+    return
+  }
+
   if (isServerSpotifyCoolingDown()) {
     sendCooldown()
     return
@@ -6928,35 +7137,66 @@ async function proxySpotifyAlbumRequest(
     return
   }
 
-  const params = new URLSearchParams()
-  for (const key of SPOTIFY_ALBUM_PROXY_QUERY_KEYS) {
-    const value = req.query[key]
-    if (typeof value === 'string' && value.trim()) params.set(key, value.trim())
-  }
-  const search = params.toString()
   try {
-    const upstream = await fetch(
-      `https://api.spotify.com/v1${upstreamPath}${search ? `?${search}` : ''}`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(10_000),
+    // Coalescência: N usuários no mesmo artista/álbum → 1 fetch upstream
+    const result = await coalesceAsync(
+      `spotify:${cacheKey}`,
+      async (): Promise<
+        | { ok: true; body: unknown }
+        | { ok: false; status: number; body: unknown; rateLimited?: boolean }
+      > => {
+        const upstream = await fetch(
+          `https://api.spotify.com/v1${upstreamPath}${search ? `?${search}` : ''}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(10_000),
+          },
+        )
+        if (upstream.status === 429) {
+          tripServerSpotifyCooldown(upstream.headers.get('Retry-After'))
+          return { ok: false, status: 429, body: null, rateLimited: true }
+        }
+        if (upstream.status === 401) serverSpotifyAccessToken = null
+        const body = (await upstream.json().catch(() => null)) as unknown
+        if (upstream.ok && body != null) {
+          writeSpotifyCatalogCache(cacheKey, body)
+          return { ok: true, body }
+        }
+        return { ok: false, status: upstream.status, body }
       },
     )
-    if (upstream.status === 429) {
-      tripServerSpotifyCooldown(upstream.headers.get('Retry-After'))
+
+    if (result.ok) {
+      res.setHeader('X-Azuri-Cache', 'MISS')
+      res.status(200).json(result.body)
+      return
+    }
+    if (result.rateLimited) {
       sendCooldown()
       return
     }
-    if (upstream.status === 401) serverSpotifyAccessToken = null
-    const body = (await upstream.json().catch(() => null)) as unknown
-    res.status(upstream.ok ? 200 : upstream.status).json(
-      body ?? { error: `Spotify HTTP ${upstream.status}` },
+    const stale = readSpotifyCatalogCache(cacheKey)
+    if (stale) {
+      console.warn(
+        `[spotify] upstream ${result.status} — servindo cache stale → ${cacheKey}`,
+      )
+      sendCached(stale, 'STALE')
+      return
+    }
+    res.status(result.status).json(
+      result.body ?? { error: `Spotify HTTP ${result.status}` },
     )
   } catch (error) {
     console.warn(
       `[spotify] proxy ${upstreamPath} falhou:`,
       error instanceof Error ? error.message : error,
     )
+    const stale = readSpotifyCatalogCache(cacheKey)
+    if (stale) {
+      console.warn(`[spotify] rede falhou — servindo cache stale → ${cacheKey}`)
+      sendCached(stale, 'STALE')
+      return
+    }
     res.status(502).json({ error: 'Falha ao consultar o Spotify' })
   }
 }
@@ -7549,16 +7789,26 @@ const LRCLIB_HEADERS = {
   'Lrclib-Client': 'Azuri Music/1.0 (https://github.com)',
 }
 
-const lyricsMemoryCache = new Map<
-  string,
-  { at: number; payload: LyricsAggregateResult }
->()
-const LYRICS_CACHE_TTL_MS = 1000 * 60 * 45
+/** Fetch lrclib.net com throttle de 2 req/s. */
+async function fetchLrclib(
+  url: string,
+  init?: RequestInit,
+): Promise<Response> {
+  await throttleLrclib()
+  return fetch(url, {
+    ...init,
+    headers: { ...LRCLIB_HEADERS, ...(init?.headers ?? {}) },
+  })
+}
+
+/** Letras: máx. 1000 entradas, TTL 24h. */
+const LYRICS_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const lyricsMemoryCache = new LRUCache<string, LyricsAggregateResult>(
+  1000,
+  LYRICS_CACHE_TTL_MS,
+)
 /** v7 — artist/duration/title gates rígidos; invalida letras erradas (homônimos). */
 const LYRICS_MEMORY_CACHE_VERSION = 'v7'
-
-// Descarta entradas antigas em memória ao recarregar o servidor
-lyricsMemoryCache.clear()
 
 function lyricsCacheKey(
   title: string,
@@ -7573,14 +7823,7 @@ function getCachedLyrics(
   artist: string,
   duration: number | null,
 ): LyricsAggregateResult | null {
-  const key = lyricsCacheKey(title, artist, duration)
-  const hit = lyricsMemoryCache.get(key)
-  if (!hit) return null
-  if (Date.now() - hit.at > LYRICS_CACHE_TTL_MS) {
-    lyricsMemoryCache.delete(key)
-    return null
-  }
-  return hit.payload
+  return lyricsMemoryCache.get(lyricsCacheKey(title, artist, duration))?.value ?? null
 }
 
 function setCachedLyrics(
@@ -7589,10 +7832,7 @@ function setCachedLyrics(
   duration: number | null,
   payload: LyricsAggregateResult,
 ) {
-  lyricsMemoryCache.set(lyricsCacheKey(title, artist, duration), {
-    at: Date.now(),
-    payload,
-  })
+  lyricsMemoryCache.set(lyricsCacheKey(title, artist, duration), payload)
 }
 
 /** Só aceita resultados com artista+título+duração+confiança ≥ 80 e texto limpo. */
@@ -7827,9 +8067,7 @@ async function fetchLrclibExact(
       })
       if (duration != null) params.set('duration', String(duration))
 
-      const res = await fetch(`https://lrclib.net/api/get?${params}`, {
-        headers: LRCLIB_HEADERS,
-      })
+      const res = await fetchLrclib(`https://lrclib.net/api/get?${params}`)
       if (!res.ok) continue
 
       const data = (await res.json()) as LrclibHit
@@ -8085,7 +8323,7 @@ async function fetchLrclibOpenSearch(
   for (const q of queries) {
     try {
       const url = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`
-      const res = await fetch(url, { headers: LRCLIB_HEADERS })
+      const res = await fetchLrclib(url)
       serverLyricsLog('lrclib.open-search', 'http', {
         q,
         status: res.status,
@@ -8181,7 +8419,7 @@ async function fetchLrclibFuzzy(
     if (seenUrls.has(attempt.url)) continue
     seenUrls.add(attempt.url)
     try {
-      const res = await fetch(attempt.url, { headers: LRCLIB_HEADERS })
+      const res = await fetchLrclib(attempt.url)
       if (!res.ok) continue
 
       const results = (await res.json()) as LrclibHit[]
@@ -8941,6 +9179,28 @@ async function aggregateLyrics(
   cleanTitle?: string,
   videoId?: string | null,
 ): Promise<LyricsAggregateResult | null> {
+  // Coalescência: vários usuários na mesma faixa → 1 agregação externa
+  const coalesceKey = `lyrics:${lyricsCacheKey(title, artist, durationSec)}:${provider}:${(cleanTitle ?? '').toLowerCase()}:${videoId ?? ''}`
+  return coalesceAsync(coalesceKey, () =>
+    aggregateLyricsUncached(
+      title,
+      artist,
+      durationSec,
+      provider,
+      cleanTitle,
+      videoId,
+    ),
+  )
+}
+
+async function aggregateLyricsUncached(
+  title: string,
+  artist: string,
+  durationSec: number | null,
+  provider: 'all' | 'lrclib' | 'genius' = 'all',
+  cleanTitle?: string,
+  videoId?: string | null,
+): Promise<LyricsAggregateResult | null> {
   const cached = getCachedLyrics(title, artist, durationSec)
   if (cached && provider === 'all') {
     const text = (cached.syncedLyrics || cached.plainLyrics || '').trim()
@@ -9192,9 +9452,8 @@ async function collectLyricsCandidates(q: string): Promise<LyricsCandidate[]> {
   }
 
   try {
-    const lrclibRes = await fetch(
+    const lrclibRes = await fetchLrclib(
       `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
-      { headers: LRCLIB_HEADERS },
     )
     if (lrclibRes.ok) {
       const results = (await lrclibRes.json()) as LrclibHit[]
@@ -9260,9 +9519,9 @@ async function resolveLyricsCandidate(input: {
 
   if (source === 'lrclib' && input.id) {
     try {
-      const res = await fetch(`https://lrclib.net/api/get?id=${encodeURIComponent(input.id)}`, {
-        headers: LRCLIB_HEADERS,
-      })
+      const res = await fetchLrclib(
+        `https://lrclib.net/api/get?id=${encodeURIComponent(input.id)}`,
+      )
       if (res.ok) {
         const data = (await res.json()) as LrclibHit
         const resolved = lrclibHitToResult(data, input.duration ?? null)
@@ -10118,6 +10377,9 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(
     `🔒 CORS (${isProduction() ? 'produção' : 'dev'}): ${getAllowedOriginsSummary()}${isProduction() ? '' : ' + localhost:*'}`,
   )
-  console.log(`🎧 Pipes yt-dlp|ffmpeg simultâneos: máx. ${getMediaPipeLimit()}`)
+  console.log(
+    `🎧 Tarefas pesadas: máx. ${HEAVY_TASK_MAX_CONCURRENT} simultâneas + fila ${HEAVY_TASK_MAX_QUEUE} (pipes=${getMediaPipeLimit()})`,
+  )
+  console.log('🗜️ compression + rate-limit /api 60/min/IP ativos')
 })
 

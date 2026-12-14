@@ -6,6 +6,7 @@ import {
   Route,
   Routes,
   useLocation,
+  useParams,
 } from 'react-router-dom'
 import { AzuriToastHost } from './components/AzuriToast'
 import { LyricsView } from './components/LyricsView'
@@ -212,6 +213,18 @@ function AuthenticatedOverlays() {
   )
 }
 
+/** key={artistId} remonta a UI e limpa skeletons/estado ao trocar de artista. */
+function ArtistRoute() {
+  const { id } = useParams<{ id: string }>()
+  return <Artist key={id ?? 'artist'} />
+}
+
+/** key={albumId} remonta a UI e limpa skeletons/estado ao trocar de álbum. */
+function AlbumRoute() {
+  const { id } = useParams<{ id: string }>()
+  return <Album key={id ?? 'album'} />
+}
+
 function AppRoutes() {
   // Splash só no boot inicial da sessão — login/register não remonta o app.
   const { isInitializing } = useAuth()
@@ -263,8 +276,8 @@ function AppRoutes() {
                 element={<Navigate to="/studio/upload" replace />}
               />
               <Route path="/playlist/:id" element={<Playlist />} />
-              <Route path="/artist/:id" element={<Artist />} />
-              <Route path="/album/:id" element={<Album />} />
+              <Route path="/artist/:id" element={<ArtistRoute />} />
+              <Route path="/album/:id" element={<AlbumRoute />} />
               <Route path="*" element={<Navigate to="/home" replace />} />
             </Route>
           </Route>

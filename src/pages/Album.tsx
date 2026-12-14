@@ -11,7 +11,13 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { ShareModal } from '../components/ShareModal'
 import { TrackRow } from '../components/TrackRow'
 import { TrackWaveform } from '../components/TrackWaveform'
-import { getAlbumDetails } from '../services/spotify'
+import { prioritizePageNavigation } from '../lib/navigationPriority'
+import { createPageLoadSignal } from '../lib/pageData'
+import {
+  getAlbumDetails,
+  peekAlbumDetailsCache,
+  type AlbumDetails,
+} from '../services/spotify'
 import { usePlayerStore } from '../store/usePlayerStore'
 
 const ICON_STROKE = 1.5
@@ -50,28 +56,64 @@ export function Album() {
   const navigate = useNavigate()
   const playTrack = usePlayerStore((state) => state.playTrack)
 
-  const [album, setAlbum] = useState<any>(null)
-  const [loading, setLoading] = useState(true)
+  const cachedAlbum = id ? peekAlbumDetailsCache(id) : null
+  const [album, setAlbum] = useState<AlbumDetails | null>(cachedAlbum)
+  const [loading, setLoading] = useState(!cachedAlbum)
   const [isLiked, setIsLiked] = useState(false)
   const [isSaved, setIsSaved] = useState(false)
   const [isShuffle, setIsShuffle] = useState(false)
   const [shareOpen, setShareOpen] = useState(false)
 
   useEffect(() => {
+    if (!id) return
+
+    prioritizePageNavigation()
+
+    const controller = new AbortController()
+    const { signal } = controller
+    const albumId = id
+
     async function loadAlbum() {
-      if (!id) return
-      setLoading(true)
-      const data = await getAlbumDetails(id)
-      setAlbum(data)
-      setLoading(false)
+      const stale = peekAlbumDetailsCache(albumId)
+      if (stale) {
+        setAlbum(stale)
+        setLoading(false)
+      } else {
+        setLoading(true)
+      }
+
+      const pageLoad = createPageLoadSignal(signal)
+      try {
+        const data = await getAlbumDetails(albumId, {
+          signal: pageLoad.signal,
+        })
+        if (signal.aborted) return
+        if (data) setAlbum(data)
+        else if (!stale) setAlbum(null)
+      } catch {
+        // Navegação: signal abortado. Timeout/rede: mantém cache se existir.
+        if (signal.aborted) return
+        if (!stale) {
+          const fallback = peekAlbumDetailsCache(albumId)
+          setAlbum(fallback)
+        }
+      } finally {
+        pageLoad.dispose()
+        if (!signal.aborted) setLoading(false)
+      }
     }
+
     void loadAlbum()
+
+    return () => {
+      controller.abort()
+    }
   }, [id])
 
   const totalDurationMs = useMemo(() => {
     if (!album?.tracks?.length) return 0
     return album.tracks.reduce(
-      (sum: number, track: any) => sum + (track.duration_ms ?? 0),
+      (sum, track) => sum + (track.duration_ms ?? 0),
       0,
     )
   }, [album])
@@ -79,19 +121,19 @@ export function Album() {
   const coverUrl = album?.images?.[0]?.url as string | undefined
   const primaryArtist = album?.artists?.[0]
 
-  function handlePlayTrack(track: any) {
+  function handlePlayTrack(track: AlbumDetails['tracks'][number]) {
     if (!album?.tracks?.length || !track?.id) return
     // Mantém a faixa clicada como item ativo (não sobrescreve com outra da fila)
-    const rest = album.tracks.filter((item: any) => item.id !== track.id)
+    const rest = album.tracks.filter((item) => item.id !== track.id)
     const queue = isShuffle
       ? [track, ...[...rest].sort(() => Math.random() - 0.5)]
       : (() => {
           const index = album.tracks.findIndex(
-            (item: any) => item.id === track.id,
+            (item) => item.id === track.id,
           )
           return index >= 0 ? album.tracks.slice(index) : [track, ...rest]
         })()
-    void playTrack(track, queue, { manualSelection: true })
+    void playTrack(track as never, queue as never, { manualSelection: true })
   }
 
   function handlePlayAll() {
@@ -101,7 +143,7 @@ export function Album() {
       : album.tracks
     const first = queue[0]
     if (!first) return
-    void playTrack(first, queue, { manualSelection: true })
+    void playTrack(first as never, queue as never, { manualSelection: true })
   }
 
   if (loading) {
@@ -161,7 +203,7 @@ export function Album() {
                 </span>
               )}
 
-              {album.artists?.map((artist: any, i: number) => (
+              {album.artists?.map((artist, i) => (
                 <React.Fragment key={artist.id ?? artist.name}>
                   <button
                     type="button"
@@ -172,7 +214,7 @@ export function Album() {
                   >
                     {artist.name}
                   </button>
-                  {i < album.artists.length - 1 && <span>•</span>}
+                  {i < (album.artists?.length ?? 0) - 1 && <span>•</span>}
                 </React.Fragment>
               ))}
 
@@ -281,10 +323,10 @@ export function Album() {
 
             {album.tracks?.length > 0 ? (
               <div className="flex flex-col gap-1.5">
-                {album.tracks.map((track: any, index: number) => (
+                {album.tracks.map((track, index) => (
                   <TrackRow
                     key={track.id ?? `${track.name}-${index}`}
-                    track={track}
+                    track={track as never}
                     index={index}
                     variant="compact"
                     artistsFallback={primaryArtist?.name}

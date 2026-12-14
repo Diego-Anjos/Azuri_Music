@@ -5,6 +5,8 @@ import {
   Permission,
   Query,
   Role,
+  getCachedAccountId,
+  hasActiveAppwriteSession,
   tablesDB,
   type ListeningHistoryRow,
 } from '../lib/appwrite'
@@ -63,6 +65,15 @@ const memoryHistory = new Map<string, ListeningHistoryItem[]>()
 /** Evita upserts concorrentes duplicados para o mesmo user+track. */
 const upsertInFlight = new Map<string, Promise<void>>()
 const secondsInFlight = new Map<string, Promise<void>>()
+
+/**
+ * Atraso do envio remoto de listening_history: libera banda para o stream
+ * atual e a página ativa antes do upsert Appwrite.
+ */
+export const LISTENING_HISTORY_REMOTE_DELAY_MS = 2000
+
+/** Timers pendentes de upsert (debounce por user+track). */
+const upsertDelayTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
 /**
  * Schema Appwrite pode não ter a coluna ainda. Após o 1º 400
@@ -155,13 +166,20 @@ function clearLegacyLocalHistory(userId: string) {
   }
 }
 
-/** Resolve o userId autenticado; null = visitante (não persiste histórico). */
+/**
+ * Resolve o userId autenticado; null = visitante (não persiste histórico).
+ * Exige sessão Appwrite real (`account.$id`) — perfil local órfão não gera 401.
+ */
 export function resolveListeningUserId(): string | null {
   try {
+    const accountId = getCachedAccountId()
+    if (!accountId) return null
+
     const profile = getUserProfile()
     if (profile.isAuthenticated && profile.userId.trim()) {
       return profile.userId.trim()
     }
+    return accountId
   } catch {
     // ignore
   }
@@ -302,6 +320,7 @@ export function getListeningHistoryForUser(
 export async function fetchAllListeningHistoryRows(
   userId: string,
 ): Promise<ListeningHistoryRow[]> {
+  if (!hasActiveAppwriteSession()) return []
   const id = userId.trim()
   if (!id) return []
 
@@ -337,6 +356,7 @@ export async function fetchAllListeningHistoryRows(
 export async function syncListeningHistoryFromRemote(
   userId?: string | null,
 ): Promise<ListeningHistoryItem[]> {
+  if (!hasActiveAppwriteSession()) return []
   const id = userId ?? resolveListeningUserId()
   if (!id) return []
 
@@ -448,6 +468,8 @@ export async function upsertListeningHistoryRemote(
   userId: string,
   item: ListeningHistoryItem,
 ): Promise<void> {
+  // Visitante / Explorar: sem account.$id → zero requests à listening_history.
+  if (!hasActiveAppwriteSession()) return
   if (!userId || !item?.id || item.type !== 'track') return
 
   const key = upsertKey(userId, item.id, item.type)
@@ -562,6 +584,8 @@ export async function incrementListenedSecondsRemote(
     seconds: number
   },
 ): Promise<void> {
+  // Visitante / Explorar: sem sessão Appwrite → não grava (evita 401).
+  if (!hasActiveAppwriteSession()) return
   const seconds = Math.floor(input.seconds)
   if (!userId || !input.trackId || !(seconds > 0)) return
 
@@ -708,6 +732,9 @@ export async function incrementListenedSecondsRemote(
   await promise
 }
 
+/** Alias: mesma trava de sessão Appwrite (visitante = no-op). */
+export const incrementListenedSeconds = incrementListenedSecondsRemote
+
 /**
  * Registra play no cache em memória (otimista)
  * e dispara upsert assíncrono no Appwrite para faixas.
@@ -767,9 +794,21 @@ export function recordListeningPlay(input: RecordListeningInput): void {
   writeHistory(userId, history)
 
   if (input.type === 'track') {
-    void upsertListeningHistoryRemote(userId, nextItem).catch((error) => {
-      console.warn('[Azuri] Upsert listening_history falhou:', error)
-    })
+    const key = upsertKey(userId, nextItem.id, nextItem.type)
+    const pending = upsertDelayTimers.get(key)
+    if (pending != null) clearTimeout(pending)
+
+    // Memória já atualizada; rede só após o atraso (prioridade ao áudio/página).
+    const snapshot = nextItem
+    upsertDelayTimers.set(
+      key,
+      setTimeout(() => {
+        upsertDelayTimers.delete(key)
+        void upsertListeningHistoryRemote(userId, snapshot).catch((error) => {
+          console.warn('[Azuri] Upsert listening_history falhou:', error)
+        })
+      }, LISTENING_HISTORY_REMOTE_DELAY_MS),
+    )
   }
 }
 
