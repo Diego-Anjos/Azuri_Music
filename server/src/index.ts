@@ -2129,7 +2129,7 @@ async function searchYoutubeCandidates(
   return { candidates: [], failed: true }
 }
 
-/** Timeout curto do POST youtubei/v1/search (ANDROID → WEB). */
+/** Timeout curto do POST youtubei/v1/search (WEB → ANDROID fallback). */
 const YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS = 4_000
 /** Única chamada yt-dlp flat-playlist quando youtubei zera. */
 const YTDLP_LIGHT_SEARCH_TIMEOUT_MS = 4_500
@@ -2247,6 +2247,7 @@ async function postYoutubeInnertubeSearch(
   client: YoutubeInnertubeClient,
   limit: number,
   timeoutMs: number,
+  logTag = 'stream.youtubei',
 ): Promise<{ status: number; candidates: StreamCandidate[] }> {
   const trimmed = searchQuery.trim()
   if (!trimmed) return { status: 0, candidates: [] }
@@ -2267,7 +2268,7 @@ async function postYoutubeInnertubeSearch(
     })
     if (!res.ok) {
       console.log(
-        `[stream.youtubei] status=${res.status} count=0 query="${trimmed}"`,
+        `[${logTag}] status=${res.status} count=0 query="${trimmed}"`,
       )
       return { status: res.status, candidates: [] }
     }
@@ -2276,18 +2277,18 @@ async function postYoutubeInnertubeSearch(
     collectVideoRenderers(json, renderers, limit)
     const candidates = mapVideoRenderersToCandidates(renderers)
     console.log(
-      `[stream.youtubei] status=${res.status} count=${candidates.length} query="${trimmed}"`,
+      `[${logTag}] status=${res.status} count=${candidates.length} query="${trimmed}"`,
     )
     return { status: res.status, candidates }
   } catch (error) {
     const name = (error as { name?: string })?.name
     if (name === 'TimeoutError' || name === 'AbortError') {
       console.log(
-        `[stream.youtubei] status=0 count=0 query="${trimmed}" (timeout)`,
+        `[${logTag}] status=0 count=0 query="${trimmed}" (timeout)`,
       )
     } else {
       console.warn(
-        `[stream.youtubei] status=0 count=0 query="${trimmed}":`,
+        `[${logTag}] status=0 count=0 query="${trimmed}":`,
         error instanceof Error ? error.message : error,
       )
     }
@@ -2297,29 +2298,32 @@ async function postYoutubeInnertubeSearch(
 
 /**
  * Busca YouTube via InnerTube POST /youtubei/v1/search (sem play-dl / yt-dlp).
- * ANDROID primeiro (4s); se 0 vídeos, uma tentativa WEB.
+ * WEB primeiro (status 200 estável); se 0 vídeos, ANDROID como fallback.
  */
 async function searchYoutubeWebLight(
   searchQuery: string,
   limit = 8,
   timeoutMs = YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+  logTag = 'stream.youtubei',
 ): Promise<StreamCandidate[]> {
   const trimmed = searchQuery.trim()
   if (!trimmed) return []
-  const android = await postYoutubeInnertubeSearch(
-    trimmed,
-    YOUTUBE_INNERTUBE_ANDROID,
-    limit,
-    timeoutMs,
-  )
-  if (android.candidates.length > 0) return android.candidates
   const web = await postYoutubeInnertubeSearch(
     trimmed,
     YOUTUBE_INNERTUBE_WEB,
     limit,
     timeoutMs,
+    logTag,
   )
-  return web.candidates
+  if (web.candidates.length > 0) return web.candidates
+  const android = await postYoutubeInnertubeSearch(
+    trimmed,
+    YOUTUBE_INNERTUBE_ANDROID,
+    limit,
+    timeoutMs,
+    logTag,
+  )
+  return android.candidates
 }
 
 /**
@@ -2868,7 +2872,7 @@ async function collectStreamCandidatesOnce(
       : cleanTitle || input.query.trim()
 
   // play-dl desativado (browseId quebrado). Fluxo leve:
-  // 1) youtubei ANDROID→WEB + SoundCloud em paralelo
+  // 1) youtubei WEB→ANDROID + SoundCloud em paralelo
   // 2) yt-dlp ytsearch3 uma única vez só se youtubei zerar (≤4.5s)
   const seenIds = new Set<string>(input.excludeVideoIds ?? [])
   const candidates: StreamCandidate[] = []
@@ -3675,7 +3679,7 @@ function buildYoutubeEmbedFallback(
 }
 
 /**
- * raw=0 / SC+yt-dlp vazios: POST youtubei/v1/search (ANDROID→WEB),
+ * raw=0 / SC+yt-dlp vazios: POST youtubei/v1/search (WEB→ANDROID),
  * sem spawn de processo. Timeout 4s → youtube-embed em vez de 404.
  */
 async function resolveYoutubeEmbedViaHttpFallback(
@@ -6455,12 +6459,16 @@ async function resolveOfficialMusicVideo(input: {
   expectedDuration: number
   /** Ignora cache (ex.: botão Tentar novamente). */
   refresh?: boolean
+  /** videoId a pular no refresh (clipe já exibido). */
+  excludeVideoId?: string
 }): Promise<OfficialVideoResult | null> {
   const title = input.title.trim()
   const artist = input.artist.trim()
   if (!title) return null
 
   const cacheKey = videoCacheKey(title, artist)
+  /** Em refresh=1, pula o vídeo já servido (Trocar clipe / Tentar novamente). */
+  let skipVideoId: string | undefined
   if (!input.refresh) {
     const cached = videoResolveCache.get(cacheKey)
     if (cached) return cached.value
@@ -6468,6 +6476,12 @@ async function resolveOfficialMusicVideo(input: {
     const inflight = videoResolveInFlight.get(cacheKey)
     if (inflight) return inflight
   } else {
+    const prev = videoResolveCache.get(cacheKey)
+    const fromCache = prev?.value?.videoId
+    const fromClient = input.excludeVideoId?.trim()
+    skipVideoId =
+      (fromClient && YOUTUBE_VIDEO_ID_RE.test(fromClient) ? fromClient : undefined) ||
+      fromCache
     videoResolveCache.delete(cacheKey)
   }
 
@@ -6475,7 +6489,13 @@ async function resolveOfficialMusicVideo(input: {
   run = (async (): Promise<OfficialVideoResult | null> => {
     try {
       return await withHardTimeout(
-        resolveOfficialMusicVideoUncached(input, cacheKey, title, artist),
+        resolveOfficialMusicVideoUncached(
+          input,
+          cacheKey,
+          title,
+          artist,
+          skipVideoId,
+        ),
         VIDEO_RESOLVE_HARD_TIMEOUT_MS,
         () => {
           console.warn(
@@ -6495,105 +6515,27 @@ async function resolveOfficialMusicVideo(input: {
   return run
 }
 
-async function resolveOfficialMusicVideoUncached(
-  input: {
-    title: string
-    artist: string
-    expectedDuration: number
-    refresh?: boolean
-  },
-  cacheKey: string,
-  title: string,
-  artist: string,
-): Promise<OfficialVideoResult | null> {
-  const artistParts = parseStreamArtistParts(artist)
-  const primaryArtist = artistParts.primary
-  const groupOrLastArtist = artistParts.groupOrLast
-  const cleanTitle =
-    sanitizeYtSearchText(cleanLyricsTitle(title) || title) || title.trim()
+type ScoredVideoCandidate = {
+  candidate: OfficialVideoCandidate
+  score: number
+  kind: VideoKind
+  audioOnly: boolean
+}
 
-  // Queries focadas em clipes oficiais (sem hífens colados / negação YT)
-  const searchJobs: Array<{ query: string; limit: number }> = []
-  if (primaryArtist && cleanTitle) {
-    searchJobs.push({
-      query: `${primaryArtist} ${cleanTitle} official mv`,
-      limit: 6,
-    })
-  }
-  if (
-    groupOrLastArtist &&
-    cleanTitle &&
-    groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
-  ) {
-    searchJobs.push({
-      query: `${groupOrLastArtist} ${cleanTitle} mv`,
-      limit: 6,
-    })
-  }
-  if (cleanTitle && primaryArtist) {
-    searchJobs.push({
-      query: `${cleanTitle} ${primaryArtist} official video`,
-      limit: 5,
-    })
-  } else if (cleanTitle) {
-    searchJobs.push({
-      query: `${cleanTitle} official music video`,
-      limit: 5,
-    })
-  }
-
-  const uniqueJobs = [
-    ...new Map(searchJobs.map((job) => [job.query.toLowerCase(), job])).values(),
-  ]
-
-  const seenIds = new Set<string>()
-  const candidates: OfficialVideoCandidate[] = []
-
-  const pushCandidate = (candidate: OfficialVideoCandidate) => {
-    if (!candidate.videoId || seenIds.has(candidate.videoId)) return
-    seenIds.add(candidate.videoId)
-    candidates.push(candidate)
-  }
-
-  // Cooldown anti-bot: não spawnar yt-dlp (pode travar 60s+) — só play-dl rápido
-  const skipHeavyYtDlp = isYoutubeBotBlocked()
-  if (skipHeavyYtDlp) {
-    console.warn(
-      `[video] anti-bot ativo — pulando yt-dlp (só busca leve) → "${uniqueJobs[0]?.query ?? title}"`,
-    )
-  }
-
-  // play-dl (+ yt-dlp se anti-bot inativo) em paralelo por query
-  await Promise.all(
-    uniqueJobs.map(async (job) => {
-      const [playResults, ytDlpResults] = await Promise.all([
-        searchYoutubeVideoCandidates(job.query, job.limit),
-        skipHeavyYtDlp
-          ? Promise.resolve([] as StreamCandidate[])
-          : searchYtDlpCandidates(job.query, 'youtube', job.limit),
-      ])
-      for (const item of playResults) pushCandidate(item)
-      for (const item of ytDlpResults) {
-        const mapped = streamCandidateToOfficialVideo(item)
-        if (mapped) pushCandidate(mapped)
-      }
-    }),
-  )
-
-  type Scored = {
-    candidate: OfficialVideoCandidate
-    score: number
-    kind: VideoKind
-    audioOnly: boolean
-  }
-
-  const scored: Scored[] = []
+function scoreOfficialVideoPool(
+  candidates: OfficialVideoCandidate[],
+  expectedTitle: string,
+  expectedArtist: string,
+  expectedDuration: number,
+  artistParts: { primary: string; groupOrLast: string },
+): ScoredVideoCandidate[] {
+  const scored: ScoredVideoCandidate[] = []
   for (const candidate of candidates) {
     const score = scoreVideoCandidate(
       candidate,
-      cleanTitle || title,
-      artist,
-      input.expectedDuration,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
       artistParts,
     )
     if (!Number.isFinite(score) || score === Number.NEGATIVE_INFINITY) continue
@@ -6604,29 +6546,214 @@ async function resolveOfficialMusicVideoUncached(
       audioOnly: isAudioOnlyVideoCandidate(candidate),
     })
   }
-
   scored.sort((a, b) => b.score - a.score)
+  return scored
+}
 
+/**
+ * Ranking: official MV → visualizer / lyric → canal oficial ou Topic.
+ * Em refresh, pula o vídeo anterior se houver outro candidato.
+ */
+function pickBestOfficialVideo(
+  scored: ScoredVideoCandidate[],
+  skipVideoId?: string,
+): ScoredVideoCandidate | null {
   const visualCandidates = scored.filter((item) => !item.audioOnly)
   const audioOnlyFallback = scored.filter((item) => item.audioOnly)
 
-  const best =
-    visualCandidates.find(
+  const applySkip = <T extends ScoredVideoCandidate>(pool: T[]): T[] => {
+    if (!skipVideoId || pool.length <= 1) return pool
+    const filtered = pool.filter((item) => item.candidate.videoId !== skipVideoId)
+    return filtered.length > 0 ? filtered : pool
+  }
+
+  const visual = applySkip(visualCandidates)
+  const audioOnly = applySkip(audioOnlyFallback)
+
+  return (
+    visual.find(
       (item) => item.kind === 'official_clip' && item.score >= 20,
     ) ??
-    visualCandidates.find(
-      (item) => item.kind === 'visualizer' && item.score >= 10,
+    visual.find(
+      (item) =>
+        (item.kind === 'visualizer' || item.kind === 'lyric_video') &&
+        item.score >= 5,
     ) ??
-    visualCandidates.find(
-      (item) => item.kind === 'lyric_video' && item.score >= 5,
-    ) ??
-    visualCandidates.find((item) => item.score >= 15) ??
-    audioOnlyFallback.find((item) => item.score >= -40) ??
+    visual.find((item) => item.score >= 15) ??
+    // Canal oficial / Topic (art track) como último recurso visual/áudio
+    audioOnly.find((item) => item.score >= -40) ??
     null
+  )
+}
+
+async function resolveOfficialMusicVideoUncached(
+  input: {
+    title: string
+    artist: string
+    expectedDuration: number
+    refresh?: boolean
+  },
+  cacheKey: string,
+  title: string,
+  artist: string,
+  skipVideoId?: string,
+): Promise<OfficialVideoResult | null> {
+  const artistParts = parseStreamArtistParts(artist)
+  const primaryArtist = artistParts.primary
+  const groupOrLastArtist = artistParts.groupOrLast
+  const cleanTitle =
+    sanitizeYtSearchText(cleanLyricsTitle(title) || title) || title.trim()
+  const artistForQuery =
+    sanitizeYtSearchText(primaryArtist || artist) || artist.trim()
+
+  const seenIds = new Set<string>()
+  const candidates: OfficialVideoCandidate[] = []
+
+  const pushCandidate = (candidate: OfficialVideoCandidate) => {
+    if (!candidate.videoId || seenIds.has(candidate.videoId)) return
+    seenIds.add(candidate.videoId)
+    candidates.push(candidate)
+  }
+
+  const pushFromStream = (items: StreamCandidate[]) => {
+    for (const item of items) {
+      const mapped = streamCandidateToOfficialVideo(item)
+      if (mapped) pushCandidate(mapped)
+    }
+  }
+
+  const expectedTitle = cleanTitle || title
+  let youtubeiCount = 0
+
+  // 1) Busca leve youtubei: "${artist} ${title} official music video"
+  const officialQuery = [artistForQuery, cleanTitle, 'official music video']
+    .filter(Boolean)
+    .join(' ')
+    .trim()
+  if (officialQuery) {
+    const officialBatch = await searchYoutubeWebLight(
+      officialQuery,
+      8,
+      YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+      'video.youtubei',
+    )
+    youtubeiCount += officialBatch.length
+    pushFromStream(officialBatch)
+  }
+
+  let scored = scoreOfficialVideoPool(
+    candidates,
+    expectedTitle,
+    artist,
+    input.expectedDuration,
+    artistParts,
+  )
+
+  // 2) Sem candidato válido → segunda busca rápida "${artist} ${title}"
+  if (scored.length === 0) {
+    const looseQuery = [artistForQuery, cleanTitle].filter(Boolean).join(' ').trim()
+    if (looseQuery && looseQuery.toLowerCase() !== officialQuery.toLowerCase()) {
+      const looseBatch = await searchYoutubeWebLight(
+        looseQuery,
+        8,
+        YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+        'video.youtubei',
+      )
+      youtubeiCount += looseBatch.length
+      pushFromStream(looseBatch)
+      scored = scoreOfficialVideoPool(
+        candidates,
+        expectedTitle,
+        artist,
+        input.expectedDuration,
+        artistParts,
+      )
+    }
+  }
+
+  console.log(
+    `[video.youtubei] totalCandidates=${youtubeiCount} scored=${scored.length} query="${officialQuery || title}"`,
+  )
+
+  // 3) Fallback play-dl / yt-dlp só se youtubei não rendeu score válido
+  if (scored.length === 0) {
+    const searchJobs: Array<{ query: string; limit: number }> = []
+    if (primaryArtist && cleanTitle) {
+      searchJobs.push({
+        query: `${primaryArtist} ${cleanTitle} official mv`,
+        limit: 6,
+      })
+    }
+    if (
+      groupOrLastArtist &&
+      cleanTitle &&
+      groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
+    ) {
+      searchJobs.push({
+        query: `${groupOrLastArtist} ${cleanTitle} mv`,
+        limit: 6,
+      })
+    }
+    if (cleanTitle && primaryArtist) {
+      searchJobs.push({
+        query: `${cleanTitle} ${primaryArtist} official video`,
+        limit: 5,
+      })
+    } else if (cleanTitle) {
+      searchJobs.push({
+        query: `${cleanTitle} official music video`,
+        limit: 5,
+      })
+    }
+
+    const uniqueJobs = [
+      ...new Map(
+        searchJobs.map((job) => [job.query.toLowerCase(), job]),
+      ).values(),
+    ]
+
+    const skipHeavyYtDlp = isYoutubeBotBlocked()
+    if (skipHeavyYtDlp) {
+      console.warn(
+        `[video] anti-bot ativo — pulando yt-dlp (youtubei já tentado) → "${uniqueJobs[0]?.query ?? title}"`,
+      )
+    }
+
+    await Promise.all(
+      uniqueJobs.map(async (job) => {
+        const [playResults, ytDlpResults] = await Promise.all([
+          searchYoutubeVideoCandidates(job.query, job.limit),
+          skipHeavyYtDlp
+            ? Promise.resolve([] as StreamCandidate[])
+            : searchYtDlpCandidates(job.query, 'youtube', job.limit),
+        ])
+        for (const item of playResults) pushCandidate(item)
+        for (const item of ytDlpResults) {
+          const mapped = streamCandidateToOfficialVideo(item)
+          if (mapped) pushCandidate(mapped)
+        }
+      }),
+    )
+
+    scored = scoreOfficialVideoPool(
+      candidates,
+      expectedTitle,
+      artist,
+      input.expectedDuration,
+      artistParts,
+    )
+  }
+
+  const visualCandidates = scored.filter((item) => !item.audioOnly)
+  const audioOnlyFallback = scored.filter((item) => item.audioOnly)
+  const best = pickBestOfficialVideo(
+    scored,
+    input.refresh ? skipVideoId : undefined,
+  )
 
   if (!best) {
     console.warn(
-      `[video] Nenhum videoclipe para "${uniqueJobs[0]?.query ?? title}" (duration=${input.expectedDuration || 'n/a'}, candidates=${candidates.length})`,
+      `[video] Nenhum videoclipe para "${officialQuery || title}" (duration=${input.expectedDuration || 'n/a'}, candidates=${candidates.length}, youtubei=${youtubeiCount})`,
     )
     videoResolveCache.set(cacheKey, null, VIDEO_NEGATIVE_CACHE_TTL_MS)
     return null
@@ -6669,6 +6796,9 @@ app.get('/api/video', async (req, res) => {
     const artist = sanitizeSearchText(req.query.artist)
     const expectedDuration = parseExpectedDuration(req.query.duration)
     const mode = parseMediaResolveMode(req.query.mode ?? 'video')
+    const excludeVideoId = sanitizeSearchText(
+      req.query.excludeVideoId ?? req.query.skipVideoId,
+    )
 
     if (!title) {
       res.status(400).json({ error: 'Informe title (+ artist opcional)' })
@@ -6692,6 +6822,7 @@ app.get('/api/video', async (req, res) => {
       artist,
       expectedDuration,
       refresh,
+      excludeVideoId: excludeVideoId || undefined,
     })
     if (!resolved) {
       res.status(404).json({ error: 'Videoclipe não encontrado' })
