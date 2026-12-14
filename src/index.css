@@ -626,3 +626,24 @@ img[data-broken] {
 .player-rhythm-note {
   animation: player-rhythm-note 3.8s ease-in-out infinite;
 }
+
+/* TrackLoadingRing — barras do equalizador central (área ~12px) */
+@keyframes azuri-track-load-eq {
+  0%,
+  100% {
+    height: 3px;
+    opacity: 0.55;
+  }
+  50% {
+    height: 10px;
+    opacity: 1;
+  }
+}
+
+.azuri-track-load-eq {
+  display: inline-block;
+  height: 3px;
+  transform-origin: bottom center;
+  animation: azuri-track-load-eq 0.75s ease-in-out infinite;
+  will-change: height, opacity;
+}

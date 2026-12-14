@@ -380,6 +380,36 @@ export type ResolvedAudioMatch = {
   alternatives?: string[]
 }
 
+/** Cache em memória — prefetch da fila / resolve recente (troca instantânea). */
+type MemoryResolveEntry = {
+  match: ResolvedAudioMatch
+  at: number
+}
+const resolveMemoryCache = new Map<string, MemoryResolveEntry>()
+
+function writeMemoryCache(
+  track: YoutubeResolveTrack,
+  match: ResolvedAudioMatch,
+) {
+  if (!match?.videoId) return
+  resolveMemoryCache.set(cacheKey(track), {
+    match: { ...match },
+    at: Date.now(),
+  })
+}
+
+function readMemoryCache(
+  track: YoutubeResolveTrack,
+): ResolvedAudioMatch | null {
+  const entry = resolveMemoryCache.get(cacheKey(track))
+  if (!entry?.match?.videoId) return null
+  if (Date.now() - entry.at > AUDIO_CACHE_TTL_MS) {
+    resolveMemoryCache.delete(cacheKey(track))
+    return null
+  }
+  return { ...entry.match }
+}
+
 function buildResolveSearchParams(
   track: YoutubeResolveTrack,
   options?: Pick<
@@ -437,6 +467,7 @@ function buildResolveSearchParams(
 }
 
 function invalidateCache(track: YoutubeResolveTrack) {
+  resolveMemoryCache.delete(cacheKey(track))
   if (typeof localStorage === 'undefined') return
   try {
     localStorage.removeItem(cacheKey(track))
@@ -473,16 +504,23 @@ export async function resolveAudioStream(
   const options = normalizeResolveOptions(signalOrOptions)
   if (options.bypassCache) {
     invalidateCache(track)
+    resolveMemoryCache.delete(cacheKey(track))
   } else if (!options.excludeVideoIds?.length) {
+    const mem = readMemoryCache(track)
+    if (mem?.videoId) return mem
+
     const cached = readCacheEntry(track)
     // Cache legado sem source: revalida no backend (priorização HTTP vs HLS)
     if (cached?.videoId && cached.source) {
-      return {
+      const fromDisk: ResolvedAudioMatch = {
         videoId: cached.videoId,
         title: cached.title,
         duration: cached.duration,
         source: cached.source,
+        mode: 'audio',
       }
+      writeMemoryCache(track, fromDisk)
+      return fromDisk
     }
     if (cached?.videoId && !cached.source) {
       invalidateCache(track)
@@ -565,8 +603,8 @@ async function fetchResolvedMatch(
     // validação HTTP/heurística (que geraria retries e chamadas ao proxy)
     const embedVideoId = data ? extractYoutubeEmbedVideoId(data) : null
     if (data && embedVideoId) {
-      // Estado transitório (cooldown anti-bot no servidor) — nunca vai ao cache local
-      return {
+      // Estado transitório — memória sim (troca rápida); localStorage não
+      const embedMatch: ResolvedAudioMatch = {
         videoId: embedVideoId,
         title: data.title,
         duration: data.duration,
@@ -578,6 +616,8 @@ async function fetchResolvedMatch(
             )
           : [],
       }
+      writeMemoryCache(track, embedMatch)
+      return embedMatch
     }
 
     if (!data?.videoId) return null
@@ -614,24 +654,23 @@ async function fetchResolvedMatch(
       }
     }
 
-    // Prefetch só aquece o cache do backend: o play real ainda passa pelo
-    // /resolve, que garante o HLS com bytes antes de responder.
-    if (!options.prefetch) {
-      writeCache(track, {
-        videoId: data.videoId,
-        title: data.title,
-        duration: data.duration,
-        source: data.source,
-      })
-    }
-
-    return {
+    const audioMatch: ResolvedAudioMatch = {
       videoId: data.videoId,
       title: data.title,
       duration: data.duration,
       source: data.source,
       mode: 'audio',
     }
+    // Prefetch e play: memória sempre; disco também (Next sem rede)
+    writeMemoryCache(track, audioMatch)
+    writeCache(track, {
+      videoId: data.videoId,
+      title: data.title,
+      duration: data.duration,
+      source: data.source,
+    })
+
+    return audioMatch
   } catch (error) {
     if ((error as { name?: string })?.name === 'AbortError') return null
     console.warn('[audio-resolve] Erro ao resolver áudio:', error)

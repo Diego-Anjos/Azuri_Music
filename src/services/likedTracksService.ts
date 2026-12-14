@@ -35,10 +35,30 @@ const syncInFlight = new Map<string, Promise<void>>()
 let likedAuthFailureSilenced = false
 
 /**
- * Cache de schema da sessão: false após o Appwrite rejeitar album/release_date,
- * para as próximas curtidas irem direto sem esses campos (sem 400 repetidos).
+ * Schema liked_tracks: false após o Appwrite rejeitar album/release_date.
+ * Persistido em localStorage para não repetir POST 400 em novas sessões.
  */
-let supportsExtendedMetadata = true
+const LIKED_SCHEMA_EXTENDED_KEY = 'azuri_liked_tracks_schema_extended_v1'
+
+function readSupportsExtendedMetadata(): boolean {
+  try {
+    if (localStorage.getItem(LIKED_SCHEMA_EXTENDED_KEY) === '0') return false
+  } catch {
+    /* ignore */
+  }
+  return true
+}
+
+let supportsExtendedMetadata = readSupportsExtendedMetadata()
+
+function markExtendedMetadataUnsupported(): void {
+  supportsExtendedMetadata = false
+  try {
+    localStorage.setItem(LIKED_SCHEMA_EXTENDED_KEY, '0')
+  } catch {
+    /* ignore */
+  }
+}
 
 function isUnknownExtendedAttributeError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
@@ -261,12 +281,8 @@ async function createLikedTrackRemote(
     await insert(meta)
   } catch (error) {
     if (!isUnknownExtendedAttributeError(error)) throw error
-    supportsExtendedMetadata = false
+    markExtendedMetadataUnsupported()
     await insert(core)
-    console.info(
-      '[Azuri] liked_tracks sem album/release_date no schema — próximas curtidas da sessão irão sem esses campos',
-      error instanceof Error ? error.message : error,
-    )
   }
 }
 

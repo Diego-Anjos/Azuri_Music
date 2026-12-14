@@ -20,6 +20,7 @@ import {
   type YoutubeEmbedMetadataDetail,
   getYoutubeEmbedProgress,
 } from '../services/youtubeEmbedPlayer'
+import { STREAM_API_URL } from '../lib/apiConfig'
 import {
   buildExternalLyricsSearchUrl,
   buildLyricsTrackKey,
@@ -43,6 +44,14 @@ import {
   type LyricsSearchCandidate,
 } from '../services/lyricsService'
 import { usePlayerStore } from '../store/usePlayerStore'
+
+function backendHostLabel(): string {
+  try {
+    return new URL(STREAM_API_URL).host || STREAM_API_URL
+  } catch {
+    return STREAM_API_URL
+  }
+}
 
 type AiSyncUiStatus = 'idle' | 'listening' | 'done' | 'error' | 'mismatch'
 
@@ -893,8 +902,8 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
 
     async function load() {
       try {
-        // Cascata sem AbortSignal do effect — search + /api/lyrics têm de correr
-        // mesmo se o React remountar ou a duration do player oscilar.
+        // Busca paralela (LRCLIB exact + search + /api/lyrics) sem AbortSignal
+        // do effect — completa mesmo com remount / duration flicker.
         let result = await fetchLyrics({
           trackId: targetTrackId,
           trackName: targetTrackName,
@@ -1768,7 +1777,8 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
             role="status"
             className="mt-2 text-[11px] text-amber-200/80"
           >
-            Backend offline (porta 3001) — inicie o servidor para usar a IA.
+            Backend offline ({backendHostLabel()}) — verifique VITE_STREAM_API_URL
+            / VITE_API_URL e se o servidor está no ar para usar a IA.
           </p>
         )}
 

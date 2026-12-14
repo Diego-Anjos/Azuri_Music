@@ -12,7 +12,8 @@ import {
   setYoutubeEmbedVolume,
   stopYoutubeEmbed,
 } from '../services/youtubeEmbedPlayer'
-import { usePlayerStore } from '../store/usePlayerStore'
+import { prefetchTrackLyrics } from '../services/lyricsService'
+import { completeTrackLoad, usePlayerStore } from '../store/usePlayerStore'
 
 /** state === PLAYING: destaque da letra acompanha a voz. */
 const PLAYING_POLL_MS = 100
@@ -50,8 +51,23 @@ export function useYoutubeEmbedPlayback({
       onStateChange: (ytState) => {
         if (!isEmbedCurrent()) return
         const storePlaying = usePlayerStore.getState().isPlaying
-        if (ytState === YT_STATE.PLAYING && !storePlaying) {
-          usePlayerStore.setState({ isPlaying: true })
+        if (ytState === YT_STATE.PLAYING) {
+          completeTrackLoad()
+          if (!storePlaying) {
+            usePlayerStore.setState({ isPlaying: true })
+          }
+          const track = usePlayerStore.getState().currentTrack
+          if (track) {
+            prefetchTrackLyrics({
+              trackId: track.id,
+              trackName: track.name,
+              artistName:
+                track.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
+                '',
+              albumName: track.album?.name,
+              durationMs: track.duration_ms,
+            })
+          }
         } else if (ytState === YT_STATE.PAUSED && storePlaying) {
           // Pause vindo do próprio YouTube (ex.: autoplay bloqueado) → botão reflete
           usePlayerStore.setState({ isPlaying: false })

@@ -73,6 +73,80 @@ function rememberFailedEmbedVideo(trackId: string, videoId: string): string[] {
   return [...youtubeEmbedFailed.videoIds]
 }
 
+/** Timer do creep 15%→~42% durante /api/stream/resolve. */
+let resolveLoadTimer: number | null = null
+
+function clearResolveLoadTimer() {
+  if (resolveLoadTimer != null) {
+    window.clearTimeout(resolveLoadTimer)
+    resolveLoadTimer = null
+  }
+}
+
+/** Inicia o anel: 15% e creep suave até ~42% enquanto resolve. */
+export function beginTrackLoad() {
+  clearResolveLoadTimer()
+  usePlayerStore.setState({
+    isTrackLoading: true,
+    trackLoadProgress: 15,
+  })
+  const started = performance.now()
+  const tick = () => {
+    const state = usePlayerStore.getState()
+    if (!state.isTrackLoading || state.trackLoadProgress >= 45) {
+      resolveLoadTimer = null
+      return
+    }
+    const elapsed = performance.now() - started
+    const t = Math.min(1, elapsed / 7500)
+    const eased = 15 + (42 - 15) * (1 - (1 - t) * (1 - t))
+    if (eased > state.trackLoadProgress) {
+      usePlayerStore.setState({ trackLoadProgress: eased })
+    }
+    resolveLoadTimer = window.setTimeout(tick, 90)
+  }
+  resolveLoadTimer = window.setTimeout(tick, 90)
+}
+
+/** Resolve concluído → garante ≥45% (fase de buffering). */
+export function markTrackLoadResolved() {
+  clearResolveLoadTimer()
+  const state = usePlayerStore.getState()
+  if (!state.isTrackLoading) return
+  usePlayerStore.setState({
+    trackLoadProgress: Math.max(state.trackLoadProgress, 45),
+  })
+}
+
+/** Só sobe o progresso enquanto isTrackLoading (buffering 45→90). */
+export function bumpTrackLoadProgress(percent: number) {
+  const state = usePlayerStore.getState()
+  if (!state.isTrackLoading) return
+  const next = Math.max(0, Math.min(100, percent))
+  if (next <= state.trackLoadProgress + 0.05) return
+  usePlayerStore.setState({ trackLoadProgress: next })
+}
+
+/** Evento playing / YT PLAYING → 100% e encerra o loading. */
+export function completeTrackLoad() {
+  clearResolveLoadTimer()
+  const state = usePlayerStore.getState()
+  if (!state.isTrackLoading && state.trackLoadProgress < 100) return
+  usePlayerStore.setState({
+    isTrackLoading: false,
+    trackLoadProgress: 100,
+  })
+}
+
+/** Pause no meio do load ou falha → esconde o anel. */
+export function cancelTrackLoad() {
+  clearResolveLoadTimer()
+  usePlayerStore.setState({
+    isTrackLoading: false,
+    trackLoadProgress: 0,
+  })
+}
+
 /**
  * Servidor sob anti-bot do YouTube: toca o videoId pelo player YouTube IFrame
  * (ReactPlayer oculto no MusicPlayer) em vez do <audio> + /api/stream.
@@ -87,6 +161,8 @@ function applyYoutubeEmbedPlayback(
     match.duration && match.duration > 0
       ? match.duration
       : (options.durationFallback ?? 0)
+  if (!usePlayerStore.getState().isTrackLoading) beginTrackLoad()
+  markTrackLoadResolved()
   usePlayerStore.setState({
     localAudioUrl: null,
     youtubeVideoId: match.videoId,
@@ -303,6 +379,10 @@ interface PlayerState {
   streamScForceTranscodeAttempted: boolean
   /** Fonte do último resolve bem-sucedido (youtube | soundcloud). */
   lastStreamSource: 'youtube' | 'soundcloud' | null
+  /** 0–100: progresso visual do carregamento da faixa (TrackLoadingRing). */
+  trackLoadProgress: number
+  /** true enquanto resolve/buffering até o 1º 'playing'. */
+  isTrackLoading: boolean
   playTrack: (
     track: PlayerTrack,
     newQueue?: PlayerTrack[],
@@ -426,6 +506,7 @@ let consecutiveAutoSkipFails = 0
 let streamFailureInFlight = false
 
 function pauseUnavailableKeepTrack(_track?: PlayerTrack) {
+  cancelTrackLoad()
   usePlayerStore.setState({
     localAudioUrl: null,
     youtubeVideoId: null,
@@ -455,6 +536,7 @@ async function startPlayback(
     if (!isPlayRequestCurrent(requestId)) return
 
     consecutiveAutoSkipFails = 0
+    markTrackLoadResolved()
     usePlayerStore.setState({
       localAudioUrl: url,
       youtubeVideoId: null,
@@ -473,6 +555,7 @@ async function startPlayback(
   // youtube-embed: videoId direto ao YT.Player — sem recovery nem proxy /api/stream
   if (resolved?.mode === 'youtube-embed') {
     consecutiveAutoSkipFails = 0
+    markTrackLoadResolved()
     applyYoutubeEmbedPlayback(resolved, {
       autoplay,
       durationFallback: track.duration_ms ? track.duration_ms / 1000 : 0,
@@ -510,6 +593,7 @@ async function startPlayback(
   if (!isPlayRequestCurrent(requestId)) return
 
   consecutiveAutoSkipFails = 0
+  markTrackLoadResolved()
   usePlayerStore.setState({
     localAudioUrl: proxyUrl,
     youtubeVideoId: null,
@@ -547,6 +631,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   streamRecoveryAttempted: false,
   streamScForceTranscodeAttempted: false,
   lastStreamSource: null,
+  trackLoadProgress: 0,
+  isTrackLoading: false,
   setEqActive: (active) => set({ isEqActive: active }),
   handleStreamLoadFailure: async (options) => {
     // Falha de uma play request já substituída (troca de faixa) não é falha da fonte
@@ -605,6 +691,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
               forceTranscode: true,
             })
             resetNativeAudioElement()
+            if (!get().isTrackLoading) beginTrackLoad()
+            markTrackLoadResolved()
             set({
               localAudioUrl: proxyUrl,
               youtubeVideoId: null,
@@ -667,6 +755,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
               bypassCache: true,
             })
             resetNativeAudioElement()
+            if (!get().isTrackLoading) beginTrackLoad()
+            markTrackLoadResolved()
             set({
               localAudioUrl: proxyUrl,
               youtubeVideoId: null,
@@ -1094,6 +1184,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     }
 
     set(nextState)
+    // 15% ao iniciar a seleção; creep até ~45% durante /api/stream/resolve
+    beginTrackLoad()
 
     // Stream primeiro — histórico/Appwrite nunca bloqueiam audio.play()
     if (!isPlayRequestCurrent(requestId)) return
@@ -1150,6 +1242,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       lastStreamSource: null,
     })
 
+    beginTrackLoad()
     if (!isPlayRequestCurrent(requestId)) return
     await startPlayback(track, requestId, { autoplay: false })
 
@@ -1228,6 +1321,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     unlockEngineOnPlayGesture()
     const prev = get()
     const nextPlaying = !prev.isPlaying
+    // Pause no meio do carregamento → reinicia/esconde o anel
+    if (!nextPlaying && prev.isTrackLoading) {
+      cancelTrackLoad()
+    }
     set({ isPlaying: nextPlaying })
     // playVideo ainda dentro do gesto (o efeito do hook só roda após o render)
     if (
@@ -1261,6 +1358,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
+    cancelTrackLoad()
     set({
       currentTrack: null,
       youtubeVideoId: null,
@@ -1502,18 +1600,24 @@ function peekUpcomingTrack(state: PlayerState): PlayerTrack | null {
   return null
 }
 
-/** Uma pré-carga por play request (evita repetir a cada evento `playing`). */
+/** Uma pré-carga por play request (evita repetir a cada tick de progresso). */
 let prefetchedForRequestId = -1
+
+/** Segundos estáveis de reprodução antes do prefetch da próxima da fila. */
+export const UPCOMING_PREFETCH_AFTER_SEC = 5
 
 /**
  * Pré-carrega o resolve da próxima faixa da fila com &prefetch=1.
- * Chamar só quando a faixa atual já está reproduzindo (evento `playing`).
+ * Não interrompe o stream atual; grava no cache em memória do resolve.
+ * Chamar após ~5s de reprodução estável (não no 1º frame de `playing`).
  */
 export function prefetchUpcomingTrack(): void {
   const state = usePlayerStore.getState()
   const requestId = state.playRequestId
   if (prefetchedForRequestId === requestId) return
-  if (!state.localAudioUrl) return
+  if (!state.isPlaying || !state.currentTrack) return
+  // Precisa de fonte ativa (proxy ou youtube-embed)
+  if (!state.localAudioUrl && !state.youtubeVideoId) return
 
   const upcoming = peekUpcomingTrack(state)
   if (!upcoming || upcoming.id === state.currentTrack?.id) return

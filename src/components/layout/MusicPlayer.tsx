@@ -32,8 +32,10 @@ import {
   usePlayerAudio,
 } from '../../contexts/PlayerContext'
 import { useExternalPiP } from '../../hooks/useExternalPiP'
+import { useTrackLoadProgress } from '../../hooks/useTrackLoadProgress'
 import { useYoutubeEmbedPlayback } from '../../hooks/useYoutubeEmbedPlayback'
 import { seekYoutubeEmbed } from '../../services/youtubeEmbedPlayer'
+import { TrackLoadingRing } from '../TrackLoadingRing'
 import { YoutubeEmbedHost } from './YoutubeEmbedHost'
 import { formatHandle } from '../../utils/userIdentity'
 import {
@@ -69,9 +71,12 @@ import {
   subscribeLibraryUpdates,
   toggleLikedTrack,
 } from '../../services/libraryStorage'
+import { prefetchTrackLyrics } from '../../services/lyricsService'
 import {
   clampVolume,
+  completeTrackLoad,
   prefetchUpcomingTrack,
+  UPCOMING_PREFETCH_AFTER_SEC,
   usePlayerStore,
 } from '../../store/usePlayerStore'
 import { showToast } from '../AzuriToast'
@@ -1263,6 +1268,50 @@ function MusicPlayerInner({
     muted: isMuted,
     onEnded: handleNextTrack,
   })
+  useTrackLoadProgress()
+
+  // Prefetch da próxima da fila após 5s de reprodução estável (sem matar o stream)
+  useEffect(() => {
+    if (!isPlaying || !currentTrack) return
+    if (!localAudioUrl && !youtubeVideoId) return
+
+    let cancelled = false
+    let fired = false
+    const tick = () => {
+      if (cancelled || fired) return
+      const state = usePlayerStore.getState()
+      if (
+        state.playRequestId !== playRequestId ||
+        !state.isPlaying ||
+        state.currentTrack?.id !== currentTrack.id
+      ) {
+        return
+      }
+      const elapsed =
+        state.duration > 0
+          ? state.progress * state.duration
+          : audioRef.current && Number.isFinite(audioRef.current.currentTime)
+            ? audioRef.current.currentTime
+            : 0
+      if (elapsed < UPCOMING_PREFETCH_AFTER_SEC) return
+      fired = true
+      prefetchUpcomingTrack()
+    }
+
+    const intervalId = window.setInterval(tick, 500)
+    tick()
+    return () => {
+      cancelled = true
+      window.clearInterval(intervalId)
+    }
+  }, [
+    isPlaying,
+    currentTrack?.id,
+    playRequestId,
+    localAudioUrl,
+    youtubeVideoId,
+    audioRef,
+  ])
 
   useEffect(() => {
     if (seekRequest == null) return
@@ -1392,6 +1441,8 @@ function MusicPlayerInner({
             }
           }
           isLoadingTrackRef.current = false
+          // Restore F5 / pausado: encerra o anel sem esperar 'playing'
+          completeTrackLoad()
           return
         }
 
@@ -1834,6 +1885,7 @@ function MusicPlayerInner({
         onPlaying={() => {
           if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
           isLoadingTrackRef.current = false
+          completeTrackLoad()
           unlockEngineForPlayback()
           if (audioRef.current) prepareAudioOutput(audioRef.current)
           if (!usePlayerStore.getState().isPlaying) {
@@ -1841,8 +1893,19 @@ function MusicPlayerInner({
               usePlayerStore.setState({ isPlaying: true })
             })
           }
-          // Faixa atual já tocando → só agora pré-carrega a próxima (&prefetch=1)
-          prefetchUpcomingTrack()
+          // Prefetch silencioso da letra (próxima da fila: após 5s estáveis)
+          const playing = usePlayerStore.getState().currentTrack
+          if (playing) {
+            prefetchTrackLyrics({
+              trackId: playing.id,
+              trackName: playing.name,
+              artistName:
+                playing.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
+                '',
+              albumName: playing.album?.name,
+              durationMs: playing.duration_ms,
+            })
+          }
         }}
         onPause={() => {
           if (!usingLocalAudio || (isVideoMode && currentVideoId)) return
@@ -2045,27 +2108,32 @@ function MusicPlayerInner({
             />
           </button>
 
-          <button
-            type="button"
-            onClick={handleTogglePlay}
-            aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
-            disabled={!canPlay}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
-          >
-            {isPlaying ? (
-              <Pause
-                className="size-4"
-                strokeWidth={ICON_STROKE}
-                fill="currentColor"
-              />
-            ) : (
-              <Play
-                className="size-4 translate-x-px"
-                strokeWidth={ICON_STROKE}
-                fill="currentColor"
-              />
-            )}
-          </button>
+          <div className="relative shrink-0">
+            <div className="pointer-events-none absolute bottom-[calc(100%+14px)] left-1/2 z-50 -translate-x-1/2">
+              <TrackLoadingRing variant="floating" />
+            </div>
+            <button
+              type="button"
+              onClick={handleTogglePlay}
+              aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
+              disabled={!canPlay}
+              className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+            >
+              {isPlaying ? (
+                <Pause
+                  className="size-4"
+                  strokeWidth={ICON_STROKE}
+                  fill="currentColor"
+                />
+              ) : (
+                <Play
+                  className="size-4 translate-x-px"
+                  strokeWidth={ICON_STROKE}
+                  fill="currentColor"
+                />
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2203,7 +2271,7 @@ function MusicPlayerInner({
           </button>
         </div>
 
-        <div className="flex max-w-xl flex-[1.4] flex-col items-center gap-1.5">
+        <div className="flex max-w-xl flex-[1.4] flex-col items-center gap-1.5 overflow-visible">
           <div className="mt-1.5 flex items-center justify-center gap-4 pt-0.5">
             <button
               type="button"
@@ -2274,8 +2342,8 @@ function MusicPlayerInner({
             </button>
           </div>
 
-          <div className="flex w-full items-center gap-2.5">
-            <span className="w-9 shrink-0 text-right text-[10px] tabular-nums text-[#94A3B8]">
+          <div className="flex w-full items-center gap-2.5 self-center overflow-visible">
+            <span className="w-9 shrink-0 self-center text-right text-[10px] tabular-nums text-[#94A3B8]">
               {formatTime(elapsedSeconds)}
             </span>
             <div className="group relative z-40 h-5 flex-1 overflow-visible sm:h-6">
@@ -2443,11 +2511,11 @@ function MusicPlayerInner({
                   ))}
               </div>
             </div>
-            <span className="w-9 shrink-0 text-[10px] tabular-nums text-[#94A3B8]">
+            <span className="w-9 shrink-0 self-center text-[10px] tabular-nums text-[#94A3B8]">
               {formatTime(duration)}
             </span>
 
-            <div className="relative ml-3 flex items-center">
+            <div className="relative ml-3 flex items-center self-center overflow-visible">
               <button
                 type="button"
                 onClick={() => {
@@ -2511,6 +2579,8 @@ function MusicPlayerInner({
                 </div>
               )}
             </div>
+
+            <TrackLoadingRing variant="inline" />
           </div>
 
         </div>

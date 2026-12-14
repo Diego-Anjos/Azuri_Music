@@ -104,8 +104,32 @@ const inFlightRequests = new Map<string, Promise<LyricsResult | null>>()
 /** Deduplicação AI-Sync: remount Clipe↔Letra não dispara POST duplicado. */
 const inFlightAiSync = new Map<string, Promise<GeminiSyncOutcome>>()
 
+/** Cache em memória (TTL 7 dias) — evita rede ao reabrir Letras / remount. */
+const LYRICS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const lyricsMemoryCache = new Map<
+  string,
+  { result: LyricsResult; expiresAt: number }
+>()
+
 /** Timeout interno do POST /api/lyrics/ai-sync (não herda AbortSignal do React). */
 const AI_SYNC_TIMEOUT_MS = 60_000
+
+function readMemoryLyrics(trackId: string): LyricsResult | null {
+  const entry = lyricsMemoryCache.get(trackId)
+  if (!entry) return null
+  if (Date.now() > entry.expiresAt) {
+    lyricsMemoryCache.delete(trackId)
+    return null
+  }
+  return entry.result
+}
+
+function writeMemoryLyrics(trackId: string, result: LyricsResult): void {
+  lyricsMemoryCache.set(trackId, {
+    result,
+    expiresAt: Date.now() + LYRICS_CACHE_TTL_MS,
+  })
+}
 
 function buildInFlightKey(
   trackId: string,
@@ -1212,6 +1236,14 @@ function readLyricsCache(trackId: string): CachedLyricsPayload | null {
     const parsed = JSON.parse(raw) as CachedLyricsPayload
     if (!parsed || typeof parsed !== 'object') return null
     if (!parsed.syncedLyrics && !parsed.plainLyrics) return null
+    const cachedAt =
+      typeof parsed.cachedAt === 'number' && Number.isFinite(parsed.cachedAt)
+        ? parsed.cachedAt
+        : 0
+    if (!cachedAt || Date.now() - cachedAt > LYRICS_CACHE_TTL_MS) {
+      localStorage.removeItem(lyricsCacheKey(trackId))
+      return null
+    }
     return parsed
   } catch {
     return null
@@ -1337,8 +1369,9 @@ export function ensureSuggestedOffsetApplied(
   return suggestedOffset
 }
 
-/** Limpa cache de letras (v7 + legado) para rebuscar/recalcular. */
+/** Limpa cache de letras (memória + v7 + legado) para rebuscar/recalcular. */
 export function clearLyricsCache(trackId: string, trackKey?: string) {
+  lyricsMemoryCache.delete(trackId)
   try {
     localStorage.removeItem(lyricsCacheKey(trackId))
     clearLegacyLyricsCache(trackId)
@@ -1462,17 +1495,8 @@ function persistAndConvert(
   }
 
   const source = data.source || 'backend'
-  // Não cachear LRC proporcional da Etapa 1 como se fosse sync definitivo
-  if (!data.isEstimated && !data.needsGeminiSync) {
-    writeLyricsCache(trackId, {
-      syncedLyrics: data.syncedLyrics,
-      plainLyrics: data.plainLyrics,
-      source,
-    })
-  }
-
   // plainLyrics → generateSmartSync automático (Genius / ovh / lrclib plain)
-  return payloadToResult(
+  const result = payloadToResult(
     {
       syncedLyrics: data.syncedLyrics,
       plainLyrics: data.plainLyrics,
@@ -1484,6 +1508,19 @@ function persistAndConvert(
     },
     durationSec,
   )
+  if (!result) return null
+
+  // Memória sempre; localStorage só para sync definitivo (não proporcional)
+  writeMemoryLyrics(trackId, result)
+  if (!data.isEstimated && !data.needsGeminiSync) {
+    writeLyricsCache(trackId, {
+      syncedLyrics: data.syncedLyrics,
+      plainLyrics: data.plainLyrics,
+      source,
+    })
+  }
+
+  return result
 }
 
 const LRCLIB_HEADERS = {
@@ -1581,11 +1618,38 @@ async function fetchWithStepTimeout(
   }
 }
 
-async function fetchFromLrclibProvider(
+function acceptLrclibHit(
+  hit: LrclibHit | null,
+  cleanTitle: string,
+  cleanArtist: string,
+  durationSec: number | undefined,
+  label: string,
+): BackendLyricsPayload | null {
+  if (!hit) return null
+  const hitTitle = hit.trackName || hit.name || ''
+  const hitArtist = hit.artistName || ''
+  const score = scoreClientLrclibHit(hit, cleanTitle, cleanArtist, durationSec)
+  if (score < 0) {
+    lyricsDebug(label, 'reject-gate', {
+      hitTitle,
+      hitArtist,
+      duration: hit.duration,
+    })
+    return null
+  }
+  const payload = lrclibHitToPayload(hit, durationSec)
+  if (payload) lyricsDebug(label, 'hit', { score })
+  return payload
+}
+
+/**
+ * LRCLIB get exato — artista principal (antes da vírgula/feat).
+ * Com duration quando disponível; senão get sem duration.
+ */
+async function fetchLrclibExact(
   title: string,
   artist: string,
   durationSec: number | undefined,
-  _signal?: AbortSignal,
 ): Promise<BackendLyricsPayload | null> {
   const cleanTitle =
     cleanTrackTitle(title) ||
@@ -1596,131 +1660,84 @@ async function fetchFromLrclibProvider(
       .trim()
   const cleanArtist = primaryArtistName(artist) || artist.trim()
 
-  if (!cleanTitle) {
-    lyricsDebug('lrclib', 'skip-empty-title')
+  if (!cleanTitle || !cleanArtist) {
+    lyricsDebug('lrclib.exact', 'skip-empty')
     return null
   }
 
-  const acceptLrclibHit = (
-    hit: LrclibHit | null,
-    label: string,
-  ): BackendLyricsPayload | null => {
-    if (!hit) return null
-    const hitTitle = hit.trackName || hit.name || ''
-    const hitArtist = hit.artistName || ''
-    const score = scoreClientLrclibHit(
-      hit,
-      cleanTitle,
-      cleanArtist,
-      durationSec,
-    )
-    if (score < 0) {
-      lyricsDebug(label, 'reject-gate', {
-        hitTitle,
-        hitArtist,
-        duration: hit.duration,
-      })
-      return null
-    }
-    const payload = lrclibHitToPayload(hit, durationSec)
-    if (payload) lyricsDebug(label, 'hit', { score })
-    return payload
-  }
-
-  // Sem artista limpo → não busca (nunca titleOnly)
-  if (!cleanArtist) {
-    lyricsDebug('lrclib', 'skip-empty-artist')
-    return null
-  }
-
-  let got404 = false
-
-  // —— 1) GET com duration (metadado estável; 404 é esperado se clipe ≠ áudio) ——
-  if (durationSec != null && durationSec > 0) {
-    try {
-      const params = new URLSearchParams({
-        track_name: cleanTitle,
-        artist_name: cleanArtist,
-        duration: String(Math.round(durationSec)),
-      })
-      const url = `https://lrclib.net/api/get?${params.toString()}`
-      lyricsDebug('lrclib.get+duration', 'start', {
-        cleanTitle,
-        cleanArtist,
-        duration: Math.round(durationSec),
-      })
-      const res = await fetchWithStepTimeout(
-        url,
-        { headers: LRCLIB_HEADERS },
-        LRCLIB_TIMEOUT_MS,
-      )
-      lyricsDebug(
-        'lrclib.get+duration',
-        res.status === 404 ? '404' : String(res.status),
-      )
-      if (res.status === 404) {
-        got404 = true
-      } else if (res.ok) {
-        const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get+duration')
-        const payload = acceptLrclibHit(hit, 'lrclib.get+duration')
-        if (payload) return payload
-      } else {
-        lyricsWarn('lrclib.get+duration', `HTTP ${res.status}`)
-      }
-    } catch (err) {
-      lyricsWarn('lrclib.get+duration', err)
-      // Continua — NÃO return
-    }
-  }
-
-  // —— 2) GET sem duration ——
-  try {
+  const tryGet = async (withDuration: boolean) => {
     const params = new URLSearchParams({
       track_name: cleanTitle,
       artist_name: cleanArtist,
     })
+    const label =
+      withDuration && durationSec != null && durationSec > 0
+        ? 'lrclib.get+duration'
+        : 'lrclib.get'
+    if (withDuration && durationSec != null && durationSec > 0) {
+      params.set('duration', String(Math.round(durationSec)))
+    } else if (withDuration) {
+      return null
+    }
     const url = `https://lrclib.net/api/get?${params.toString()}`
-    lyricsDebug('lrclib.get', 'start', { cleanTitle, cleanArtist })
+    lyricsDebug(label, 'start', {
+      cleanTitle,
+      cleanArtist,
+      duration:
+        withDuration && durationSec != null
+          ? Math.round(durationSec)
+          : undefined,
+    })
     const res = await fetchWithStepTimeout(
       url,
       { headers: LRCLIB_HEADERS },
       LRCLIB_TIMEOUT_MS,
     )
-    lyricsDebug('lrclib.get', res.status === 404 ? '404' : String(res.status))
-    if (res.status === 404) {
-      got404 = true
-    } else if (res.ok) {
-      const hit = await readJsonIfOk<LrclibHit>(res, 'lrclib.get')
-      const payload = acceptLrclibHit(hit, 'lrclib.get')
-      if (payload) return payload
-    } else {
-      lyricsWarn('lrclib.get', `HTTP ${res.status}`)
+    lyricsDebug(label, res.status === 404 ? '404' : String(res.status))
+    if (!res.ok) {
+      if (res.status !== 404) lyricsWarn(label, `HTTP ${res.status}`)
+      return null
     }
+    const hit = await readJsonIfOk<LrclibHit>(res, label)
+    return acceptLrclibHit(hit, cleanTitle, cleanArtist, durationSec, label)
+  }
+
+  try {
+    if (durationSec != null && durationSec > 0) {
+      const withDur = await tryGet(true)
+      if (withDur) return withDur
+    }
+    return await tryGet(false)
   } catch (err) {
-    lyricsWarn('lrclib.get', err)
-    // Continua obrigatoriamente para search
+    lyricsWarn('lrclib.exact', err)
+    return null
+  }
+}
+
+/** LRCLIB search aberta (`q=artista título`) — melhor match por confiança/duração. */
+async function fetchLrclibOpenSearch(
+  title: string,
+  artist: string,
+  durationSec: number | undefined,
+): Promise<BackendLyricsPayload | null> {
+  const cleanTitle =
+    cleanTrackTitle(title) ||
+    title
+      .replace(/\/\/+/g, ' ')
+      .replace(/[\/|｜]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  const cleanArtist = primaryArtistName(artist) || artist.trim()
+
+  if (!cleanTitle || !cleanArtist) {
+    lyricsDebug('lrclib.search', 'skip-empty')
+    return null
   }
 
-  // —— 3) Fallback pós-404: search "<título> <artista>" pela duração mais próxima (±10s) ——
-  const fallbackQuery = `${cleanTitle} ${cleanArtist}`.trim()
-  if (got404) {
-    const payload = await searchLrclibByClosestDuration(
-      fallbackQuery,
-      cleanTitle,
-      cleanArtist,
-      durationSec,
-    )
-    if (payload) return payload
-  }
-
-  // —— 4) SEARCH q= sempre com artista (nunca titleOnly / homônimos) ——
   const queries = [
     `${cleanArtist} ${cleanTitle}`.trim(),
-    fallbackQuery,
-  ].filter(
-    (q, index, list) =>
-      q && list.indexOf(q) === index && !(got404 && q === fallbackQuery),
-  )
+    `${cleanTitle} ${cleanArtist}`.trim(),
+  ].filter((q, index, list) => q && list.indexOf(q) === index)
 
   for (const q of queries) {
     try {
@@ -1737,7 +1754,6 @@ async function fetchFromLrclibProvider(
         continue
       }
 
-      // LRCLIB: aceitar JSON mesmo se content-type vier incompleto
       let results: LrclibHit[] | null = null
       const ct = res.headers.get('content-type') || ''
       try {
@@ -1775,18 +1791,38 @@ async function fetchFromLrclibProvider(
       lyricsDebug('lrclib.search', 'no-match', {
         q,
         count: results.length,
-        sample: results.slice(0, 3).map((h) => ({
-          title: h.trackName || h.name,
-          artist: h.artistName,
-        })),
       })
     } catch (err) {
       lyricsWarn('lrclib.search', err)
-      // Tenta próxima query / depois backend
     }
   }
 
-  lyricsDebug('lrclib', 'miss')
+  // Fallback por duração mais próxima (±10s) na 1ª query
+  const fallbackQ = queries[0]
+  if (fallbackQ) {
+    const closest = await searchLrclibByClosestDuration(
+      fallbackQ,
+      cleanTitle,
+      cleanArtist,
+      durationSec,
+    )
+    if (closest) return closest
+  }
+
+  lyricsDebug('lrclib.search', 'miss')
+  return null
+}
+
+/** Escolhe o 1º payload válido com timestamps; senão o 1º com letra. */
+function pickFirstValidLyricsPayload(
+  payloads: Array<BackendLyricsPayload | null | undefined>,
+): BackendLyricsPayload | null {
+  for (const payload of payloads) {
+    if (payload?.syncedLyrics?.trim()) return payload
+  }
+  for (const payload of payloads) {
+    if (payload?.plainLyrics?.trim()) return payload
+  }
   return null
 }
 
@@ -2001,6 +2037,7 @@ export async function fetchLyrics(input: {
 
   if (forceRefresh) {
     clearLyricsSession(trackKey)
+    lyricsMemoryCache.delete(input.trackId)
     try {
       localStorage.removeItem(lyricsCacheKey(input.trackId))
       localStorage.removeItem(`azuri_lyrics_${trackKey}`)
@@ -2014,18 +2051,26 @@ export async function fetchLyrics(input: {
     const session = peekLyricsSession(trackKey)
     if (session === 'not_found') return null
     if (session) return session
+
+    const memoryHit = readMemoryLyrics(input.trackId)
+    if (memoryHit) {
+      writeLyricsSession(trackKey, memoryHit)
+      return memoryHit
+    }
   }
 
-  // 1) Cache local (custom LRC → custom plain → azuri_lyrics_v7_*)
+  // 1) Cache local (custom LRC → custom plain → azuri_lyrics_v7_* TTL 7d)
   // Custom do utilizador sempre respeitado; cache de rede só sem forceRefresh.
   const customLrc = getCustomLrc(input.trackId)
   if (customLrc) {
+    writeMemoryLyrics(input.trackId, customLrc)
     writeLyricsSession(trackKey, customLrc)
     return customLrc
   }
 
   const custom = getCustomLyrics(input.trackId, durationSec)
   if (custom) {
+    writeMemoryLyrics(input.trackId, custom)
     writeLyricsSession(trackKey, custom)
     return custom
   }
@@ -2035,6 +2080,7 @@ export async function fetchLyrics(input: {
     if (cached) {
       const fromCache = payloadToResult(cached, durationSec)
       if (fromCache) {
+        writeMemoryLyrics(input.trackId, fromCache)
         writeLyricsSession(trackKey, fromCache)
         return fromCache
       }
@@ -2068,6 +2114,7 @@ export async function fetchLyrics(input: {
             durationSec,
           )
           if (fromLegacy) {
+            writeMemoryLyrics(input.trackId, fromLegacy)
             writeLyricsSession(trackKey, fromLegacy)
             return fromLegacy
           }
@@ -2103,7 +2150,7 @@ export async function fetchLyrics(input: {
   }
 
   const flight = (async (): Promise<LyricsResult | null> => {
-    lyricsDebug('cascade', 'start', {
+    lyricsDebug('parallel', 'start', {
       originalTitle,
       cleanTitle,
       cleanArtist,
@@ -2111,23 +2158,37 @@ export async function fetchLyrics(input: {
       apiBase: API_BASE,
     })
 
-    // 2a) LRCLIB: get+duration → get → search?q= (cada etapa isolada; 404 ≠ abort)
-    let lrclib: BackendLyricsPayload | null = null
-    try {
-      lrclib = await fetchFromLrclibProvider(
+    // LRCLIB exact + LRCLIB search + /api/lyrics em paralelo (STREAM_API_URL)
+    const settled = await Promise.allSettled([
+      fetchLrclibExact(cleanTitle, cleanArtist, stableDurationSec),
+      fetchLrclibOpenSearch(cleanTitle, cleanArtist, stableDurationSec),
+      fetchFromGeniusProvider(
+        originalTitle,
         cleanTitle,
         cleanArtist,
         stableDurationSec,
-      )
-    } catch (err) {
-      lyricsWarn('lrclib cascade', err)
-      lrclib = null
-    }
+      ),
+    ])
 
-    if (lrclib) {
+    const payloads = settled.map((entry, index) => {
+      const label =
+        index === 0
+          ? 'lrclib.exact'
+          : index === 1
+            ? 'lrclib.search'
+            : 'backend.lyrics'
+      if (entry.status === 'rejected') {
+        lyricsWarn(label, entry.reason)
+        return null
+      }
+      return entry.value
+    })
+
+    const winner = pickFirstValidLyricsPayload(payloads)
+    if (winner) {
       const result = persistAndConvert(
         input.trackId,
-        lrclib,
+        winner,
         stableDurationSec,
       )
       if (result) {
@@ -2136,57 +2197,26 @@ export async function fetchLyrics(input: {
           localStorage.setItem(
             `azuri_lyrics_${trackKey}`,
             JSON.stringify({
-              syncedLyrics: lrclib.syncedLyrics,
-              plainLyrics: lrclib.plainLyrics,
-              source: lrclib.source || 'lrclib',
+              syncedLyrics: winner.syncedLyrics,
+              plainLyrics: winner.plainLyrics,
+              source: winner.source || 'backend',
               cachedAt: Date.now(),
             } satisfies CachedLyricsPayload),
           )
         } catch (err) {
           lyricsWarn('cache.write', err)
         }
-        lyricsDebug('cascade', 'done-lrclib', { source: result.source })
-        return result
-      }
-    }
-
-    // 2b) OBRIGATÓRIO: backend /api/lyrics (Genius + Gemini) após miss do LRCLIB
-    let genius: BackendLyricsPayload | null = null
-    try {
-      genius = await fetchFromGeniusProvider(
-        originalTitle,
-        cleanTitle,
-        cleanArtist,
-        stableDurationSec,
-      )
-    } catch (err) {
-      if (!isAbortError(err)) {
-        lyricsWarn('backend.genius cascade', err)
-      } else {
-        lyricsDebug('backend.genius cascade', 'aborted')
-      }
-      genius = null
-    }
-
-    if (genius) {
-      const result = persistAndConvert(
-        input.trackId,
-        genius,
-        stableDurationSec,
-      )
-      if (result) {
-        writeLyricsSession(trackKey, result)
-        lyricsDebug('cascade', 'done-genius', {
+        lyricsDebug('parallel', 'done', {
           source: result.source,
           synced: result.synced,
-          isEstimated: result.isEstimated,
+          hasTimestamps: Boolean(winner.syncedLyrics?.trim()),
         })
         return result
       }
     }
 
-    // 3) Negativo só em memória — nunca persistir not_found no localStorage
-    lyricsDebug('cascade', 'not-found')
+    // Negativo só em memória — nunca persistir not_found no localStorage
+    lyricsDebug('parallel', 'not-found')
     writeLyricsSession(trackKey, 'not_found')
     try {
       localStorage.removeItem(`azuri_lyrics_${trackKey}`)
@@ -2200,6 +2230,38 @@ export async function fetchLyrics(input: {
 
   inFlightRequests.set(flightKey, flight)
   return flight
+}
+
+/**
+ * Prefetch silencioso ao iniciar a faixa (evento playing).
+ * Preenche sessão/cache antes do utilizador abrir o microfone.
+ */
+export function prefetchTrackLyrics(input: {
+  trackId: string
+  trackName: string
+  artistName: string
+  albumName?: string
+  durationMs?: number
+}): void {
+  const trackKey = buildLyricsTrackKey(
+    input.trackId,
+    input.trackName,
+    input.artistName,
+  )
+  const session = peekLyricsSession(trackKey)
+  if (session && session !== 'not_found') return
+  if (readMemoryLyrics(input.trackId)) return
+
+  void fetchLyrics({
+    trackId: input.trackId,
+    trackName: input.trackName,
+    artistName: input.artistName,
+    albumName: input.albumName,
+    durationMs: input.durationMs,
+    trackKey,
+  }).catch((err) => {
+    lyricsWarn('prefetch', err)
+  })
 }
 
 /** Busca manual de candidatos (LRCLIB + Genius). */

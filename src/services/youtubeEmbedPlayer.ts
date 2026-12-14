@@ -35,6 +35,7 @@ interface YTPlayer {
   seekTo: (seconds: number, allowSeekAhead: boolean) => void
   getCurrentTime: () => number
   getDuration: () => number
+  getVideoLoadedFraction?: () => number
   getVideoData?: () => { video_id?: string }
 }
 
@@ -310,5 +311,17 @@ export function getYoutubeEmbedProgress(): {
     }
   } catch {
     return { currentTime: 0, duration: 0, loadedVideoId: null }
+  }
+}
+
+/** Fração 0–1 já bufferizada no YT.Player (getVideoLoadedFraction). */
+export function getYoutubeEmbedLoadedFraction(): number {
+  if (!player || !playerReady || !currentVideoId || pending) return 0
+  try {
+    const fraction = player.getVideoLoadedFraction?.()
+    if (typeof fraction !== 'number' || !Number.isFinite(fraction)) return 0
+    return Math.min(1, Math.max(0, fraction))
+  } catch {
+    return 0
   }
 }
