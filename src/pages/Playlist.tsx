@@ -3,7 +3,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { showToast } from '../components/AzuriToast'
 import { CoverImage } from '../components/CoverImage'
-import { PlaylistCover } from '../components/PlaylistCover'
+import { PlaylistCoverEditable } from '../components/PlaylistCoverEditable'
+import { useAuth } from '../contexts/AuthContext'
 import {
   addTrackToPlaylist,
   getLikedTracks,
@@ -14,6 +15,7 @@ import {
   type LibraryTrack,
 } from '../services/libraryStorage'
 import { recordListeningPlay } from '../services/listeningHistory'
+import { uploadPlaylistCover } from '../services/playlistsService'
 import {
   getPlaylistDetails,
   searchTracksByQuery,
@@ -27,13 +29,22 @@ import {
 } from '../store/usePlayerStore'
 import { formatHandle } from '../utils/userIdentity'
 
+function localPlaylistSubtitle(
+  local: NonNullable<ReturnType<typeof getPlaylistById>>,
+): string {
+  const description = local.description?.trim()
+  if (description) return description
+  const handle = formatHandle(getUserProfile(), 'Você')
+  return `Playlist • ${handle}`
+}
+
 function toSpotifyPlaylistDetails(
   local: NonNullable<ReturnType<typeof getPlaylistById>>,
 ): SpotifyPlaylistDetails {
   return {
     id: local.id,
     name: local.name,
-    description: 'Playlist local Azuri Music',
+    description: localPlaylistSubtitle(local),
     imageUrl: local.coverUrl,
     ownerName: formatHandle(getUserProfile(), 'Você'),
     tracks: {
@@ -161,12 +172,14 @@ function searchLocalTracks(query: string): SearchHit[] {
 
 export function Playlist() {
   const { id } = useParams<{ id: string }>()
+  const { isAuthenticated } = useAuth()
   const playTrack = usePlayerStore((state) => state.playTrack)
 
   const [playlist, setPlaylist] = useState<SpotifyPlaylistDetails | null>(null)
   const [isLocal, setIsLocal] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [coverUploading, setCoverUploading] = useState(false)
 
   const [findQuery, setFindQuery] = useState('')
   const [findResults, setFindResults] = useState<SearchHit[]>([])
@@ -345,6 +358,36 @@ export function Playlist() {
     })
   }
 
+  async function handleCoverSelected(file: File) {
+    if (!id || !isLocal) return
+    if (!isAuthenticated) {
+      showToast({
+        title: 'Faça login para alterar a capa',
+        variant: 'error',
+      })
+      return
+    }
+
+    setCoverUploading(true)
+    try {
+      const url = await uploadPlaylistCover(id, file)
+      setPlaylist((prev) => (prev ? { ...prev, imageUrl: url } : prev))
+      showToast({
+        title: 'Capa atualizada',
+        subtitle: playlist?.name,
+        variant: 'success',
+      })
+    } catch (err) {
+      showToast({
+        title:
+          err instanceof Error ? err.message : 'Não foi possível enviar a capa',
+        variant: 'error',
+      })
+    } finally {
+      setCoverUploading(false)
+    }
+  }
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-gradient-to-b from-[#1E293B] to-[#0B0F19] pb-[calc(10rem+env(safe-area-inset-bottom))] md:pb-28">
       {isLoading && <PlaylistSkeleton />}
@@ -356,12 +399,28 @@ export function Playlist() {
       {!isLoading && !error && playlist && (
         <>
           <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center sm:flex-row sm:items-end sm:pt-8 sm:text-left md:px-8">
-            {playlist.imageUrl ? (
-              <PlaylistCover
-                coverUrl={playlist.imageUrl}
+            {isLocal ? (
+              <PlaylistCoverEditable
+                coverUrl={playlist.imageUrl || ''}
                 alt={playlist.name}
-                className="size-48 shrink-0 rounded-md shadow-2xl shadow-black/50 sm:size-56"
+                wrapperClassName="size-48 shrink-0 rounded-md shadow-2xl shadow-black/50 sm:size-56"
+                className="rounded-md"
+                uploading={coverUploading}
+                onFileSelected={(file) => {
+                  void handleCoverSelected(file)
+                }}
+                onValidationError={(message) => {
+                  showToast({ title: message, variant: 'error' })
+                }}
               />
+            ) : playlist.imageUrl ? (
+              <div className="size-48 shrink-0 overflow-hidden rounded-md shadow-2xl shadow-black/50 sm:size-56">
+                <CoverImage
+                  src={playlist.imageUrl}
+                  alt={playlist.name}
+                  className="h-full w-full object-cover"
+                />
+              </div>
             ) : (
               <div className="size-48 shrink-0 rounded-md bg-[#111827] sm:size-56" />
             )}

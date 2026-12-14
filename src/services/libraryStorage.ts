@@ -352,6 +352,32 @@ export function renamePlaylist(
   return { ...nextPlaylist, tracks: [...nextPlaylist.tracks] }
 }
 
+/**
+ * Atualiza só o cache local da capa (sem persist remoto).
+ * Usado após upload no Storage / sync Appwrite.
+ */
+export function setPlaylistCoverLocal(
+  playlistId: string,
+  coverUrl: string,
+  userId?: string | null,
+): UserPlaylist | null {
+  const trimmed = coverUrl.trim()
+  if (!trimmed) return null
+
+  const playlists = readUserPlaylists(userId)
+  const index = playlists.findIndex((playlist) => playlist.id === playlistId)
+  if (index < 0) return null
+
+  const nextPlaylist: UserPlaylist = {
+    ...playlists[index],
+    coverUrl: trimmed,
+  }
+  const next = [...playlists]
+  next[index] = nextPlaylist
+  writePlaylists(next, userId)
+  return { ...nextPlaylist, tracks: [...nextPlaylist.tracks] }
+}
+
 export function deletePlaylist(playlistId: string): boolean {
   const playlists = readUserPlaylists()
   const next = playlists.filter((playlist) => playlist.id !== playlistId)

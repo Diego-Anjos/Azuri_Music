@@ -4,12 +4,16 @@
  */
 import {
   APPWRITE_DATABASE_ID,
+  APPWRITE_MEDIA_BUCKET_ID,
   ID,
   PLAYLISTS_TABLE_ID,
   PLAYLIST_TRACKS_TABLE_ID,
+  Permission,
   Query,
+  Role,
   isValidAppwriteTableId,
   ownerPermissions,
+  storage,
   tablesDB,
   type PlaylistRow,
   type PlaylistTrackRow,
@@ -18,14 +22,25 @@ import {
   DEFAULT_PLAYLIST_COVER_URL,
   LIBRARY_STORAGE_KEY,
   PLAYLISTS_KEY_PREFIX,
+  getPlaylistById,
   getPlaylists,
   replacePlaylists,
   resolvePlaylistUserId,
+  setPlaylistCoverLocal,
   type LibraryTrack,
   type UserPlaylist,
 } from './libraryStorage'
 import { resolveListeningUserId } from './listeningHistory'
 import { getUserProfile } from './userProfileService'
+
+export const PLAYLIST_COVER_MAX_BYTES = 5 * 1024 * 1024
+export const PLAYLIST_COVER_ACCEPT = 'image/png,image/jpeg,image/webp'
+const PLAYLIST_COVER_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+])
 
 export const PLAYLISTS_REMOTE_LIMIT = 100
 
@@ -388,6 +403,188 @@ async function updatePlaylistCoverRemote(
     },
     permissions: ownerPermissions(userId),
   })
+}
+
+function mediaBucketId(): string {
+  return APPWRITE_MEDIA_BUCKET_ID || '6b09a94a0025a34cf773'
+}
+
+function mediaFilePermissions(userId: string): string[] {
+  return [
+    Permission.read(Role.any()),
+    Permission.update(Role.user(userId)),
+    Permission.delete(Role.user(userId)),
+  ]
+}
+
+function fileExtension(file: File, fallback = 'jpg'): string {
+  const fromName = file.name.includes('.')
+    ? file.name.slice(file.name.lastIndexOf('.') + 1).toLowerCase()
+    : ''
+  if (fromName && /^[a-z0-9]{1,8}$/i.test(fromName)) return fromName
+  const fromMime = file.type.split('/')[1]?.toLowerCase() ?? ''
+  if (fromMime === 'jpeg') return 'jpg'
+  if (fromMime && /^[a-z0-9]+$/.test(fromMime)) return fromMime
+  return fallback
+}
+
+/** Extrai fileId de uma URL getFileView do bucket de mídia do projeto. */
+export function extractPlaylistCoverFileId(
+  coverUrl: string | null | undefined,
+): string | null {
+  const trimmed = coverUrl?.trim() ?? ''
+  if (!trimmed || trimmed.startsWith('data:')) return null
+
+  const bucket = mediaBucketId()
+  const bucketInUrl = trimmed.includes(`/buckets/${bucket}/`)
+  if (!bucketInUrl) return null
+
+  const match = trimmed.match(/\/files\/([^/?#]+)/i)
+  const fileId = match?.[1]?.trim() ?? ''
+  return fileId || null
+}
+
+async function safeDeleteMediaFile(fileId: string | null | undefined) {
+  const id = fileId?.trim()
+  if (!id) return
+  try {
+    await storage.deleteFile({
+      bucketId: mediaBucketId(),
+      fileId: id,
+    })
+  } catch (error) {
+    console.warn('[Azuri] Falha ao apagar capa antiga da playlist:', id, error)
+  }
+}
+
+export function validatePlaylistCoverFile(file: File): string | null {
+  const mime = (file.type || '').toLowerCase()
+  const okMime =
+    !mime ||
+    PLAYLIST_COVER_MIME.has(mime) ||
+    mime === 'image/jpg'
+  if (!okMime) {
+    return 'Formato inválido. Use PNG, JPEG ou WebP.'
+  }
+  if (file.size > PLAYLIST_COVER_MAX_BYTES) {
+    return 'A capa deve ter no máximo 5 MB.'
+  }
+  if (file.size <= 0) {
+    return 'Arquivo de imagem inválido.'
+  }
+  return null
+}
+
+async function uploadCoverFileToBucket(
+  file: File,
+  userId: string,
+): Promise<{ url: string; fileId: string }> {
+  const ext = fileExtension(file, 'jpg')
+  const named = new File(
+    [file],
+    `playlist-cover-${userId}-${Date.now()}.${ext}`,
+    { type: file.type || 'image/jpeg' },
+  )
+
+  const uploaded = await storage.createFile({
+    bucketId: mediaBucketId(),
+    fileId: ID.unique(),
+    file: named,
+    permissions: mediaFilePermissions(userId),
+  })
+
+  const url = storage
+    .getFileView({
+      bucketId: mediaBucketId(),
+      fileId: uploaded.$id,
+    })
+    .toString()
+
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('Não foi possível gerar o link da capa enviada.')
+  }
+
+  return { url, fileId: uploaded.$id }
+}
+
+async function findPlaylistRowById(
+  userId: string,
+  playlistId: string,
+): Promise<PlaylistRow | null> {
+  try {
+    const row = (await tablesDB.getRow({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: PLAYLISTS_TABLE_ID,
+      rowId: playlistId,
+    })) as unknown as PlaylistRow
+    if (row?.user_id && row.user_id !== userId) return null
+    return row
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Envia capa personalizada ao Storage (mesmo bucket de avatares/lançamentos),
+ * atualiza `cover_url` em `playlists` e remove a capa anterior do bucket.
+ */
+export async function uploadPlaylistCover(
+  playlistId: string,
+  file: File,
+): Promise<string> {
+  const userId = resolveListeningUserId()
+  if (!userId) {
+    throw new Error('Faça login para enviar uma capa personalizada.')
+  }
+  if (!canUseRemotePlaylists()) {
+    throw new Error('Sync de playlists indisponível no momento.')
+  }
+
+  const validationError = validatePlaylistCoverFile(file)
+  if (validationError) throw new Error(validationError)
+
+  const local = getPlaylistById(playlistId)
+  if (!local) throw new Error('Playlist não encontrada.')
+
+  const previousCoverUrl = local.coverUrl
+  const previousFileId = extractPlaylistCoverFileId(previousCoverUrl)
+
+  // Garante linha remota (create otimista pode ainda estar em voo).
+  let remoteId = playlistId
+  const existing = await findPlaylistRowById(userId, playlistId)
+  if (!existing) {
+    remoteId = await createPlaylistRemote(userId, local)
+    if (remoteId !== playlistId) {
+      const current = getPlaylists(userId)
+      replacePlaylists(
+        current.map((item) =>
+          item.id === playlistId ? { ...item, id: remoteId } : item,
+        ),
+        userId,
+      )
+    }
+  }
+
+  const uploaded = await uploadCoverFileToBucket(file, userId)
+
+  setPlaylistCoverLocal(remoteId, uploaded.url, userId)
+
+  try {
+    await updatePlaylistCoverRemote(userId, remoteId, uploaded.url)
+  } catch (error) {
+    // Rollback local se o update remoto falhar após o upload.
+    if (previousCoverUrl) {
+      setPlaylistCoverLocal(remoteId, previousCoverUrl, userId)
+    }
+    await safeDeleteMediaFile(uploaded.fileId)
+    throw error
+  }
+
+  if (previousFileId && previousFileId !== uploaded.fileId) {
+    await safeDeleteMediaFile(previousFileId)
+  }
+
+  return uploaded.url
 }
 
 async function deletePlaylistTracksRemote(
