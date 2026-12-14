@@ -64,8 +64,14 @@ export type RecentPlayItem =
 export type UserPlaylist = {
   id: string
   name: string
+  description?: string
   coverUrl: string
   tracks: LibraryTrack[]
+}
+
+/** ID compatível com Appwrite custom rowId (max 36 chars). */
+function newPlaylistId(): string {
+  return `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 }
 
 /** Resolve o dono das playlists (user.$id); visitante → `guest`. */
@@ -262,6 +268,29 @@ export function getPlaylistById(playlistId: string): UserPlaylist | null {
 
 export type CreatePlaylistOptions = {
   coverUrl?: string
+  description?: string
+}
+
+/** Substitui a lista local (ex.: sync Appwrite) e notifica a UI. */
+export function replacePlaylists(
+  playlists: UserPlaylist[],
+  userId?: string | null,
+): void {
+  const normalized = playlists
+    .filter(isValidPlaylist)
+    .filter(
+      (playlist) =>
+        !LEGACY_MOCK_PLAYLIST_IDS.has(playlist.id) &&
+        playlist.name !== 'Mix Neon' &&
+        playlist.name !== 'Focus Flow',
+    )
+    .map((playlist) => ({
+      ...playlist,
+      description: playlist.description?.trim() || undefined,
+      coverUrl: playlist.coverUrl || DEFAULT_PLAYLIST_COVER_URL,
+      tracks: playlist.tracks.map((track) => normalizeTrack(track)),
+    }))
+  writePlaylists(normalized, userId)
 }
 
 export function createPlaylist(
@@ -276,15 +305,22 @@ export function createPlaylist(
   const playlists = readUserPlaylists()
   const coverUrl =
     options?.coverUrl?.trim() || DEFAULT_PLAYLIST_COVER_URL
+  const description = options?.description?.trim() || undefined
 
   const playlist: UserPlaylist = {
-    id: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    id: newPlaylistId(),
     name: trimmed,
+    description,
     coverUrl,
     tracks: [],
   }
 
   writePlaylists([playlist, ...playlists])
+
+  void import('./playlistsService')
+    .then((mod) => mod.persistPlaylistCreate(playlist))
+    .catch(() => undefined)
+
   return { ...playlist, tracks: [] }
 }
 
@@ -306,6 +342,13 @@ export function renamePlaylist(
   const next = [...playlists]
   next[index] = nextPlaylist
   writePlaylists(next)
+
+  void import('./playlistsService')
+    .then((mod) =>
+      mod.persistPlaylistUpdate(playlistId, { name: trimmed }),
+    )
+    .catch(() => undefined)
+
   return { ...nextPlaylist, tracks: [...nextPlaylist.tracks] }
 }
 
@@ -314,6 +357,11 @@ export function deletePlaylist(playlistId: string): boolean {
   const next = playlists.filter((playlist) => playlist.id !== playlistId)
   if (next.length === playlists.length) return false
   writePlaylists(next)
+
+  void import('./playlistsService')
+    .then((mod) => mod.persistPlaylistDelete(playlistId))
+    .catch(() => undefined)
+
   return true
 }
 
@@ -332,17 +380,34 @@ export function addTrackToPlaylist(
   }
 
   const coverFromTrack = normalized.album?.images?.[0]?.url
+  const shouldUpdateCover =
+    playlist.tracks.length === 0 && Boolean(coverFromTrack)
+  const nextCoverUrl = shouldUpdateCover
+    ? (coverFromTrack as string)
+    : playlist.coverUrl
+
   const nextPlaylist: UserPlaylist = {
     ...playlist,
-    coverUrl: playlist.tracks.length === 0 && coverFromTrack
-      ? coverFromTrack
-      : playlist.coverUrl,
+    coverUrl: nextCoverUrl,
     tracks: [...playlist.tracks, normalized],
   }
 
   const next = [...playlists]
   next[index] = nextPlaylist
   writePlaylists(next)
+
+  const position = nextPlaylist.tracks.length - 1
+  void import('./playlistsService')
+    .then((mod) =>
+      mod.persistPlaylistTrackAdd(
+        playlistId,
+        normalized,
+        position,
+        shouldUpdateCover ? nextCoverUrl : undefined,
+      ),
+    )
+    .catch(() => undefined)
+
   return true
 }
 
@@ -365,6 +430,11 @@ export function removeTrackFromPlaylist(
   const next = [...playlists]
   next[index] = nextPlaylist
   writePlaylists(next)
+
+  void import('./playlistsService')
+    .then((mod) => mod.persistPlaylistTrackRemove(playlistId, trackId))
+    .catch(() => undefined)
+
   return true
 }
 

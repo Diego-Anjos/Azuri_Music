@@ -33,6 +33,7 @@ import {
 import { resolveBannerUrlForNewProfile } from '../services/profileService'
 import { syncFollowedArtistsFromRemote } from '../services/followedArtistsService'
 import { syncLikedTracksFromRemote } from '../services/likedTracksService'
+import { syncPlaylistsFromRemote } from '../services/playlistsService'
 import {
   LISTENING_HISTORY_KEY_PREFIX,
   syncListeningHistoryFromRemote,
@@ -445,6 +446,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         quietSync(syncListeningHistoryFromRemote(current.$id))
         quietSync(syncLikedTracksFromRemote(current.$id))
         quietSync(syncFollowedArtistsFromRemote(current.$id))
+        quietSync(syncPlaylistsFromRemote(current.$id))
         quietSync(loadUserSettings(current.$id))
         restoreLastPlayedForUser(current.$id)
         return
@@ -462,6 +464,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       quietSync(syncListeningHistoryFromRemote(current.$id))
       quietSync(syncLikedTracksFromRemote(current.$id))
       quietSync(syncFollowedArtistsFromRemote(current.$id))
+      quietSync(syncPlaylistsFromRemote(current.$id))
       quietSync(loadUserSettings(current.$id))
       restoreLastPlayedForUser(current.$id)
     } catch {
@@ -559,6 +562,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         quietSync(syncListeningHistoryFromRemote(current.$id))
         quietSync(syncLikedTracksFromRemote(current.$id))
         quietSync(syncFollowedArtistsFromRemote(current.$id))
+        quietSync(syncPlaylistsFromRemote(current.$id))
         quietSync(loadUserSettings(current.$id))
         restoreLastPlayedForUser(current.$id)
         setAuthModalOpen(false)
@@ -802,6 +806,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         quietSync(syncListeningHistoryFromRemote(created.$id))
         quietSync(syncLikedTracksFromRemote(created.$id))
         quietSync(syncFollowedArtistsFromRemote(created.$id))
+        quietSync(syncPlaylistsFromRemote(created.$id))
         quietSync(loadUserSettings(created.$id))
         setAuthModalOpen(false)
         navigateAuth('/home', { replace: true })

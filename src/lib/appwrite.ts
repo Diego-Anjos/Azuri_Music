@@ -221,6 +221,53 @@ export const PULSE_READINGS_TABLE_ID = envTableId(
 
 export const APPWRITE_PULSE_READINGS_TABLE_ID = PULSE_READINGS_TABLE_ID
 
+/**
+ * Tabela playlists (azuri_db) — playlists do usuário (isolamento por user_id).
+ * Override: VITE_APPWRITE_PLAYLISTS_TABLE_ID
+ * Fallback: custom ID `playlists` (nome da tabela no Console).
+ */
+export const PLAYLISTS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_PLAYLISTS_TABLE_ID,
+  'playlists',
+)
+
+export const APPWRITE_PLAYLISTS_TABLE_ID = PLAYLISTS_TABLE_ID
+
+/**
+ * Tabela playlist_tracks (azuri_db) — faixas de cada playlist.
+ * Override: VITE_APPWRITE_PLAYLIST_TRACKS_TABLE_ID
+ * Fallback: custom ID `playlist_tracks`.
+ */
+export const PLAYLIST_TRACKS_TABLE_ID = envTableId(
+  import.meta.env.VITE_APPWRITE_PLAYLIST_TRACKS_TABLE_ID,
+  'playlist_tracks',
+)
+
+export const APPWRITE_PLAYLIST_TRACKS_TABLE_ID = PLAYLIST_TRACKS_TABLE_ID
+
+export type PlaylistRow = {
+  $id: string
+  user_id: string
+  name?: string | null
+  description?: string | null
+  cover_url?: string | null
+  $createdAt?: string
+  $updatedAt?: string
+}
+
+export type PlaylistTrackRow = {
+  $id: string
+  playlist_id: string
+  user_id: string
+  track_id: string
+  title?: string | null
+  artist?: string | null
+  album?: string | null
+  cover_url?: string | null
+  duration?: number | null
+  position?: number | null
+}
+
 export type UserSettingsRow = {
   $id: string
   userId: string

@@ -94,7 +94,7 @@ Principais rotas:
 - **Function** `functions/enforce-min-age`: bloqueia cadastros com idade inferior a 13 anos.
 - **Privacidade**: cada linha recebe permissões de leitura, escrita e exclusão só para o dono (`ownerPermissions`). Apenas lançamentos **públicos** ganham `read("any")`, e a identidade exibida publicamente é sempre o **@nick**.
 
-> As **playlists** do usuário são persistidas localmente (`localStorage`, isoladas pelo ID do usuário) em `src/services/libraryStorage.ts`.
+> As **playlists** do usuário sincronizam com as tabelas Appwrite `playlists` + `playlist_tracks` (isolamento por `user_id`), com cache local em `libraryStorage.ts` / `playlistsService.ts`.
 
 ---
 

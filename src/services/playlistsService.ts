@@ -1,0 +1,720 @@
+/**
+ * Sync de playlists com Appwrite (tabelas playlists + playlist_tracks).
+ * Isolamento por user_id; UI continua otimista via libraryStorage.
+ */
+import {
+  APPWRITE_DATABASE_ID,
+  ID,
+  PLAYLISTS_TABLE_ID,
+  PLAYLIST_TRACKS_TABLE_ID,
+  Query,
+  isValidAppwriteTableId,
+  ownerPermissions,
+  tablesDB,
+  type PlaylistRow,
+  type PlaylistTrackRow,
+} from '../lib/appwrite'
+import {
+  DEFAULT_PLAYLIST_COVER_URL,
+  LIBRARY_STORAGE_KEY,
+  PLAYLISTS_KEY_PREFIX,
+  getPlaylists,
+  replacePlaylists,
+  resolvePlaylistUserId,
+  type LibraryTrack,
+  type UserPlaylist,
+} from './libraryStorage'
+import { resolveListeningUserId } from './listeningHistory'
+import { getUserProfile } from './userProfileService'
+
+export const PLAYLISTS_REMOTE_LIMIT = 100
+
+const REMOTE_LIMITS = {
+  name: 200,
+  description: 1000,
+  cover_url: 4000,
+  title: 200,
+  artist: 200,
+  album: 200,
+  track_cover_url: 500,
+} as const
+
+const syncInFlight = new Map<string, Promise<void>>()
+const inFlightSyncByUserId = new Map<string, Promise<UserPlaylist[]>>()
+
+let playlistsAuthFailureSilenced = false
+let playlistsInvalidTableIdWarned = false
+
+function canUseRemotePlaylists(): boolean {
+  if (
+    isValidAppwriteTableId(PLAYLISTS_TABLE_ID) &&
+    isValidAppwriteTableId(PLAYLIST_TRACKS_TABLE_ID)
+  ) {
+    return true
+  }
+  if (!playlistsInvalidTableIdWarned) {
+    playlistsInvalidTableIdWarned = true
+    console.warn(
+      '[Azuri] PLAYLISTS / PLAYLIST_TRACKS table ID inválido — sync remoto desativado',
+    )
+  }
+  return false
+}
+
+function isUnauthorizedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const err = error as {
+    code?: number | string
+    status?: number | string
+    type?: string
+    message?: string
+  }
+  const code = Number(err.code ?? err.status)
+  if (code === 401) return true
+  const type = String(err.type ?? '').toLowerCase()
+  if (type.includes('unauthorized') || type.includes('general_unauthorized')) {
+    return true
+  }
+  const message = String(err.message ?? '')
+  return /401|unauthorized|not authorized|missing scopes|invalid session/i.test(
+    message,
+  )
+}
+
+function clampField(value: string | undefined | null, max: number): string {
+  const trimmed = value?.trim() ?? ''
+  if (trimmed.length <= max) return trimmed
+  return trimmed.slice(0, max)
+}
+
+function isAuthenticatedUser(userId?: string | null): boolean {
+  const id = userId?.trim() || resolveListeningUserId()
+  if (!id) return false
+  try {
+    const profile = getUserProfile()
+    return Boolean(profile.isAuthenticated && profile.userId.trim() === id)
+  } catch {
+    return false
+  }
+}
+
+function trackCoverUrl(track: LibraryTrack): string {
+  return track.album?.images?.[0]?.url?.trim() ?? ''
+}
+
+function trackArtistLabel(track: LibraryTrack): string {
+  return (
+    track.artists?.map((a) => a.name).filter(Boolean).join(', ') || 'Artista'
+  )
+}
+
+function trackAlbumLabel(track: LibraryTrack): string {
+  return track.album?.name?.trim() || ''
+}
+
+function rowToTrack(row: PlaylistTrackRow): LibraryTrack | null {
+  const trackId = row.track_id?.trim()
+  if (!trackId) return null
+
+  const coverUrl = row.cover_url?.trim() || ''
+  const title = row.title?.trim() || 'Faixa'
+  const artist = row.artist?.trim() || 'Artista'
+  const albumName = row.album?.trim() || undefined
+  const duration =
+    typeof row.duration === 'number' && Number.isFinite(row.duration)
+      ? Math.max(0, Math.round(row.duration))
+      : undefined
+
+  const hasAlbumMeta = Boolean(albumName || coverUrl)
+
+  return {
+    id: trackId,
+    name: title,
+    artists: [{ name: artist }],
+    album: hasAlbumMeta
+      ? {
+          name: albumName,
+          images: coverUrl ? [{ url: coverUrl }] : null,
+        }
+      : null,
+    duration_ms: duration,
+  }
+}
+
+function playlistFromRows(
+  playlist: PlaylistRow,
+  trackRows: PlaylistTrackRow[],
+): UserPlaylist {
+  const sorted = [...trackRows].sort(
+    (a, b) => (a.position ?? 0) - (b.position ?? 0),
+  )
+  const tracks = sorted
+    .map(rowToTrack)
+    .filter((item): item is LibraryTrack => item != null)
+
+  const coverUrl =
+    playlist.cover_url?.trim() ||
+    tracks[0]?.album?.images?.[0]?.url ||
+    DEFAULT_PLAYLIST_COVER_URL
+
+  return {
+    id: playlist.$id,
+    name: playlist.name?.trim() || 'Playlist',
+    description: playlist.description?.trim() || undefined,
+    coverUrl,
+    tracks,
+  }
+}
+
+async function fetchAllPlaylistRows(userId: string): Promise<PlaylistRow[]> {
+  const all: PlaylistRow[] = []
+  let cursor: string | undefined
+  const pageSize = PLAYLISTS_REMOTE_LIMIT
+  const maxRows = 500
+
+  while (all.length < maxRows) {
+    const queries = [
+      Query.equal('user_id', userId),
+      Query.orderDesc('$createdAt'),
+      Query.limit(pageSize),
+    ]
+    if (cursor) queries.push(Query.cursorAfter(cursor))
+
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: PLAYLISTS_TABLE_ID,
+      queries,
+    })
+
+    const rows = result.rows as unknown as PlaylistRow[]
+    if (rows.length === 0) break
+    all.push(...rows)
+    if (rows.length < pageSize) break
+
+    const lastId = rows[rows.length - 1]?.$id
+    if (!lastId || lastId === cursor) break
+    cursor = lastId
+  }
+
+  return all
+}
+
+async function fetchTracksForPlaylistIds(
+  userId: string,
+  playlistIds: string[],
+): Promise<PlaylistTrackRow[]> {
+  if (playlistIds.length === 0) return []
+
+  const all: PlaylistTrackRow[] = []
+  const chunkSize = 40
+  const pageSize = PLAYLISTS_REMOTE_LIMIT
+  const maxRows = 5000
+
+  for (let i = 0; i < playlistIds.length; i += chunkSize) {
+    const chunk = playlistIds.slice(i, i + chunkSize)
+    let cursor: string | undefined
+
+    while (all.length < maxRows) {
+      const queries = [
+        Query.equal('user_id', userId),
+        Query.equal('playlist_id', chunk),
+        Query.orderAsc('position'),
+        Query.limit(pageSize),
+      ]
+      if (cursor) queries.push(Query.cursorAfter(cursor))
+
+      const result = await tablesDB.listRows({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: PLAYLIST_TRACKS_TABLE_ID,
+        queries,
+      })
+
+      const rows = result.rows as unknown as PlaylistTrackRow[]
+      if (rows.length === 0) break
+      all.push(...rows)
+      if (rows.length < pageSize) break
+
+      const lastId = rows[rows.length - 1]?.$id
+      if (!lastId || lastId === cursor) break
+      cursor = lastId
+    }
+  }
+
+  return all
+}
+
+async function findPlaylistTrackRow(
+  userId: string,
+  playlistId: string,
+  trackId: string,
+): Promise<PlaylistTrackRow | null> {
+  const result = await tablesDB.listRows({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: PLAYLIST_TRACKS_TABLE_ID,
+    queries: [
+      Query.equal('user_id', userId),
+      Query.equal('playlist_id', playlistId),
+      Query.equal('track_id', trackId),
+      Query.limit(1),
+    ],
+  })
+  const row = result.rows[0] as unknown as PlaylistTrackRow | undefined
+  return row ?? null
+}
+
+function isMigratablePlaylist(value: unknown): value is UserPlaylist {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Partial<UserPlaylist>
+  return (
+    typeof item.id === 'string' &&
+    typeof item.name === 'string' &&
+    Array.isArray(item.tracks)
+  )
+}
+
+function readLocalPlaylistsForMigration(userId: string): UserPlaylist[] {
+  const scoped = getPlaylists(userId)
+  if (scoped.length > 0) return scoped
+
+  // Chave legada global (pré-isolamento por usuário).
+  try {
+    const raw = localStorage.getItem(LIBRARY_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown
+      if (Array.isArray(parsed)) {
+        const legacy = parsed.filter(isMigratablePlaylist).map((playlist) => ({
+          id: playlist.id,
+          name: playlist.name,
+          description: playlist.description,
+          coverUrl: playlist.coverUrl || DEFAULT_PLAYLIST_COVER_URL,
+          tracks: Array.isArray(playlist.tracks) ? playlist.tracks : [],
+        }))
+        if (legacy.length > 0) return legacy
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // Playlists criadas como visitante — só se a conta ainda não tem nada.
+  return getPlaylists('guest')
+}
+
+function clearLegacyPlaylistCache(userId: string) {
+  try {
+    localStorage.removeItem(LIBRARY_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+  try {
+    localStorage.removeItem(`${PLAYLISTS_KEY_PREFIX}guest`)
+  } catch {
+    // ignore
+  }
+  // Mantém só o espelho atualizado do user (replacePlaylists já reescreveu).
+  void userId
+}
+
+async function createPlaylistRemote(
+  userId: string,
+  playlist: UserPlaylist,
+): Promise<string> {
+  const permissions = ownerPermissions(userId)
+  const rowId =
+    playlist.id && !playlist.id.startsWith('local-')
+      ? playlist.id.slice(0, 36)
+      : ID.unique()
+
+  const created = await tablesDB.createRow({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: PLAYLISTS_TABLE_ID,
+    rowId,
+    data: {
+      user_id: userId,
+      name: clampField(playlist.name, REMOTE_LIMITS.name),
+      description: clampField(playlist.description, REMOTE_LIMITS.description),
+      cover_url: clampField(playlist.coverUrl, REMOTE_LIMITS.cover_url),
+    },
+    permissions,
+  })
+
+  return created.$id
+}
+
+async function createPlaylistTrackRemote(
+  userId: string,
+  playlistId: string,
+  track: LibraryTrack,
+  position: number,
+): Promise<void> {
+  const existing = await findPlaylistTrackRow(userId, playlistId, track.id)
+  if (existing) return
+
+  const permissions = ownerPermissions(userId)
+  await tablesDB.createRow({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: PLAYLIST_TRACKS_TABLE_ID,
+    rowId: ID.unique(),
+    data: {
+      playlist_id: playlistId,
+      user_id: userId,
+      track_id: track.id,
+      title: clampField(track.name, REMOTE_LIMITS.title),
+      artist: clampField(trackArtistLabel(track), REMOTE_LIMITS.artist),
+      album: clampField(trackAlbumLabel(track), REMOTE_LIMITS.album),
+      cover_url: clampField(trackCoverUrl(track), REMOTE_LIMITS.track_cover_url),
+      duration:
+        typeof track.duration_ms === 'number' &&
+        Number.isFinite(track.duration_ms)
+          ? Math.max(0, Math.round(track.duration_ms))
+          : 0,
+      position,
+    },
+    permissions,
+  })
+}
+
+async function updatePlaylistCoverRemote(
+  userId: string,
+  playlistId: string,
+  coverUrl: string,
+): Promise<void> {
+  await tablesDB.updateRow({
+    databaseId: APPWRITE_DATABASE_ID,
+    tableId: PLAYLISTS_TABLE_ID,
+    rowId: playlistId,
+    data: {
+      cover_url: clampField(coverUrl, REMOTE_LIMITS.cover_url),
+    },
+    permissions: ownerPermissions(userId),
+  })
+}
+
+async function deletePlaylistTracksRemote(
+  userId: string,
+  playlistId: string,
+): Promise<void> {
+  for (let guard = 0; guard < 50; guard += 1) {
+    const result = await tablesDB.listRows({
+      databaseId: APPWRITE_DATABASE_ID,
+      tableId: PLAYLIST_TRACKS_TABLE_ID,
+      queries: [
+        Query.equal('user_id', userId),
+        Query.equal('playlist_id', playlistId),
+        Query.limit(100),
+      ],
+    })
+    const rows = result.rows as unknown as PlaylistTrackRow[]
+    if (rows.length === 0) return
+
+    await Promise.all(
+      rows.map((row) =>
+        tablesDB
+          .deleteRow({
+            databaseId: APPWRITE_DATABASE_ID,
+            tableId: PLAYLIST_TRACKS_TABLE_ID,
+            rowId: row.$id,
+          })
+          .catch(() => undefined),
+      ),
+    )
+    if (rows.length < 100) return
+  }
+}
+
+/**
+ * Migra playlists do localStorage → Appwrite quando a conta ainda não tem
+ * linhas em `playlists`. Reescreve o cache local com os IDs remotos.
+ */
+async function migrateLocalPlaylistsToRemote(
+  userId: string,
+): Promise<UserPlaylist[]> {
+  const local = readLocalPlaylistsForMigration(userId)
+  if (local.length === 0) return []
+
+  const migrated: UserPlaylist[] = []
+
+  for (const playlist of local) {
+    try {
+      const remoteId = await createPlaylistRemote(userId, playlist)
+      const tracks: LibraryTrack[] = []
+
+      for (let index = 0; index < playlist.tracks.length; index += 1) {
+        const track = playlist.tracks[index]
+        try {
+          await createPlaylistTrackRemote(userId, remoteId, track, index)
+          tracks.push(track)
+        } catch (error) {
+          console.warn(
+            '[Azuri] Falha ao migrar faixa de playlist:',
+            track.id,
+            error,
+          )
+        }
+      }
+
+      migrated.push({
+        id: remoteId,
+        name: playlist.name,
+        description: playlist.description,
+        coverUrl: playlist.coverUrl || DEFAULT_PLAYLIST_COVER_URL,
+        tracks,
+      })
+    } catch (error) {
+      console.warn('[Azuri] Falha ao migrar playlist:', playlist.name, error)
+    }
+  }
+
+  if (migrated.length > 0) {
+    replacePlaylists(migrated, userId)
+    clearLegacyPlaylistCache(userId)
+  }
+
+  return migrated
+}
+
+/**
+ * Busca playlists remotas (+ faixas ordenadas por position) e sincroniza
+ * o localStorage. Se remoto vazio e houver cache local, migra automaticamente.
+ */
+export async function syncPlaylistsFromRemote(
+  userId?: string | null,
+): Promise<UserPlaylist[]> {
+  const id = userId?.trim() || resolveListeningUserId()
+  if (!id) return getPlaylists()
+  if (!canUseRemotePlaylists()) return getPlaylists(id)
+
+  const existing = inFlightSyncByUserId.get(id)
+  if (existing) return existing
+
+  const run = (async () => {
+    try {
+      const rows = await fetchAllPlaylistRows(id)
+
+      if (rows.length === 0) {
+        const migrated = await migrateLocalPlaylistsToRemote(id)
+        playlistsAuthFailureSilenced = false
+        return migrated.length > 0 ? migrated : getPlaylists(id)
+      }
+
+      const playlistIds = rows.map((row) => row.$id)
+      const trackRows = await fetchTracksForPlaylistIds(id, playlistIds)
+      const byPlaylist = new Map<string, PlaylistTrackRow[]>()
+      for (const track of trackRows) {
+        const key = track.playlist_id
+        const list = byPlaylist.get(key) ?? []
+        list.push(track)
+        byPlaylist.set(key, list)
+      }
+
+      const assembled = rows.map((row) =>
+        playlistFromRows(row, byPlaylist.get(row.$id) ?? []),
+      )
+
+      playlistsAuthFailureSilenced = false
+      replacePlaylists(assembled, id)
+      return getPlaylists(id)
+    } catch (error) {
+      if (isUnauthorizedError(error)) {
+        if (!playlistsAuthFailureSilenced) {
+          playlistsAuthFailureSilenced = true
+          console.info(
+            '[Azuri] playlists remoto indisponível (401) — usando localStorage',
+          )
+        }
+        return getPlaylists(id)
+      }
+      console.warn('[Azuri] Falha ao sincronizar playlists:', error)
+      return getPlaylists(id)
+    } finally {
+      inFlightSyncByUserId.delete(id)
+    }
+  })()
+
+  inFlightSyncByUserId.set(id, run)
+  return run
+}
+
+function enqueuePersist(key: string, task: () => Promise<void>): Promise<void> {
+  const previous = syncInFlight.get(key)
+  const run = (async () => {
+    if (previous) {
+      try {
+        await previous
+      } catch {
+        // segue com a ação mais recente
+      }
+    }
+    await task()
+  })()
+
+  syncInFlight.set(key, run)
+  return run.finally(() => {
+    if (syncInFlight.get(key) === run) syncInFlight.delete(key)
+  })
+}
+
+async function withRemoteAuthGuard(
+  label: string,
+  task: () => Promise<void>,
+): Promise<void> {
+  if (!canUseRemotePlaylists()) return
+  if (!isAuthenticatedUser()) return
+
+  try {
+    await task()
+    playlistsAuthFailureSilenced = false
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      if (!playlistsAuthFailureSilenced) {
+        playlistsAuthFailureSilenced = true
+        console.info(
+          `[Azuri] Persistência remota de playlist ignorada (401) — ${label}`,
+        )
+      }
+      return
+    }
+    console.warn(`[Azuri] Falha ao persistir playlist (${label}):`, error)
+  }
+}
+
+/** Após createPlaylist local (otimista). */
+export async function persistPlaylistCreate(
+  playlist: UserPlaylist,
+): Promise<void> {
+  const userId = resolveListeningUserId()
+  if (!userId || !playlist?.id) return
+
+  await enqueuePersist(`create:${playlist.id}`, () =>
+    withRemoteAuthGuard('create', async () => {
+      const remoteId = await createPlaylistRemote(userId, playlist)
+      if (remoteId !== playlist.id) {
+        const current = getPlaylists(userId)
+        const next = current.map((item) =>
+          item.id === playlist.id ? { ...item, id: remoteId } : item,
+        )
+        replacePlaylists(next, userId)
+      }
+    }),
+  )
+}
+
+/** Após renamePlaylist local. */
+export async function persistPlaylistUpdate(
+  playlistId: string,
+  patch: { name?: string; description?: string; coverUrl?: string },
+): Promise<void> {
+  const userId = resolveListeningUserId()
+  if (!userId || !playlistId) return
+
+  await enqueuePersist(`update:${playlistId}`, () =>
+    withRemoteAuthGuard('update', async () => {
+      const data: Record<string, string> = {}
+      if (typeof patch.name === 'string') {
+        data.name = clampField(patch.name, REMOTE_LIMITS.name)
+      }
+      if (typeof patch.description === 'string') {
+        data.description = clampField(
+          patch.description,
+          REMOTE_LIMITS.description,
+        )
+      }
+      if (typeof patch.coverUrl === 'string') {
+        data.cover_url = clampField(patch.coverUrl, REMOTE_LIMITS.cover_url)
+      }
+      if (Object.keys(data).length === 0) return
+
+      await tablesDB.updateRow({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: PLAYLISTS_TABLE_ID,
+        rowId: playlistId,
+        data,
+        permissions: ownerPermissions(userId),
+      })
+    }),
+  )
+}
+
+/** Após deletePlaylist local — apaga faixas e a playlist. */
+export async function persistPlaylistDelete(
+  playlistId: string,
+): Promise<void> {
+  const userId = resolveListeningUserId()
+  if (!userId || !playlistId) return
+
+  await enqueuePersist(`delete:${playlistId}`, () =>
+    withRemoteAuthGuard('delete', async () => {
+      await deletePlaylistTracksRemote(userId, playlistId)
+      try {
+        await tablesDB.deleteRow({
+          databaseId: APPWRITE_DATABASE_ID,
+          tableId: PLAYLISTS_TABLE_ID,
+          rowId: playlistId,
+        })
+      } catch (error) {
+        // Já removida remotamente — ok.
+        if (!isUnauthorizedError(error)) {
+          const code = Number(
+            (error as { code?: number | string })?.code ?? 0,
+          )
+          if (code !== 404) throw error
+        }
+      }
+    }),
+  )
+}
+
+/** Após addTrackToPlaylist local. */
+export async function persistPlaylistTrackAdd(
+  playlistId: string,
+  track: LibraryTrack,
+  position: number,
+  playlistCoverUrl?: string,
+): Promise<void> {
+  const userId = resolveListeningUserId()
+  if (!userId || !playlistId || !track?.id) return
+
+  await enqueuePersist(`track-add:${playlistId}:${track.id}`, () =>
+    withRemoteAuthGuard('track-add', async () => {
+      await createPlaylistTrackRemote(userId, playlistId, track, position)
+      if (playlistCoverUrl?.trim()) {
+        await updatePlaylistCoverRemote(
+          userId,
+          playlistId,
+          playlistCoverUrl.trim(),
+        )
+      }
+    }),
+  )
+}
+
+/** Após removeTrackFromPlaylist local. */
+export async function persistPlaylistTrackRemove(
+  playlistId: string,
+  trackId: string,
+): Promise<void> {
+  const userId = resolveListeningUserId()
+  if (!userId || !playlistId || !trackId) return
+
+  await enqueuePersist(`track-remove:${playlistId}:${trackId}`, () =>
+    withRemoteAuthGuard('track-remove', async () => {
+      const existing = await findPlaylistTrackRow(userId, playlistId, trackId)
+      if (!existing?.$id) return
+      await tablesDB.deleteRow({
+        databaseId: APPWRITE_DATABASE_ID,
+        tableId: PLAYLIST_TRACKS_TABLE_ID,
+        rowId: existing.$id,
+      })
+    }),
+  )
+}
+
+/** Resolve dono atual (account.$id) ou null se visitante. */
+export function resolvePlaylistsOwnerId(): string | null {
+  return resolveListeningUserId() ?? null
+}
+
+/** Helper de diagnóstico — dono das chaves locais. */
+export function resolvePlaylistsStorageOwner(): string {
+  return resolvePlaylistUserId()
+}
