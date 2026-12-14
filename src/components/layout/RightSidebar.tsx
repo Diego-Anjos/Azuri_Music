@@ -256,9 +256,11 @@ async function enrichSuggestedArtistsWithAvatars(
         })
         const canUse = Boolean(url) && url !== null && !usedImageUrls.has(url)
         if (canUse && url) usedImageUrls.add(url)
+        // Avatar API vazia/falhou: mantém capa/imagem já em memória
+        const prior = resolveAvatarSrc(artist)
         result[index] = {
           ...artist,
-          imageUrl: canUse && url ? url : '',
+          imageUrl: canUse && url ? url : prior || '',
         }
       }),
     )

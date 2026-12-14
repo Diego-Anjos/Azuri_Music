@@ -145,6 +145,33 @@ function getAvatarFallback(artist: ArtistProfile): string | null {
   return isValidHttpsUrl(avatar) ? avatar : null
 }
 
+/** Capa de faixa/álbum já em memória quando /api/artist/avatar ou images[] falham. */
+function getTrackCoverFallback(
+  artist: ArtistProfile,
+  tracks: ArtistProfileTrack[],
+): string | null {
+  for (const track of tracks) {
+    const url = track.album?.images?.[0]?.url
+    if (isValidHttpsUrl(url)) return url
+  }
+  for (const track of artist.topTracks ?? []) {
+    const url = track.album?.images?.[0]?.url
+    if (isValidHttpsUrl(url)) return url
+  }
+  return null
+}
+
+function resolveArtistDisplayAvatar(
+  artist: ArtistProfile,
+  tracks: ArtistProfileTrack[],
+): string | null {
+  return (
+    getAvatarFallback(artist) ||
+    getAlbumFallback(artist) ||
+    getTrackCoverFallback(artist, tracks)
+  )
+}
+
 function resolveInitialBanner(artist: ArtistProfile): {
   src: string | null
   isOfficial: boolean
@@ -344,7 +371,9 @@ export function Artist() {
     }
   }, [id])
 
-  const avatarUrl = artist?.images?.[0]?.url
+  const avatarUrl = artist
+    ? resolveArtistDisplayAvatar(artist, allTracks)
+    : null
   const loadedCount = allTracks.length
   // Mesmo número no Resumo e no "Mostrando … de N músicas"
   const displayTrackCount =
@@ -525,6 +554,17 @@ export function Artist() {
                   boxShadow:
                     '0 0 32px rgba(0, 212, 255, calc(0.22 + var(--led-kick, 0) * 0.5)), 0 12px 40px rgba(0, 0, 0, 0.55)',
                   transition: 'transform 75ms linear',
+                }}
+                onError={(event) => {
+                  const cover =
+                    getAlbumFallback(artist) ||
+                    getTrackCoverFallback(artist, allTracks)
+                  const img = event.currentTarget
+                  if (cover && img.src !== cover) {
+                    img.src = cover
+                    return
+                  }
+                  img.style.display = 'none'
                 }}
               />
             ) : (

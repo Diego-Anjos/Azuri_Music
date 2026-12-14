@@ -10,6 +10,10 @@ import play from 'play-dl'
 const YOUTUBE_BOT_COOLDOWN_MS = 10 * 60 * 1000
 let youtubeBotBlockedUntil = 0
 
+/** play-dl quebra com "Cannot read properties of undefined (reading 'browseId')". */
+const PLAY_DL_BROWSEID_COOLDOWN_MS = 30 * 60 * 1000
+let playDlBrowseIdBlockedUntil = 0
+
 export function isYoutubeBotBlocked(): boolean {
   return Date.now() < youtubeBotBlockedUntil
 }
@@ -26,6 +30,23 @@ export function markYoutubeBotBlocked(origin = 'yt-dlp'): void {
   console.warn(
     `[stream] YouTube anti-bot/429 (${origin}) — bloqueado até ${new Date(youtubeBotBlockedUntil).toISOString()}; usando SoundCloud`,
   )
+}
+
+export function isPlayDlBrowseIdBlocked(): boolean {
+  return Date.now() < playDlBrowseIdBlockedUntil
+}
+
+export function markPlayDlBrowseIdBlocked(): void {
+  const wasBlocked = isPlayDlBrowseIdBlocked()
+  playDlBrowseIdBlockedUntil = Date.now() + PLAY_DL_BROWSEID_COOLDOWN_MS
+  if (wasBlocked) return
+  console.warn(
+    `[play-dl] browseId quebrado — desativado até ${new Date(playDlBrowseIdBlockedUntil).toISOString()} (30min)`,
+  )
+}
+
+export function isPlayDlBrowseIdMessage(text: string): boolean {
+  return /browseId/i.test(text)
 }
 
 export function isYoutubeBotBlockMessage(text: string): boolean {
@@ -119,6 +140,7 @@ export async function safePlayDlYoutubeSearch(
   limit: number,
   options?: PlayDlSearchOptions,
 ): Promise<PlayDlYoutubeVideo[] | null> {
+  if (isPlayDlBrowseIdBlocked()) return null
   if (isYoutubeBotBlocked() && !options?.allowDuringBotLock) return null
   try {
     const results = await play.search(query, {
@@ -128,6 +150,11 @@ export async function safePlayDlYoutubeSearch(
     return Array.isArray(results) ? (results as PlayDlYoutubeVideo[]) : []
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error ?? '')
+    if (isPlayDlBrowseIdMessage(message)) {
+      markPlayDlBrowseIdBlocked()
+      console.warn(`[play-dl] search falhou para "${query}": ${message.slice(0, 200)}`)
+      return null
+    }
     if (isYoutubeBotBlockMessage(message)) markYoutubeBotBlocked('play-dl')
     console.warn(`[play-dl] search falhou para "${query}": ${message.slice(0, 200)}`)
     return null

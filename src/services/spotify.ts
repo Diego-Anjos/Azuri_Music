@@ -3085,9 +3085,17 @@ async function fetchArtistAlbumCoverFallback(
 export async function resolveArtistAvatar(
   artist: { id?: string; name: string },
   usedImageUrls: Set<string> = new Set(),
+  /** Capa de álbum/faixa já carregada — usada se /api/artist/avatar falhar. */
+  coverFallback?: string | null,
 ): Promise<string | null> {
   const name = artist.name?.trim() || ''
   if (!name && !artist.id) return null
+
+  const useCoverFallback = (): string | null => {
+    const cover = coverFallback?.trim() || ''
+    if (!cover || usedImageUrls.has(cover)) return null
+    return cover
+  }
 
   // Memória local (id/nome) + serviço compartilhado (inclui falha/429 em cooldown)
   const cached = lookupCachedArtistAvatar(artist)
@@ -3095,7 +3103,7 @@ export async function resolveArtistAvatar(
     if (typeof cached === 'string' && cached) {
       return usedImageUrls.has(cached) ? null : cached
     }
-    return null
+    return useCoverFallback()
   }
   const sharedCached = peekArtistAvatarCache(artist)
   if (sharedCached !== undefined) {
@@ -3103,7 +3111,7 @@ export async function resolveArtistAvatar(
     if (typeof sharedCached === 'string' && sharedCached) {
       return usedImageUrls.has(sharedCached) ? null : sharedCached
     }
-    return null
+    return useCoverFallback()
   }
 
   // Preferir backend (Spotify + Deezer) — in-flight + localStorage
@@ -3112,9 +3120,9 @@ export async function resolveArtistAvatar(
   if (fromBackend) {
     return usedImageUrls.has(fromBackend) ? null : fromBackend
   }
-  // Backend cacheou falha/429 (10min): não martelar api.spotify.com no mesmo ciclo
+  // Backend cacheou falha/429: capa em memória, sem martelar Spotify
   if (peekArtistAvatarCache(artist) === null) {
-    return null
+    return useCoverFallback()
   }
 
   let resolvedId =
@@ -3124,14 +3132,14 @@ export async function resolveArtistAvatar(
 
   if (isSpotifyCoolingDown()) {
     rememberArtistAvatar(artist, null, resolvedId || undefined)
-    return null
+    return useCoverFallback()
   }
 
   let token: string
   try {
     token = await getAccessToken()
   } catch {
-    return null
+    return useCoverFallback()
   }
 
   const headers = { Authorization: `Bearer ${token}` }
@@ -3227,13 +3235,13 @@ export async function resolveArtistAvatar(
   }
 
   rememberArtistAvatar(artist, null, resolvedId || undefined)
-  return null
+  return useCoverFallback()
 }
 
 /**
  * Substitui imageUrl por foto oficial do perfil (resolveArtistAvatar).
  * Processa em sequência para deduplicar URLs e respeitar cooldown.
- * Sem foto → imageUrl vazio (UI usa avatar tipográfico).
+ * Sem foto oficial → mantém capa já em `imageUrl` quando existir.
  */
 export async function applyOfficialArtistImages<T extends SpotifyArtist>(
   artists: T[],
@@ -3244,20 +3252,22 @@ export async function applyOfficialArtistImages<T extends SpotifyArtist>(
   const result: T[] = []
 
   for (const artist of artists) {
-    // Sem cache em cooldown: não inventa HTTP nem reaproveita capa de álbum
+    const priorCover = artist.imageUrl?.trim() || ''
+    // Sem cache em cooldown: mantém capa já carregada
     if (isSpotifyCoolingDown() && lookupCachedArtistAvatar(artist) === undefined) {
-      result.push({ ...artist, imageUrl: '' })
+      result.push({ ...artist, imageUrl: priorCover })
       continue
     }
 
     const url = await resolveArtistAvatar(
       { id: artist.id, name: artist.name },
       usedImageUrls,
+      priorCover || null,
     )
     if (url) usedImageUrls.add(url)
     result.push({
       ...artist,
-      imageUrl: url ?? '',
+      imageUrl: url ?? priorCover,
     })
   }
 

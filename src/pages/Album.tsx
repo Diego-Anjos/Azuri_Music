@@ -197,9 +197,17 @@ export function Album() {
             <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-2 text-sm font-medium text-gray-300 sm:justify-start">
               {primaryArtist && (
                 <span className="flex items-center gap-2">
-                  <span className="flex h-6 w-6 items-center justify-center overflow-hidden rounded-full border border-white/10 bg-cyan-400/20 text-[10px] font-bold text-cyan-400">
-                    {primaryArtist.name?.[0]?.toUpperCase() ?? 'A'}
-                  </span>
+                  {coverUrl ? (
+                    <img
+                      src={coverUrl}
+                      alt=""
+                      className="h-6 w-6 shrink-0 rounded-full border border-white/10 object-cover"
+                    />
+                  ) : (
+                    <span className="flex h-6 w-6 items-center justify-center overflow-hidden rounded-full border border-white/10 bg-cyan-400/20 text-[10px] font-bold text-cyan-400">
+                      {primaryArtist.name?.[0]?.toUpperCase() ?? 'A'}
+                    </span>
+                  )}
                 </span>
               )}
 

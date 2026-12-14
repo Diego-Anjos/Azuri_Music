@@ -2,6 +2,7 @@ import { buildStreamProxyUrl, type StreamProxyParams } from './audioSettingsServ
 import type { ExploreTrack } from './exploreCatalog'
 import {
   isStreamResolveCoolingDown,
+  isStreamResolveTerminalFailure,
   resolveAudioStream,
   type ResolvedAudioMatch,
   type ResolveYoutubeOptions,
@@ -102,9 +103,11 @@ export async function resolveGuestStream(
     } else {
       urls.push(proxyUrl(SOUNDCLOUD_RECOVERY))
     }
-  } else if (!isStreamResolveCoolingDown()) {
-    // Validação local rígida rejeitou (ou 404): recovery do backend aceita match frouxo.
-    // Em 429: NÃO chamar resolve de novo com bypassCache.
+  } else if (
+    !isStreamResolveCoolingDown() &&
+    !isStreamResolveTerminalFailure()
+  ) {
+    // Só recovery frouxo se o resolve não foi 404/429 (sem bypassCache em cascata).
     const recovery = await resolveTrackStream(resolveTrack, {
       signal,
       ...YOUTUBE_RECOVERY,

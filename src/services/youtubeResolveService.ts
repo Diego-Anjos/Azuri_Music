@@ -4,7 +4,6 @@ import { registerSecondaryRequest } from '../lib/navigationPriority'
 import { getAudioSettings } from './audioSettingsService'
 
 const RESOLVE_URL = `${STREAM_API_URL}/api/stream/resolve`
-const STREAM_BASE = `${STREAM_API_URL}/api/stream`
 const AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
 const LEGACY_YT_CACHE_PREFIX_V2 = 'azuri_yt_cache_v2_'
 const AUDIO_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7
@@ -394,12 +393,40 @@ const RESOLVE_COOLDOWN_DEFAULT_MS = 60_000
 const RESOLVE_COOLDOWN_MIN_MS = 5_000
 const RESOLVE_COOLDOWN_MAX_MS = 5 * 60_000
 
+/** Última falha terminal do resolve — bloqueia bypassCache / resolve=1 em cascata. */
+export type StreamResolveTerminalFailure = '404' | '429'
+
+let lastStreamResolveTerminalFailure: StreamResolveTerminalFailure | null = null
+
 export function isStreamResolveCoolingDown(): boolean {
   return Date.now() < streamResolveCooldownUntil
 }
 
 export function getStreamResolveCooldownRemainingMs(): number {
   return Math.max(0, streamResolveCooldownUntil - Date.now())
+}
+
+export function getLastStreamResolveTerminalFailure(): StreamResolveTerminalFailure | null {
+  return lastStreamResolveTerminalFailure
+}
+
+/** 404 ou 429: não dispare segunda tentativa automática. */
+export function isStreamResolveTerminalFailure(): boolean {
+  return (
+    lastStreamResolveTerminalFailure === '404' ||
+    lastStreamResolveTerminalFailure === '429' ||
+    isStreamResolveCoolingDown()
+  )
+}
+
+function clearStreamResolveTerminalFailure(): void {
+  lastStreamResolveTerminalFailure = null
+}
+
+function markStreamResolveTerminalFailure(
+  reason: StreamResolveTerminalFailure,
+): void {
+  lastStreamResolveTerminalFailure = reason
 }
 
 function tripStreamResolveCooldown(retryAfterHeader: string | null): void {
@@ -417,6 +444,7 @@ function tripStreamResolveCooldown(retryAfterHeader: string | null): void {
   }
   ms = Math.min(Math.max(ms, RESOLVE_COOLDOWN_MIN_MS), RESOLVE_COOLDOWN_MAX_MS)
   streamResolveCooldownUntil = Date.now() + ms
+  markStreamResolveTerminalFailure('429')
   console.warn(
     `[audio-resolve] HTTP 429 — sem retentativas até ${new Date(streamResolveCooldownUntil).toISOString()} (${Math.ceil(ms / 1000)}s)`,
   )
@@ -637,6 +665,9 @@ async function fetchResolvedMatch(
     if (options.signal?.aborted) return null
     if (isStreamResolveCoolingDown()) return null
 
+    // Novo fetch: limpa falha terminal anterior (exceto cooldown 429 ativo)
+    if (!isStreamResolveCoolingDown()) clearStreamResolveTerminalFailure()
+
     const response = await fetchWithColdStartRetry(
       `${RESOLVE_URL}?${params.toString()}`,
       { headers: { Accept: 'application/json' }, signal: options.signal },
@@ -651,29 +682,19 @@ async function fetchResolvedMatch(
     }
 
     if (response.ok) {
+      clearStreamResolveTerminalFailure()
       data = (await response.json()) as ResolveResponse
     } else if (response.status === 404) {
-      // Sem fonte é resultado esperado (ex.: pré-carga em segundo plano)
+      // Sem fonte: encerra a faixa — sem resolve=1 / bypassCache
+      markStreamResolveTerminalFailure('404')
       return null
     } else {
-      const legacy = await fetch(
-        `${STREAM_BASE}?${params.toString()}&resolve=1`,
-        { headers: { Accept: 'application/json' }, signal: options.signal },
+      // Outros erros (5xx…): sem cascata resolve=1 — evita rajada após falha
+      console.warn(
+        '[audio-resolve] Falha ao resolver áudio:',
+        response.status,
       )
-      if (legacy.status === 429) {
-        tripStreamResolveCooldown(legacy.headers.get('Retry-After'))
-        return null
-      }
-      if (legacy.status === 404) return null
-      if (!legacy.ok) {
-        console.warn(
-          '[audio-resolve] Falha ao resolver áudio:',
-          response.status,
-          legacy.status,
-        )
-        return null
-      }
-      data = (await legacy.json()) as ResolveResponse
+      return null
     }
 
     // Embed: backend já escolheu o vídeo — vai direto ao YT.Player, sem

@@ -14,7 +14,7 @@ import {
 } from '../services/playbackStateService'
 import { searchTracksByQuery } from '../services/spotify'
 import {
-  isStreamResolveCoolingDown,
+  isStreamResolveTerminalFailure,
   resolveAudioStream,
   resolveYoutubeVideoId,
   type ResolvedAudioMatch,
@@ -565,13 +565,23 @@ async function startPlayback(
   }
 
   if (!resolved?.videoId && autoplay) {
-    // HTTP 429: não dispare recovery com bypassCache / resolve=1
-    if (isStreamResolveCoolingDown()) {
-      pauseUnavailableKeepTrack(track)
+    // 404 / 429: encerra a tentativa — sem bypassCache nem resolve=1
+    if (isStreamResolveTerminalFailure()) {
+      if (manualSelection) {
+        pauseUnavailableKeepTrack(track)
+        return
+      }
+      consecutiveAutoSkipFails += 1
+      if (consecutiveAutoSkipFails > MAX_CONSECUTIVE_AUTO_SKIPS) {
+        consecutiveAutoSkipFails = 0
+        pauseUnavailableKeepTrack(track)
+        return
+      }
+      await usePlayerStore.getState().handleNextTrack()
       return
     }
 
-    // Clique manual: NUNCA handleNextTrack — recovery SC ou pausa na faixa
+    // Clique manual: recovery só se já houve fonte tocando (falha de stream)
     if (manualSelection) {
       await usePlayerStore.getState().handleStreamLoadFailure({ requestId })
       return
@@ -667,8 +677,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           return
         }
 
-        // HTTP 429 no resolve: não dispare forceTranscode / bypassCache
-        if (isStreamResolveCoolingDown()) {
+        // 404/429 no resolve ou resolve vazio: sem forceTranscode / bypassCache
+        if (isStreamResolveTerminalFailure() || !state.lastStreamSource) {
           pauseUnavailableKeepTrack(track)
           return
         }

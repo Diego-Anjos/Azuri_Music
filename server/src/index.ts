@@ -2144,17 +2144,20 @@ async function searchYoutubeCandidates(
 
 /** Orçamento das buscas HTTP no cooldown anti-bot (resposta embed < 1s). */
 const LIGHT_SEARCH_BUDGET_MS = 780
-/** Fallback HTTP quando raw=0 — sem processo filho, timeout generoso. */
-const YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS = 4_000
+/** Fallback HTTP youtubei/v1/search — sem processo filho. */
+const YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS = 6_000
 /** Score mínimo para aceitar candidato da busca leve (barra homônimos de outro artista). */
 const LIGHT_MIN_ACCEPT_SCORE = 120
 
-const YOUTUBE_WEB_SEARCH_HEADERS = {
-  'User-Agent': SC_HEADERS['User-Agent'],
-  Accept: 'text/html,application/xhtml+xml',
-  'Accept-Language': 'en-US,en;q=0.9',
-  Cookie: 'CONSENT=YES+1',
-}
+const YOUTUBE_INNERTUBE_SEARCH_URL =
+  'https://www.youtube.com/youtubei/v1/search?prettyPrint=false'
+
+const YOUTUBE_INNERTUBE_CLIENT = {
+  clientName: 'WEB',
+  clientVersion: '2.20241126.01.00',
+  hl: 'en',
+  gl: 'US',
+} as const
 
 function parseClockDuration(text: string | undefined): number {
   if (!text) return 0
@@ -2191,47 +2194,66 @@ function collectVideoRenderers(
   }
 }
 
+function mapVideoRenderersToCandidates(
+  renderers: YoutubeVideoRenderer[],
+): StreamCandidate[] {
+  return renderers
+    .filter((item) => item.videoId && YOUTUBE_EMBED_ID_RE.test(item.videoId))
+    .map((item) => ({
+      id: item.videoId as string,
+      title:
+        item.title?.runs?.[0]?.text?.trim() ||
+        item.title?.runs?.map((run) => run.text ?? '').join('') ||
+        item.title?.simpleText ||
+        '',
+      url: `https://www.youtube.com/watch?v=${item.videoId}`,
+      duration: parseClockDuration(item.lengthText?.simpleText),
+      channel: item.ownerText?.runs?.[0]?.text ?? undefined,
+      source: 'youtube' as const,
+    }))
+}
+
 /**
- * Busca YouTube só via HTTP (HTML de /results + ytInitialData), sem play-dl
- * nem yt-dlp — usada durante o cooldown anti-bot.
+ * Busca YouTube via InnerTube POST /youtubei/v1/search (sem play-dl / yt-dlp).
+ * Substitui o GET /results que falhava sem videoRenderer no Render.
  */
 async function searchYoutubeWebLight(
   searchQuery: string,
   limit = 6,
-  timeoutMs = LIGHT_SEARCH_BUDGET_MS,
+  timeoutMs = YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
 ): Promise<StreamCandidate[]> {
   const trimmed = searchQuery.trim()
   if (!trimmed) return []
   try {
-    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(trimmed)}&sp=EgIQAQ%253D%253D`
-    const res = await fetch(url, {
-      headers: YOUTUBE_WEB_SEARCH_HEADERS,
+    const res = await fetch(YOUTUBE_INNERTUBE_SEARCH_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': SC_HEADERS['User-Agent'],
+        Accept: 'application/json',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      body: JSON.stringify({
+        context: { client: { ...YOUTUBE_INNERTUBE_CLIENT } },
+        query: trimmed,
+      }),
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!res.ok) return []
-    const html = await res.text()
-    const match = html.match(/var ytInitialData\s*=\s*(\{.+?\});\s*<\/script>/s)
-    if (!match?.[1]) return []
+    if (!res.ok) {
+      console.warn(
+        `[stream] youtubei/v1/search HTTP ${res.status} para "${trimmed}"`,
+      )
+      return []
+    }
+    const json = (await res.json()) as unknown
     const renderers: YoutubeVideoRenderer[] = []
-    collectVideoRenderers(JSON.parse(match[1]), renderers, limit)
-    return renderers
-      .filter((item) => item.videoId && YOUTUBE_EMBED_ID_RE.test(item.videoId))
-      .map((item) => ({
-        id: item.videoId as string,
-        title:
-          item.title?.runs?.map((run) => run.text ?? '').join('') ??
-          item.title?.simpleText ??
-          '',
-        url: `https://www.youtube.com/watch?v=${item.videoId}`,
-        duration: parseClockDuration(item.lengthText?.simpleText),
-        channel: item.ownerText?.runs?.[0]?.text ?? undefined,
-        source: 'youtube' as const,
-      }))
+    collectVideoRenderers(json, renderers, limit)
+    return mapVideoRenderersToCandidates(renderers)
   } catch (error) {
     const name = (error as { name?: string })?.name
     if (name !== 'TimeoutError' && name !== 'AbortError') {
       console.warn(
-        `[stream] busca leve YouTube falhou para "${trimmed}":`,
+        `[stream] busca leve YouTube (youtubei) falhou para "${trimmed}":`,
         error instanceof Error ? error.message : error,
       )
     }
@@ -2780,8 +2802,7 @@ async function collectStreamCandidatesOnce(
   const candidates: StreamCandidate[] = []
 
   // Cooldown anti-bot: bloqueia só download/extração pesada de áudio.
-  // Mantém busca leve de metadados (play-dl + yt-dlp --flat-playlist + HTML)
-  // para achar videoId e devolver youtube-embed em vez de raw=0 / 404.
+  // Mantém busca leve YT (youtubei + flat-playlist) e SoundCloud (API v2 + scsearch5).
   if (isYoutubeBotBlocked()) {
     // Artista sempre na query: sem ele o YouTube devolve homônimos ("Ari Lennox - Slide")
     const uniqueLight = [...new Set([primaryQuery, `${primaryQuery} topic`])]
@@ -2789,7 +2810,9 @@ async function collectStreamCandidatesOnce(
     const searchLight = async (queries: string[], scQuery: string) => {
       const metaQueries = queries.slice(0, 2)
       const batches = await Promise.all([
-        ...queries.map((q) => searchYoutubeWebLight(q, 6)),
+        ...queries.map((q) =>
+          searchYoutubeWebLight(q, 6, LIGHT_SEARCH_BUDGET_MS),
+        ),
         ...metaQueries.map(async (q) => {
           const result = await withBudget(
             searchYoutubeCandidates(q, { allowDuringBotLock: true }),
@@ -2805,8 +2828,14 @@ async function collectStreamCandidatesOnce(
             [] as StreamCandidate[],
           ),
         ),
+        // SoundCloud permanece ativo sob anti-bot YT
         withBudget(
           searchSoundCloudCandidates(scQuery),
+          LIGHT_SEARCH_BUDGET_MS,
+          [] as StreamCandidate[],
+        ),
+        withBudget(
+          searchYtDlpCandidates(scQuery, 'soundcloud', 5),
           LIGHT_SEARCH_BUDGET_MS,
           [] as StreamCandidate[],
         ),
@@ -3957,8 +3986,8 @@ function buildYoutubeEmbedFallback(
 }
 
 /**
- * raw=0 / play-dl+SC+yt-dlp vazios: busca HTTP em /results (ytInitialData),
- * sem spawn de processo. Timeout 4s → youtube-embed em vez de 404.
+ * raw=0 / play-dl+SC+yt-dlp vazios: POST youtubei/v1/search (videoRenderer),
+ * sem spawn de processo. Timeout 6s → youtube-embed em vez de 404.
  */
 async function resolveYoutubeEmbedViaHttpFallback(
   input: StreamResolveInput,
@@ -3984,7 +4013,7 @@ async function resolveYoutubeEmbedViaHttpFallback(
   if (queries.length === 0) return null
 
   console.warn(
-    `[stream] raw=${collected.rawCount} — fallback HTTP YouTube /results (4s) → "${queries[0]}"`,
+    `[stream] raw=${collected.rawCount} — fallback youtubei/v1/search (6s) → "${queries[0]}"`,
   )
 
   const seenIds = new Set<string>()
@@ -4010,7 +4039,7 @@ async function resolveYoutubeEmbedViaHttpFallback(
 
   if (pool.length === 0) {
     console.warn(
-      `[stream] Fallback HTTP YouTube sem videoRenderer para "${queries[0]}"`,
+      `[stream] Fallback youtubei sem videoRenderer para "${queries[0]}"`,
     )
     return null
   }
@@ -7209,10 +7238,11 @@ const ARTIST_AVATAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000
 /** Resultado vazio (sem foto) — 15 min. */
 const ARTIST_AVATAR_EMPTY_TTL_MS = 15 * 60 * 1000
 const ARTIST_AVATAR_CACHE_CONTROL = 'public, max-age=86400'
-/** Timeout nas chamadas a api.spotify.com (evita ETIMEDOUT longo no Render). */
-const SPOTIFY_API_TIMEOUT_MS = 5_000
-const DEEZER_AVATAR_TIMEOUT_MS = 4_000
-/** Máx. 2 fetches externos de avatar (Spotify/Deezer) em paralelo. */
+/** Timeout avatar/cold-start Render (Spotify / Deezer / iTunes). */
+const SPOTIFY_API_TIMEOUT_MS = 9_000
+const DEEZER_AVATAR_TIMEOUT_MS = 9_000
+const ITUNES_AVATAR_TIMEOUT_MS = 9_000
+/** Máx. 2 fetches externos de avatar em paralelo. */
 const AVATAR_EXTERNAL_MAX_CONCURRENT = 2
 
 type ArtistAvatarCacheEntry = { imageUrl: string | null; source: string }
@@ -7755,6 +7785,42 @@ async function fetchDeezerArtistAvatar(name: string): Promise<string | null> {
   }
 }
 
+/** Fallback secundário quando Spotify e Deezer falham (cold-start / rede). */
+async function fetchItunesArtistAvatar(name: string): Promise<string | null> {
+  const trimmed = name.trim()
+  if (!trimmed) return null
+  try {
+    return await withAvatarExternalSlot(async () => {
+      const res = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(trimmed)}&entity=musicArtist&limit=1`,
+        { signal: AbortSignal.timeout(ITUNES_AVATAR_TIMEOUT_MS) },
+      )
+      if (!res.ok) return null
+      const data = (await res.json()) as {
+        results?: Array<{
+          artworkUrl100?: string
+          artworkUrl60?: string
+        }>
+      }
+      const raw =
+        data.results?.[0]?.artworkUrl100?.trim() ||
+        data.results?.[0]?.artworkUrl60?.trim() ||
+        ''
+      if (!raw) return null
+      const upgraded = raw
+        .replace(/100x100bb/i, '600x600bb')
+        .replace(/60x60bb/i, '600x600bb')
+      return sanitizeArtistAvatarUrl(upgraded)
+    })
+  } catch (error) {
+    console.warn(
+      '[avatar] iTunes fallback falhou:',
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  }
+}
+
 app.get('/api/artist/avatar', async (req, res) => {
   try {
     const name =
@@ -7795,7 +7861,7 @@ app.get('/api/artist/avatar', async (req, res) => {
     let imageUrl: string | null = null
     let source = 'none'
 
-    // Spotify (cooldown unificado com /api/spotify/*); 429/timeout → Deezer
+    // Spotify (cooldown unificado); 429/timeout → Deezer → iTunes
     if (!isServerSpotifyCoolingDown()) {
       imageUrl = sanitizeArtistAvatarUrl(
         await fetchSpotifyArtistAvatar(name, id || undefined),
@@ -7803,17 +7869,21 @@ app.get('/api/artist/avatar', async (req, res) => {
       if (imageUrl) source = 'spotify'
     }
 
-    // Sempre fallback Deezer em cooldown, timeout/rede ou Spotify sem foto
     if (!imageUrl && name) {
       imageUrl = await fetchDeezerArtistAvatar(name)
       if (imageUrl) source = 'deezer'
+    }
+
+    if (!imageUrl && name) {
+      imageUrl = await fetchItunesArtistAvatar(name)
+      if (imageUrl) source = 'itunes'
     }
 
     // Nunca cachear/devolver silhueta cinza genérica do Deezer
     imageUrl = sanitizeArtistAvatarUrl(imageUrl)
     if (!imageUrl) source = 'none'
 
-    // Sucesso (Spotify ou Deezer): 24h. Vazio: 15min.
+    // Sucesso: 24h. Vazio: 15min.
     const ttlMs = imageUrl
       ? ARTIST_AVATAR_CACHE_TTL_MS
       : ARTIST_AVATAR_EMPTY_TTL_MS
@@ -7839,22 +7909,26 @@ app.get('/api/artist/avatar', async (req, res) => {
     })
   } catch (error) {
     console.error('Erro em /api/artist/avatar:', error)
-    // Última chance Deezer se o fluxo principal estourou
     const name = sanitizeSearchText(req.query.name)
     if (name) {
       try {
-        const deezerUrl = await fetchDeezerArtistAvatar(name)
-        if (deezerUrl) {
+        let fallbackUrl = await fetchDeezerArtistAvatar(name)
+        let fallbackSource = 'deezer'
+        if (!fallbackUrl) {
+          fallbackUrl = await fetchItunesArtistAvatar(name)
+          fallbackSource = 'itunes'
+        }
+        if (fallbackUrl) {
           const cacheKey = `${sanitizeSearchText(req.query.id, 64) || ''}|${name.toLowerCase()}`
           artistAvatarRouteCache.set(
             cacheKey,
-            { imageUrl: deezerUrl, source: 'deezer' },
+            { imageUrl: fallbackUrl, source: fallbackSource },
             ARTIST_AVATAR_CACHE_TTL_MS,
           )
           res.setHeader('Cache-Control', ARTIST_AVATAR_CACHE_CONTROL)
           res.status(200).json({
-            imageUrl: deezerUrl,
-            source: 'deezer',
+            imageUrl: fallbackUrl,
+            source: fallbackSource,
             cached: false,
           })
           return
