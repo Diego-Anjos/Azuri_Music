@@ -407,16 +407,10 @@ export function addTrackToPlaylist(
     return false
   }
 
-  const coverFromTrack = normalized.album?.images?.[0]?.url
-  const shouldUpdateCover =
-    playlist.tracks.length === 0 && Boolean(coverFromTrack)
-  const nextCoverUrl = shouldUpdateCover
-    ? (coverFromTrack as string)
-    : playlist.coverUrl
-
+  // Nunca substituir capa da playlist (tema ou foto) pela capa da faixa.
   const nextPlaylist: UserPlaylist = {
     ...playlist,
-    coverUrl: nextCoverUrl,
+    coverUrl: playlist.coverUrl,
     tracks: [...playlist.tracks, normalized],
   }
 
@@ -427,12 +421,7 @@ export function addTrackToPlaylist(
   const position = nextPlaylist.tracks.length - 1
   void import('./playlistsService')
     .then((mod) =>
-      mod.persistPlaylistTrackAdd(
-        playlistId,
-        normalized,
-        position,
-        shouldUpdateCover ? nextCoverUrl : undefined,
-      ),
+      mod.persistPlaylistTrackAdd(playlistId, normalized, position),
     )
     .catch(() => undefined)
 

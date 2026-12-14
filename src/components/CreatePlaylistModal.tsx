@@ -17,6 +17,7 @@ import {
 import { resolveListeningUserId } from '../services/listeningHistory'
 import {
   PLAYLIST_COVER_ACCEPT,
+  persistPlaylistCoverUrl,
   uploadPlaylistCover,
   uploadPlaylistCoverToBucket,
   validatePlaylistCoverFile,
@@ -158,11 +159,12 @@ export function CreatePlaylistModal({
         const updated = getPlaylistById(playlist.id)
         if (updated) onCreated?.(updated)
       } catch (error) {
+        console.error('[Azuri] Falha ao atualizar capa da playlist:', error)
         showToast({
           title:
             error instanceof Error
               ? error.message
-              : 'Não foi possível enviar a capa',
+              : 'Não foi possível salvar a capa',
           variant: 'error',
         })
       } finally {
@@ -233,6 +235,29 @@ export function CreatePlaylistModal({
       const created = createPlaylist(trimmed, {
         coverUrl: coverForCreate,
       })
+
+      // Capa HTTP: garante cover_url no documento remoto ($id real).
+      if (
+        isAuthenticated &&
+        coverForCreate &&
+        /^https?:\/\//i.test(coverForCreate)
+      ) {
+        try {
+          await persistPlaylistCoverUrl(created.id, coverForCreate)
+        } catch (error) {
+          console.error(
+            '[Azuri] Playlist criada, mas cover_url não foi gravado:',
+            error,
+          )
+          showToast({
+            title:
+              error instanceof Error
+                ? error.message
+                : 'Capa enviada, mas não foi salva na playlist',
+            variant: 'error',
+          })
+        }
+      }
 
       const finalPlaylist = getPlaylistById(created.id) ?? created
       onCreated?.(finalPlaylist)

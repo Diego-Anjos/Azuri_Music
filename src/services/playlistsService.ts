@@ -174,6 +174,11 @@ function rowToTrack(row: PlaylistTrackRow): LibraryTrack | null {
   }
 }
 
+/** Lê capa do documento remoto sem cair na arte das faixas. */
+function playlistCoverFromDoc(playlist: PlaylistRow): string {
+  return String(playlist.cover_url || playlist.coverUrl || '').trim()
+}
+
 function playlistFromRows(
   playlist: PlaylistRow,
   trackRows: PlaylistTrackRow[],
@@ -185,10 +190,9 @@ function playlistFromRows(
     .map(rowToTrack)
     .filter((item): item is LibraryTrack => item != null)
 
-  const coverUrl =
-    playlist.cover_url?.trim() ||
-    tracks[0]?.album?.images?.[0]?.url ||
-    DEFAULT_PLAYLIST_COVER_URL
+  // Prioridade: cover_url / coverUrl da playlist. Nunca substituir pela capa da faixa.
+  const coverFromDoc = playlistCoverFromDoc(playlist)
+  const coverUrl = coverFromDoc || DEFAULT_PLAYLIST_COVER_URL
 
   return {
     id: playlist.$id,
@@ -409,15 +413,17 @@ async function createPlaylistTrackRemote(
 
 async function updatePlaylistCoverRemote(
   userId: string,
-  playlistId: string,
+  /** `$id` real do documento em `playlists`. */
+  remoteRowId: string,
   coverUrl: string,
 ): Promise<void> {
+  const finalUrl = sanitizePlaylistCoverUrlForRemote(String(coverUrl ?? ''))
   await tablesDB.updateRow({
     databaseId: APPWRITE_DATABASE_ID,
     tableId: PLAYLISTS_TABLE_ID,
-    rowId: playlistId,
+    rowId: remoteRowId,
     data: {
-      cover_url: sanitizePlaylistCoverUrlForRemote(coverUrl),
+      cover_url: finalUrl,
     },
     permissions: ownerPermissions(userId),
   })
@@ -429,14 +435,6 @@ function mediaBucketId(): string {
     APPWRITE_MEDIA_BUCKET_ID ||
     '6b09a94a0025a34cf773'
   )
-}
-
-function mediaFilePermissions(userId: string): string[] {
-  return [
-    Permission.read(Role.any()),
-    Permission.update(Role.user(userId)),
-    Permission.delete(Role.user(userId)),
-  ]
 }
 
 function fileExtension(file: File, fallback = 'jpg'): string {
@@ -500,6 +498,7 @@ export function validatePlaylistCoverFile(file: File): string | null {
 /**
  * Upload de capa para o bucket de avatares/mídia.
  * Sempre devolve URL HTTP via String(getFileView(...)) — nunca Data URI.
+ * Leitura pública (Role.any) para a URL de getFileView carregar sem 401.
  */
 export async function uploadPlaylistCoverToBucket(
   file: File,
@@ -520,20 +519,24 @@ export async function uploadPlaylistCoverToBucket(
     bucketId,
     fileId: ID.unique(),
     file: named,
-    permissions: mediaFilePermissions(userId),
+    permissions: [
+      Permission.read(Role.any()),
+      Permission.update(Role.user(userId)),
+      Permission.delete(Role.user(userId)),
+    ],
   })
 
   const fileUrl = storage.getFileView({
     bucketId,
     fileId: uploaded.$id,
   })
-  const url = String(fileUrl)
+  const finalUrl = String(fileUrl)
 
-  if (!/^https?:\/\//i.test(url) || url.length > REMOTE_LIMITS.cover_url) {
+  if (!/^https?:\/\//i.test(finalUrl) || finalUrl.length > REMOTE_LIMITS.cover_url) {
     throw new Error('Não foi possível gerar o link da capa enviada.')
   }
 
-  return { url, fileId: uploaded.$id }
+  return { url: finalUrl, fileId: uploaded.$id }
 }
 
 async function findPlaylistRowById(
@@ -554,7 +557,100 @@ async function findPlaylistRowById(
 }
 
 /**
- * Envia capa personalizada ao Storage (mesmo bucket de avatares/lançamentos),
+ * Garante `$id` remoto da playlist (cria a linha se o create otimista ainda
+ * não tiver concluído) e devolve o id real do documento.
+ */
+async function ensureRemotePlaylistRowId(
+  userId: string,
+  playlistId: string,
+  local: UserPlaylist,
+): Promise<string> {
+  const existing = await findPlaylistRowById(userId, playlistId)
+  if (existing?.$id) return existing.$id
+
+  try {
+    const remoteId = await createPlaylistRemote(userId, {
+      ...local,
+      // Evita gravar Data URI no create; a capa HTTP vem no update em seguida.
+      coverUrl: sanitizePlaylistCoverUrlForRemote(local.coverUrl),
+    })
+
+    if (remoteId !== playlistId) {
+      const current = getPlaylists(userId)
+      replacePlaylists(
+        current.map((item) =>
+          item.id === playlistId ? { ...item, id: remoteId } : item,
+        ),
+        userId,
+      )
+    }
+
+    return remoteId
+  } catch (error) {
+    // Create otimista em paralelo pode ter criado a mesma rowId.
+    const again = await findPlaylistRowById(userId, playlistId)
+    if (again?.$id) return again.$id
+    throw error
+  }
+}
+
+/**
+ * Grava `cover_url` na tabela playlists com o `$id` real do documento.
+ * Atualiza o estado local imediatamente. Em falha: console.error + throw
+ * (o caller deve mostrar toast).
+ */
+export async function persistPlaylistCoverUrl(
+  playlistId: string,
+  coverUrl: string,
+): Promise<string> {
+  const userId = resolveListeningUserId()
+  if (!userId) {
+    throw new Error('Faça login para salvar a capa da playlist.')
+  }
+  if (!canUseRemotePlaylists()) {
+    throw new Error('Sync de playlists indisponível no momento.')
+  }
+  if (!isAuthenticatedUser(userId)) {
+    throw new Error('Faça login para salvar a capa da playlist.')
+  }
+
+  const finalUrl = sanitizePlaylistCoverUrlForRemote(String(coverUrl ?? ''))
+  const local = getPlaylistById(playlistId)
+  if (!local) throw new Error('Playlist não encontrada.')
+
+  // Estado global imediato (sidebar + cabeçalho via subscribeLibraryUpdates).
+  if (finalUrl) {
+    setPlaylistCoverLocal(playlistId, finalUrl, userId)
+  }
+
+  try {
+    // Enfileira atrás de `persistPlaylistCreate` da mesma playlist.
+    await enqueuePersist(`create:${playlistId}`, async () => {
+      const fresh = getPlaylistById(playlistId) ?? local
+      const remoteId = await ensureRemotePlaylistRowId(userId, playlistId, {
+        ...fresh,
+        coverUrl: finalUrl || fresh.coverUrl,
+      })
+      if (finalUrl && remoteId !== playlistId) {
+        setPlaylistCoverLocal(remoteId, finalUrl, userId)
+      }
+      await updatePlaylistCoverRemote(userId, remoteId, finalUrl)
+    })
+    return finalUrl
+  } catch (error) {
+    console.error(
+      '[Azuri] Falha ao gravar cover_url na tabela playlists:',
+      { playlistId, coverUrl: finalUrl },
+      error,
+    )
+    throw error instanceof Error
+      ? error
+      : new Error('Não foi possível salvar a capa da playlist.')
+  }
+}
+
+/**
+ * Envia capa personalizada ao Storage (bucket avatars),
  * atualiza `cover_url` em `playlists` e remove a capa anterior do bucket.
  */
 export async function uploadPlaylistCover(
@@ -575,37 +671,21 @@ export async function uploadPlaylistCover(
   const local = getPlaylistById(playlistId)
   if (!local) throw new Error('Playlist não encontrada.')
 
-  const previousCoverUrl = local.coverUrl
-  const previousFileId = extractPlaylistCoverFileId(previousCoverUrl)
-
-  // Garante linha remota (create otimista pode ainda estar em voo).
-  let remoteId = playlistId
-  const existing = await findPlaylistRowById(userId, playlistId)
-  if (!existing) {
-    remoteId = await createPlaylistRemote(userId, local)
-    if (remoteId !== playlistId) {
-      const current = getPlaylists(userId)
-      replacePlaylists(
-        current.map((item) =>
-          item.id === playlistId ? { ...item, id: remoteId } : item,
-        ),
-        userId,
-      )
-    }
-  }
+  const previousFileId = extractPlaylistCoverFileId(local.coverUrl)
 
   const uploaded = await uploadPlaylistCoverToBucket(file, userId)
 
-  setPlaylistCoverLocal(remoteId, uploaded.url, userId)
+  // UI imediata com a URL HTTP (String já aplicada no upload).
+  setPlaylistCoverLocal(playlistId, uploaded.url, userId)
 
   try {
-    await updatePlaylistCoverRemote(userId, remoteId, uploaded.url)
+    await persistPlaylistCoverUrl(playlistId, uploaded.url)
   } catch (error) {
-    // Rollback local se o update remoto falhar após o upload.
-    if (previousCoverUrl) {
-      setPlaylistCoverLocal(remoteId, previousCoverUrl, userId)
-    }
-    await safeDeleteMediaFile(uploaded.fileId)
+    console.error(
+      '[Azuri] Upload da capa ok, mas update em playlists falhou:',
+      error,
+    )
+    // Mantém a capa local para a UI não “voltar”; caller mostra toast.
     throw error
   }
 
@@ -900,12 +980,11 @@ export async function persistPlaylistDelete(
   )
 }
 
-/** Após addTrackToPlaylist local. */
+/** Após addTrackToPlaylist local. Não altera cover_url da playlist. */
 export async function persistPlaylistTrackAdd(
   playlistId: string,
   track: LibraryTrack,
   position: number,
-  playlistCoverUrl?: string,
 ): Promise<void> {
   const userId = resolveListeningUserId()
   if (!userId || !playlistId || !track?.id) return
@@ -913,10 +992,6 @@ export async function persistPlaylistTrackAdd(
   await enqueuePersist(`track-add:${playlistId}:${track.id}`, () =>
     withRemoteAuthGuard('track-add', async () => {
       await createPlaylistTrackRemote(userId, playlistId, track, position)
-      const remoteCover = sanitizePlaylistCoverUrlForRemote(playlistCoverUrl)
-      if (remoteCover) {
-        await updatePlaylistCoverRemote(userId, playlistId, remoteCover)
-      }
     }),
   )
 }

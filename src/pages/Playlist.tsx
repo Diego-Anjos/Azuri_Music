@@ -371,6 +371,7 @@ export function Playlist() {
     setCoverUploading(true)
     try {
       const url = await uploadPlaylistCover(id, file)
+      // Estado local já atualizado em setPlaylistCoverLocal; reforça o cabeçalho.
       setPlaylist((prev) => (prev ? { ...prev, imageUrl: url } : prev))
       showToast({
         title: 'Capa atualizada',
@@ -378,9 +379,10 @@ export function Playlist() {
         variant: 'success',
       })
     } catch (err) {
+      console.error('[Azuri] Falha ao persistir capa da playlist:', err)
       showToast({
         title:
-          err instanceof Error ? err.message : 'Não foi possível enviar a capa',
+          err instanceof Error ? err.message : 'Não foi possível salvar a capa',
         variant: 'error',
       })
     } finally {

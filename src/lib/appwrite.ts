@@ -249,6 +249,8 @@ export type PlaylistRow = {
   name?: string | null
   description?: string | null
   cover_url?: string | null
+  /** Algumas respostas TablesDB devolvem camelCase. */
+  coverUrl?: string | null
   $createdAt?: string
   $updatedAt?: string
 }
