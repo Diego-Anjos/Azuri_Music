@@ -53,7 +53,6 @@ import {
   HEAVY_TASK_MAX_CONCURRENT,
   HEAVY_TASK_MAX_QUEUE,
   isHeavyTaskOverloaded,
-  runHeavyTaskOrFallback,
 } from './heavyTaskLimiter.js'
 import { coalesceAsync } from './requestCoalesce.js'
 import {
@@ -1053,12 +1052,19 @@ const AUDIO_CONTEXT_PENALTY_TERMS = [
   'cypher',
 ] as const
 
-/** Remove hífens que o YouTube trata como operador de negação na busca. */
+/**
+ * Remove hífens (negação no YouTube) e pontuação isolada no título
+ * (ex.: "get back !" → "get back") antes de montar a query.
+ */
 function sanitizeYtSearchText(value: string): string {
   return value
     .replace(/[【】\[\]()（）]/g, ' ')
     .replace(/(^|\s)-+/g, ' ')
     .replace(/-+/g, ' ')
+    // Tokens só de pontuação: "get back !" / "song ?"
+    .replace(/(^|\s)[!?！？~〜～.。…]+(?=\s|$)/g, ' ')
+    // Pontuação solta no fim do título: "get back!"
+    .replace(/[!?！？~〜～.。…]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -2138,6 +2144,8 @@ async function searchYoutubeCandidates(
 
 /** Orçamento das buscas HTTP no cooldown anti-bot (resposta embed < 1s). */
 const LIGHT_SEARCH_BUDGET_MS = 780
+/** Fallback HTTP quando raw=0 — sem processo filho, timeout generoso. */
+const YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS = 4_000
 /** Score mínimo para aceitar candidato da busca leve (barra homônimos de outro artista). */
 const LIGHT_MIN_ACCEPT_SCORE = 120
 
@@ -2282,9 +2290,9 @@ const BYPASS_CACHE_RESPECT_FRESH_MS = 10 * 60 * 1000
 const VIDEO_RESOLVE_HARD_TIMEOUT_MS = 8_000
 
 /**
- * Fallback de busca via yt-dlp (ytsearchN: / scsearchN:) quando play-dl
- * retorna vazio ou falha — cobre artistas independentes / SoundCloud.
- * Sob load shedding (fila pesada cheia) devolve [] imediatamente.
+ * Busca leve de metadados via yt-dlp (--flat-playlist / ytsearch / scsearch).
+ * NÃO passa pelo semáforo de tarefas pesadas: load-shed vale só para
+ * download/extração de áudio e ffmpeg (mediaPipeLimiter).
  */
 function searchYtDlpCandidates(
   searchQuery: string,
@@ -2293,16 +2301,7 @@ function searchYtDlpCandidates(
 ): Promise<StreamCandidate[]> {
   const trimmed = searchQuery.trim()
   if (!trimmed) return Promise.resolve([])
-
-  return runHeavyTaskOrFallback(
-    () => searchYtDlpCandidatesHeavy(trimmed, source, limit),
-    () => {
-      console.warn(
-        `[stream] load-shed: yt-dlp search pulado (fila cheia) → "${trimmed.slice(0, 80)}"`,
-      )
-      return []
-    },
-  )
+  return searchYtDlpCandidatesHeavy(trimmed, source, limit)
 }
 
 function searchYtDlpCandidatesHeavy(
@@ -3616,6 +3615,24 @@ async function resolveStreamResultUncached(
   }
 
   if (ranked.length === 0) {
+    // raw=0 / ranking vazio: ranking frouxo só YT + HTTP results (sem filho)
+    if (input.excludeSource !== 'youtube') {
+      const looseEmbed = buildYoutubeEmbedFallback(
+        rankYoutubeByTitleAndDuration(collected, input),
+      )
+      if (looseEmbed) {
+        console.warn(
+          `[stream] Fallback youtube-embed (título+duração, ranked vazio) score=${looseEmbed.score.toFixed(1)} → "${looseEmbed.title}" (${looseEmbed.videoId})`,
+        )
+        return looseEmbed
+      }
+      const httpEmbed = await resolveYoutubeEmbedViaHttpFallback(
+        input,
+        collected,
+      )
+      if (httpEmbed) return httpEmbed
+    }
+
     const reasonCounts = new Map<string, number>()
     for (const note of discardReasons) {
       reasonCounts.set(note.reason, (reasonCounts.get(note.reason) ?? 0) + 1)
@@ -3937,6 +3954,104 @@ function buildYoutubeEmbedFallback(
     ...best,
     youtubeEmbed: { alternatives: rest.slice(0, 3).map((item) => item.videoId) },
   }
+}
+
+/**
+ * raw=0 / play-dl+SC+yt-dlp vazios: busca HTTP em /results (ytInitialData),
+ * sem spawn de processo. Timeout 4s → youtube-embed em vez de 404.
+ */
+async function resolveYoutubeEmbedViaHttpFallback(
+  input: StreamResolveInput,
+  collected: CollectedStreamCandidates,
+): Promise<ResolvedStream | null> {
+  if (input.excludeSource === 'youtube') return null
+
+  const identity = withEmbeddedArtistFromTitle(input)
+  const expectedTitle = sanitizeYtSearchText(
+    (identity.title ?? identity.query).trim(),
+  )
+  const expectedArtist = sanitizeYtSearchText((identity.artist ?? '').trim())
+  const primary = sanitizeYtSearchText(collected.primaryQuery)
+  const queries = [
+    ...new Set(
+      [
+        [expectedArtist, expectedTitle].filter(Boolean).join(' ').trim(),
+        primary,
+        expectedTitle,
+      ].filter((q): q is string => Boolean(q?.trim())),
+    ),
+  ]
+  if (queries.length === 0) return null
+
+  console.warn(
+    `[stream] raw=${collected.rawCount} — fallback HTTP YouTube /results (4s) → "${queries[0]}"`,
+  )
+
+  const seenIds = new Set<string>()
+  const pool: StreamCandidate[] = []
+  pushUniqueCandidates(
+    pool,
+    seenIds,
+    collected.candidates.filter((item) => item.source === 'youtube'),
+  )
+
+  for (const query of queries) {
+    if (pool.length >= 8) break
+    pushUniqueCandidates(
+      pool,
+      seenIds,
+      await searchYoutubeWebLight(
+        query,
+        12,
+        YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+      ),
+    )
+  }
+
+  if (pool.length === 0) {
+    console.warn(
+      `[stream] Fallback HTTP YouTube sem videoRenderer para "${queries[0]}"`,
+    )
+    return null
+  }
+
+  let ranked = rankStreamCandidates(
+    pool,
+    expectedTitle || primary || queries[0],
+    expectedArtist,
+    collected.expectedDuration,
+    false,
+  )
+  if (ranked.length === 0) {
+    ranked = rankStreamCandidates(
+      pool,
+      expectedTitle || primary || queries[0],
+      expectedArtist,
+      collected.expectedDuration,
+      true,
+    )
+  }
+
+  const embed =
+    buildYoutubeEmbedFallback(ranked) ??
+    buildYoutubeEmbedFallback(
+      rankYoutubeByTitleAndDuration(
+        {
+          ...collected,
+          candidates: [...collected.candidates, ...pool],
+          ranked,
+          rawCount: collected.rawCount + pool.length,
+        },
+        input,
+      ),
+    )
+
+  if (!embed) return null
+
+  console.warn(
+    `[stream] Fallback HTTP youtube-embed score=${embed.score.toFixed(1)} → "${embed.title}" (${embed.videoId})`,
+  )
+  return embed
 }
 
 /**
@@ -7087,12 +7202,19 @@ app.get('/api/artist-meta', handleArtistMetaRequest)
 app.get('/api/artist-banner', handleArtistMetaRequest)
 
 /* -------------------------------------------------------------------------- */
-/*  Avatar de artista: Spotify → Deezer (LRU 24h, falhas/429 = 10min)          */
+/*  Avatar + Spotify: cooldown unificado, IPv4, Deezer fallback                */
 /* -------------------------------------------------------------------------- */
 
 const ARTIST_AVATAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000
-const ARTIST_AVATAR_FAILURE_TTL_MS = 10 * 60 * 1000
+/** Resultado vazio (sem foto) — 15 min. */
+const ARTIST_AVATAR_EMPTY_TTL_MS = 15 * 60 * 1000
 const ARTIST_AVATAR_CACHE_CONTROL = 'public, max-age=86400'
+/** Timeout nas chamadas a api.spotify.com (evita ETIMEDOUT longo no Render). */
+const SPOTIFY_API_TIMEOUT_MS = 5_000
+const DEEZER_AVATAR_TIMEOUT_MS = 4_000
+/** Máx. 2 fetches externos de avatar (Spotify/Deezer) em paralelo. */
+const AVATAR_EXTERNAL_MAX_CONCURRENT = 2
+
 type ArtistAvatarCacheEntry = { imageUrl: string | null; source: string }
 const artistAvatarRouteCache = new LRUCache<string, ArtistAvatarCacheEntry>(
   500,
@@ -7101,7 +7223,27 @@ const artistAvatarRouteCache = new LRUCache<string, ArtistAvatarCacheEntry>(
 
 let serverSpotifyAccessToken: string | null = null
 let serverSpotifyTokenExpiresAt = 0
+/** Cooldown compartilhado por /api/spotify/* e /api/artist/avatar. */
 let serverSpotifyCooldownUntil = 0
+
+let avatarExternalRunning = 0
+const avatarExternalWaiters: Array<() => void> = []
+
+async function withAvatarExternalSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (avatarExternalRunning >= AVATAR_EXTERNAL_MAX_CONCURRENT) {
+    await new Promise<void>((resolve) => {
+      avatarExternalWaiters.push(resolve)
+    })
+  }
+  avatarExternalRunning += 1
+  try {
+    return await fn()
+  } finally {
+    avatarExternalRunning = Math.max(0, avatarExternalRunning - 1)
+    const next = avatarExternalWaiters.shift()
+    next?.()
+  }
+}
 
 function isServerSpotifyCoolingDown(): boolean {
   if (serverSpotifyCooldownUntil <= 0) return false
@@ -7112,7 +7254,10 @@ function isServerSpotifyCoolingDown(): boolean {
   return true
 }
 
-function tripServerSpotifyCooldown(retryAfterHeader?: string | null) {
+function tripServerSpotifyCooldown(
+  retryAfterHeader?: string | null,
+  reason = '429',
+) {
   let retryMs = 45_000
   if (retryAfterHeader) {
     const seconds = Number(retryAfterHeader)
@@ -7122,8 +7267,19 @@ function tripServerSpotifyCooldown(retryAfterHeader?: string | null) {
   }
   serverSpotifyCooldownUntil = Date.now() + Math.min(Math.max(retryMs, 30_000), 120_000)
   console.warn(
-    `[avatar] Spotify 429 — cooldown até ${new Date(serverSpotifyCooldownUntil).toISOString()}`,
+    `[spotify] cooldown (${reason}) até ${new Date(serverSpotifyCooldownUntil).toISOString()} — /api/spotify/* + avatar`,
   )
+}
+
+/** fetch para api.spotify.com com AbortSignal.timeout(5s). */
+function fetchSpotifyApi(
+  url: string,
+  init?: RequestInit,
+): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(SPOTIFY_API_TIMEOUT_MS),
+  })
 }
 
 function readSpotifyClientCredentials(): { id: string; secret: string } | null {
@@ -7176,6 +7332,7 @@ async function fetchSpotifyTokenWithRetry(basic: string): Promise<Response> {
           Authorization: `Basic ${basic}`,
         },
         body: 'grant_type=client_credentials',
+        signal: AbortSignal.timeout(SPOTIFY_API_TIMEOUT_MS),
       })
       if (res.status < 500 || !canRetry) return res
       console.warn(
@@ -7216,6 +7373,7 @@ async function requestServerSpotifyToken(creds: {
     return serverSpotifyAccessToken
   } catch (error) {
     console.warn('[spotify] token Spotify falhou:', error instanceof Error ? error.message : error)
+    tripServerSpotifyCooldown(null, 'timeout/rede')
     return null
   }
 }
@@ -7361,11 +7519,10 @@ async function proxySpotifyAlbumRequest(
         | { ok: true; body: unknown }
         | { ok: false; status: number; body: unknown; rateLimited?: boolean }
       > => {
-        const upstream = await fetch(
+        const upstream = await fetchSpotifyApi(
           `https://api.spotify.com/v1${upstreamPath}${search ? `?${search}` : ''}`,
           {
             headers: { Authorization: `Bearer ${token}` },
-            signal: AbortSignal.timeout(10_000),
           },
         )
         if (upstream.status === 429) {
@@ -7407,6 +7564,7 @@ async function proxySpotifyAlbumRequest(
       `[spotify] proxy ${upstreamPath} falhou:`,
       error instanceof Error ? error.message : error,
     )
+    tripServerSpotifyCooldown(null, 'timeout/rede')
     const stale = readSpotifyCatalogCache(cacheKey)
     if (stale) {
       console.warn(`[spotify] rede falhou — servindo cache stale → ${cacheKey}`)
@@ -7477,11 +7635,12 @@ async function fetchSpotifyArtistAvatar(
   const tryArtistPayload = async (
     artistId: string,
   ): Promise<string | null> => {
-    const res = await fetch(`https://api.spotify.com/v1/artists/${artistId}`, {
-      headers,
-    })
+    const res = await fetchSpotifyApi(
+      `https://api.spotify.com/v1/artists/${artistId}`,
+      { headers },
+    )
     if (res.status === 429) {
-      tripServerSpotifyCooldown(res.headers.get('Retry-After'))
+      tripServerSpotifyCooldown(res.headers.get('Retry-After'), '429')
       return null
     }
     if (!res.ok) return null
@@ -7492,51 +7651,56 @@ async function fetchSpotifyArtistAvatar(
   }
 
   try {
-    if (id && isSpotifyArtistId(id)) {
-      const byId = await tryArtistPayload(id.trim())
-      if (byId) return byId
-      // images:[] → null (Deezer fallback)
-      if (!isServerSpotifyCoolingDown()) return null
-    }
-
-    if (!name.trim() || isServerSpotifyCoolingDown()) return null
-
-    const searchRes = await fetch(
-      `https://api.spotify.com/v1/search?q=${encodeURIComponent(name.trim())}&type=artist&limit=3`,
-      { headers },
-    )
-    if (searchRes.status === 429) {
-      tripServerSpotifyCooldown(searchRes.headers.get('Retry-After'))
-      return null
-    }
-    if (!searchRes.ok) return null
-    const searchData = (await searchRes.json()) as {
-      artists?: {
-        items?: Array<{
-          id?: string
-          name?: string
-          images?: Array<{ url?: string }> | null
-        } | null>
+    return await withAvatarExternalSlot(async () => {
+      if (id && isSpotifyArtistId(id)) {
+        const byId = await tryArtistPayload(id.trim())
+        if (byId) return byId
+        // images:[] → null (Deezer fallback); 429 → também Deezer
+        if (!isServerSpotifyCoolingDown()) return null
       }
-    }
-    let best: {
-      id?: string
-      name?: string
-      images?: Array<{ url?: string }> | null
-    } | null = null
-    let bestScore = -1
-    for (const item of searchData.artists?.items ?? []) {
-      if (!item?.name) continue
-      const score = artistNameProximity(name, item.name)
-      if (score > bestScore) {
-        best = item
-        bestScore = score
+
+      if (!name.trim() || isServerSpotifyCoolingDown()) return null
+
+      const searchRes = await fetchSpotifyApi(
+        `https://api.spotify.com/v1/search?q=${encodeURIComponent(name.trim())}&type=artist&limit=3`,
+        { headers },
+      )
+      if (searchRes.status === 429) {
+        tripServerSpotifyCooldown(searchRes.headers.get('Retry-After'), '429')
+        return null
       }
-    }
-    if (!best) return null
-    return pickSpotifyArtistImage(best.images)
+      if (!searchRes.ok) return null
+      const searchData = (await searchRes.json()) as {
+        artists?: {
+          items?: Array<{
+            id?: string
+            name?: string
+            images?: Array<{ url?: string }> | null
+          } | null>
+        }
+      }
+      let best: {
+        id?: string
+        name?: string
+        images?: Array<{ url?: string }> | null
+      } | null = null
+      let bestScore = -1
+      for (const item of searchData.artists?.items ?? []) {
+        if (!item?.name) continue
+        const score = artistNameProximity(name, item.name)
+        if (score > bestScore) {
+          best = item
+          bestScore = score
+        }
+      }
+      if (!best) return null
+      return pickSpotifyArtistImage(best.images)
+    })
   } catch (error) {
-    console.warn('[avatar] Spotify artist fetch falhou:', error)
+    const message = error instanceof Error ? error.message : String(error ?? '')
+    console.warn('[avatar] Spotify artist fetch falhou:', message.slice(0, 200))
+    // ETIMEDOUT / AggregateError / AbortError — cooldown unificado + Deezer
+    tripServerSpotifyCooldown(null, 'timeout/rede')
     return null
   }
 }
@@ -7565,37 +7729,28 @@ async function fetchDeezerArtistAvatar(name: string): Promise<string | null> {
   const trimmed = name.trim()
   if (!trimmed) return null
   try {
-    const res = await fetch(
-      `https://api.deezer.com/search/artist?q=${encodeURIComponent(trimmed)}&limit=3`,
-    )
-    if (!res.ok) return null
-    const data = (await res.json()) as {
-      data?: Array<{
-        name?: string
-        picture_medium?: string | null
-        picture_big?: string | null
-      }>
-    }
-    let best: {
-      name?: string
-      picture_medium?: string | null
-      picture_big?: string | null
-    } | null = null
-    let bestScore = -1
-    for (const item of data.data ?? []) {
-      if (!item?.name) continue
-      const score = artistNameProximity(trimmed, item.name)
-      if (score > bestScore) {
-        best = item
-        bestScore = score
+    return await withAvatarExternalSlot(async () => {
+      const res = await fetch(
+        `https://api.deezer.com/search/artist?q=${encodeURIComponent(trimmed)}&limit=1`,
+        { signal: AbortSignal.timeout(DEEZER_AVATAR_TIMEOUT_MS) },
+      )
+      if (!res.ok) return null
+      const data = (await res.json()) as {
+        data?: Array<{
+          picture_medium?: string | null
+          picture_xl?: string | null
+        }>
       }
-    }
-    if (!best) return null
-    const url =
-      best.picture_medium?.trim() || best.picture_big?.trim() || ''
-    return sanitizeArtistAvatarUrl(url)
+      const first = data.data?.[0]
+      const url =
+        first?.picture_medium?.trim() || first?.picture_xl?.trim() || ''
+      return sanitizeArtistAvatarUrl(url)
+    })
   } catch (error) {
-    console.warn('[avatar] Deezer fallback falhou:', error)
+    console.warn(
+      '[avatar] Deezer fallback falhou:',
+      error instanceof Error ? error.message : error,
+    )
     return null
   }
 }
@@ -7621,12 +7776,12 @@ app.get('/api/artist/avatar', async (req, res) => {
             imageUrl: cachedUrl,
             source: cachedUrl ? cached.value.source : 'none',
           },
-          cachedUrl ? ARTIST_AVATAR_CACHE_TTL_MS : ARTIST_AVATAR_FAILURE_TTL_MS,
+          cachedUrl ? ARTIST_AVATAR_CACHE_TTL_MS : ARTIST_AVATAR_EMPTY_TTL_MS,
         )
       }
       res.setHeader(
         'Cache-Control',
-        cachedUrl ? ARTIST_AVATAR_CACHE_CONTROL : 'public, max-age=600',
+        cachedUrl ? ARTIST_AVATAR_CACHE_CONTROL : 'public, max-age=900',
       )
       res.setHeader('X-Azuri-Cache', 'HIT')
       res.status(200).json({
@@ -7640,6 +7795,7 @@ app.get('/api/artist/avatar', async (req, res) => {
     let imageUrl: string | null = null
     let source = 'none'
 
+    // Spotify (cooldown unificado com /api/spotify/*); 429/timeout → Deezer
     if (!isServerSpotifyCoolingDown()) {
       imageUrl = sanitizeArtistAvatarUrl(
         await fetchSpotifyArtistAvatar(name, id || undefined),
@@ -7647,6 +7803,7 @@ app.get('/api/artist/avatar', async (req, res) => {
       if (imageUrl) source = 'spotify'
     }
 
+    // Sempre fallback Deezer em cooldown, timeout/rede ou Spotify sem foto
     if (!imageUrl && name) {
       imageUrl = await fetchDeezerArtistAvatar(name)
       if (imageUrl) source = 'deezer'
@@ -7654,12 +7811,12 @@ app.get('/api/artist/avatar', async (req, res) => {
 
     // Nunca cachear/devolver silhueta cinza genérica do Deezer
     imageUrl = sanitizeArtistAvatarUrl(imageUrl)
-    if (!imageUrl) source = source === 'deezer' ? 'none' : source
+    if (!imageUrl) source = 'none'
 
-    // Sucesso: 24h. Falha / 429 Spotify (sem avatar): 10min para não martelar APIs.
+    // Sucesso (Spotify ou Deezer): 24h. Vazio: 15min.
     const ttlMs = imageUrl
       ? ARTIST_AVATAR_CACHE_TTL_MS
-      : ARTIST_AVATAR_FAILURE_TTL_MS
+      : ARTIST_AVATAR_EMPTY_TTL_MS
 
     artistAvatarRouteCache.set(
       cacheKey,
@@ -7672,7 +7829,7 @@ app.get('/api/artist/avatar', async (req, res) => {
 
     res.setHeader(
       'Cache-Control',
-      imageUrl ? ARTIST_AVATAR_CACHE_CONTROL : 'public, max-age=600',
+      imageUrl ? ARTIST_AVATAR_CACHE_CONTROL : 'public, max-age=900',
     )
     res.setHeader('X-Azuri-Cache', 'MISS')
     res.status(200).json({
@@ -7682,7 +7839,31 @@ app.get('/api/artist/avatar', async (req, res) => {
     })
   } catch (error) {
     console.error('Erro em /api/artist/avatar:', error)
-    res.setHeader('Cache-Control', 'public, max-age=600')
+    // Última chance Deezer se o fluxo principal estourou
+    const name = sanitizeSearchText(req.query.name)
+    if (name) {
+      try {
+        const deezerUrl = await fetchDeezerArtistAvatar(name)
+        if (deezerUrl) {
+          const cacheKey = `${sanitizeSearchText(req.query.id, 64) || ''}|${name.toLowerCase()}`
+          artistAvatarRouteCache.set(
+            cacheKey,
+            { imageUrl: deezerUrl, source: 'deezer' },
+            ARTIST_AVATAR_CACHE_TTL_MS,
+          )
+          res.setHeader('Cache-Control', ARTIST_AVATAR_CACHE_CONTROL)
+          res.status(200).json({
+            imageUrl: deezerUrl,
+            source: 'deezer',
+            cached: false,
+          })
+          return
+        }
+      } catch {
+        // ignore
+      }
+    }
+    res.setHeader('Cache-Control', 'public, max-age=900')
     res.status(200).json({ imageUrl: null, source: 'error' })
   }
 })
