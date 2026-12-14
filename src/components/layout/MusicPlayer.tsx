@@ -6,6 +6,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  Plus,
   Repeat,
   Shuffle,
   SkipBack,
@@ -79,6 +80,7 @@ import {
   UPCOMING_PREFETCH_AFTER_SEC,
   usePlayerStore,
 } from '../../store/usePlayerStore'
+import { AddToPlaylistModal } from '../AddToPlaylistModal'
 import { showToast } from '../AzuriToast'
 import { TrackWaveform } from '../TrackWaveform'
 
@@ -633,6 +635,7 @@ function MusicPlayerInner({
   const safeVolume = clampVolume(volume)
   const previousVolumeRef = useRef(safeVolume > 0 ? safeVolume : 0.7)
   const [liked, setLiked] = useState(false)
+  const [playlistModalOpen, setPlaylistModalOpen] = useState(false)
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() =>
     getAudioSettings(),
   )
@@ -2108,6 +2111,17 @@ function MusicPlayerInner({
             />
           </button>
 
+          <button
+            type="button"
+            onClick={() => setPlaylistModalOpen(true)}
+            disabled={!currentTrack}
+            aria-label="Adicionar faixa atual à playlist"
+            title="Adicionar à playlist"
+            className="shrink-0 rounded-full p-1.5 text-[#94A3B8] transition-colors hover:text-[#F8FAFC] disabled:cursor-not-allowed disabled:opacity-40 min-[360px]:p-2"
+          >
+            <Plus className="size-5" strokeWidth={ICON_STROKE} />
+          </button>
+
           <div className="relative shrink-0">
             <div className="pointer-events-none absolute bottom-[calc(100%+14px)] left-1/2 z-50 -translate-x-1/2">
               <TrackLoadingRing variant="floating" />
@@ -2255,6 +2269,16 @@ function MusicPlayerInner({
               strokeWidth={ICON_STROKE}
               fill={liked ? 'currentColor' : 'none'}
             />
+          </button>
+          <button
+            type="button"
+            onClick={() => setPlaylistModalOpen(true)}
+            disabled={!currentTrack}
+            aria-label="Adicionar faixa atual à playlist"
+            title="Adicionar à playlist"
+            className="shrink-0 text-[#94A3B8] transition-colors duration-200 hover:text-[#F8FAFC] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Plus className="size-5" strokeWidth={ICON_STROKE} />
           </button>
           <button
             type="button"
@@ -2782,6 +2806,14 @@ function MusicPlayerInner({
           </div>,
           document.body,
         )}
+
+      {currentTrack && (
+        <AddToPlaylistModal
+          open={playlistModalOpen}
+          track={currentTrack}
+          onClose={() => setPlaylistModalOpen(false)}
+        />
+      )}
     </footer>
   )
 }

@@ -12,10 +12,10 @@ import { usePersonalizedShortcuts } from '../../hooks/usePersonalizedShortcuts'
 import {
   getPlaylistById,
   pushRecentPlay,
-  toggleLikedTrack,
   type RecentPlayItem,
   type UserPlaylist,
 } from '../../services/libraryStorage'
+import { AddToPlaylistModal } from '../AddToPlaylistModal'
 import { recordListeningPlay } from '../../services/listeningHistory'
 import type {
   BecauseYouListened,
@@ -36,7 +36,6 @@ import {
   usePlayerStore,
   type PlayerTrack,
 } from '../../store/usePlayerStore'
-import { showToast } from '../AzuriToast'
 import { PlaylistCover } from '../PlaylistCover'
 import { RightSidebar } from './RightSidebar'
 
@@ -229,6 +228,7 @@ export function MainContent({
   const [activeFilter, setActiveFilter] = useState<HomeFilter>('tudo')
   /** null = todos os estilos favoritos */
   const [activeGenre, setActiveGenre] = useState<string | null>(null)
+  const [playlistTrack, setPlaylistTrack] = useState<PlayerTrack | null>(null)
 
   // Se o gênero ativo sumiu do perfil, volta para "todos"
   useEffect(() => {
@@ -450,14 +450,9 @@ export function MainContent({
     if (item.href) navigate(item.href)
   }
 
-  function handleAddSpotlightToLibrary() {
+  function handleAddSpotlightToPlaylist() {
     if (!spotlightTrack) return
-    const liked = toggleLikedTrack(toPlayerTrack(spotlightTrack))
-    showToast({
-      title: liked ? 'Adicionada à biblioteca' : 'Removida da biblioteca',
-      subtitle: spotlightTrack.name,
-      variant: 'success',
-    })
+    setPlaylistTrack(toPlayerTrack(spotlightTrack))
   }
 
   return (
@@ -665,8 +660,9 @@ export function MainContent({
                       </button>
                       <button
                         type="button"
-                        onClick={handleAddSpotlightToLibrary}
-                        aria-label="Adicionar à biblioteca"
+                        onClick={handleAddSpotlightToPlaylist}
+                        aria-label="Adicionar à playlist"
+                        title="Adicionar à playlist"
                         className="inline-flex size-11 items-center justify-center rounded-full border border-white/15 bg-white/5 text-[#F8FAFC] transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
                       >
                         <Plus className="size-5" strokeWidth={ICON_STROKE} />
@@ -743,40 +739,55 @@ export function MainContent({
                       const playerTrack = toPlayerTrack(track)
                       const queue = shelf.tracks.map(toPlayerTrack)
                       return (
-                        <button
+                        <div
                           key={`${shelf.id}-${track.id}`}
-                          type="button"
-                          onClick={() => void handlePlayTrack(playerTrack, queue)}
-                          className={SHELF_CARD_CLASS}
+                          className={`${SHELF_CARD_CLASS} relative`}
                         >
-                          <div className={SHELF_COVER_CLASS}>
-                            {track.albumCoverUrl ? (
-                              <img
-                                src={track.albumCoverUrl}
-                                alt={track.name}
-                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                              />
-                            ) : (
-                              <div className="h-full w-full bg-[#111827]" />
-                            )}
-                            <span className="absolute bottom-1.5 left-1.5 max-w-[85%] truncate rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19] md:bottom-2 md:left-2 md:max-w-none">
-                              {shelf.genre}
-                            </span>
-                            <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
-                              <Play
-                                className="size-4 translate-x-px"
-                                strokeWidth={ICON_STROKE}
-                                fill="currentColor"
-                              />
-                            </span>
-                          </div>
-                          <h4 className={SHELF_TITLE_CLASS}>
-                            {track.name}
-                          </h4>
-                          <p className={SHELF_SUBTITLE_CLASS}>
-                            {track.artistName}
-                          </p>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handlePlayTrack(playerTrack, queue)
+                            }
+                            className="w-full text-left"
+                          >
+                            <div className={SHELF_COVER_CLASS}>
+                              {track.albumCoverUrl ? (
+                                <img
+                                  src={track.albumCoverUrl}
+                                  alt={track.name}
+                                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                                />
+                              ) : (
+                                <div className="h-full w-full bg-[#111827]" />
+                              )}
+                              <span className="absolute bottom-1.5 left-1.5 max-w-[85%] truncate rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19] md:bottom-2 md:left-2 md:max-w-none">
+                                {shelf.genre}
+                              </span>
+                              <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                                <Play
+                                  className="size-4 translate-x-px"
+                                  strokeWidth={ICON_STROKE}
+                                  fill="currentColor"
+                                />
+                              </span>
+                            </div>
+                            <h4 className={SHELF_TITLE_CLASS}>{track.name}</h4>
+                            <p className={SHELF_SUBTITLE_CLASS}>
+                              {track.artistName}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setPlaylistTrack(playerTrack)
+                            }}
+                            aria-label={`Adicionar ${track.name} à playlist`}
+                            className="absolute top-2 right-2 z-10 flex size-8 items-center justify-center rounded-full border border-white/15 bg-[#0B0F19]/85 text-[#F8FAFC] opacity-100 shadow-lg backdrop-blur-sm transition-opacity hover:border-cyan-400/50 hover:text-cyan-300 sm:opacity-0 sm:group-hover:opacity-100"
+                          >
+                            <Plus className="size-4" strokeWidth={ICON_STROKE} />
+                          </button>
+                        </div>
                       )
                     })}
                   </div>
@@ -795,39 +806,52 @@ export function MainContent({
                       const playerTrack = toPlayerTrack(track)
                       const queue = shelf.tracks.map(toPlayerTrack)
                       return (
-                        <button
+                        <div
                           key={`because-${shelf.seedArtistName}-${track.id}`}
-                          type="button"
-                          onClick={() =>
-                            void handlePlayTrack(playerTrack, queue)
-                          }
-                          className={SHELF_CARD_CLASS}
+                          className={`${SHELF_CARD_CLASS} relative`}
                         >
-                          <div className={SHELF_COVER_CLASS}>
-                            {track.albumCoverUrl ? (
-                              <img
-                                src={track.albumCoverUrl}
-                                alt={track.name}
-                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                              />
-                            ) : (
-                              <div className="h-full w-full bg-[#111827]" />
-                            )}
-                            <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
-                              <Play
-                                className="size-4 translate-x-px"
-                                strokeWidth={ICON_STROKE}
-                                fill="currentColor"
-                              />
-                            </span>
-                          </div>
-                          <h4 className={SHELF_TITLE_CLASS}>
-                            {track.name}
-                          </h4>
-                          <p className={SHELF_SUBTITLE_CLASS}>
-                            {track.artistName}
-                          </p>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handlePlayTrack(playerTrack, queue)
+                            }
+                            className="w-full text-left"
+                          >
+                            <div className={SHELF_COVER_CLASS}>
+                              {track.albumCoverUrl ? (
+                                <img
+                                  src={track.albumCoverUrl}
+                                  alt={track.name}
+                                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                                />
+                              ) : (
+                                <div className="h-full w-full bg-[#111827]" />
+                              )}
+                              <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                                <Play
+                                  className="size-4 translate-x-px"
+                                  strokeWidth={ICON_STROKE}
+                                  fill="currentColor"
+                                />
+                              </span>
+                            </div>
+                            <h4 className={SHELF_TITLE_CLASS}>{track.name}</h4>
+                            <p className={SHELF_SUBTITLE_CLASS}>
+                              {track.artistName}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setPlaylistTrack(playerTrack)
+                            }}
+                            aria-label={`Adicionar ${track.name} à playlist`}
+                            className="absolute top-2 right-2 z-10 flex size-8 items-center justify-center rounded-full border border-white/15 bg-[#0B0F19]/85 text-[#F8FAFC] opacity-100 shadow-lg backdrop-blur-sm transition-opacity hover:border-cyan-400/50 hover:text-cyan-300 sm:opacity-0 sm:group-hover:opacity-100"
+                          >
+                            <Plus className="size-4" strokeWidth={ICON_STROKE} />
+                          </button>
+                        </div>
                       )
                     })}
                   </div>
@@ -984,6 +1008,14 @@ export function MainContent({
           onRefreshArtists={onRefreshArtists}
         />
       </div>
+
+      {playlistTrack && (
+        <AddToPlaylistModal
+          open
+          track={playlistTrack}
+          onClose={() => setPlaylistTrack(null)}
+        />
+      )}
     </div>
   )
 }

@@ -1,6 +1,7 @@
 import { Play, Search as SearchIcon, User } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { AddToPlaylistButton } from '../components/AddToPlaylistButton'
 import { CoverImage } from '../components/CoverImage'
 import { PlaylistCard } from '../components/PlaylistCard'
 import {
@@ -599,6 +600,12 @@ function TracksSection({
                   ))}
                 </p>
               </div>
+
+              <AddToPlaylistButton
+                track={toPlayerTrack(track)}
+                hoverReveal
+                className="shrink-0"
+              />
 
               <span className="shrink-0 tabular-nums font-mono text-xs text-[#94A3B8]">
                 {Math.floor((track.durationMs ?? 0) / 60000)}:

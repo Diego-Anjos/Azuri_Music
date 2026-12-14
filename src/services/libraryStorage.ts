@@ -368,6 +368,29 @@ export function removeTrackFromPlaylist(
   return true
 }
 
+export function isTrackInPlaylist(
+  playlistId: string,
+  trackId: string,
+): boolean {
+  const playlist = getPlaylistById(playlistId)
+  if (!playlist) return false
+  return playlist.tracks.some((track) => track.id === trackId)
+}
+
+/** Adiciona se não estiver; remove se já estiver. */
+export function toggleTrackInPlaylist(
+  playlistId: string,
+  track: LibraryTrack | Record<string, unknown>,
+): 'added' | 'removed' | null {
+  const normalized = normalizeTrack(track)
+  if (isTrackInPlaylist(playlistId, normalized.id)) {
+    return removeTrackFromPlaylist(playlistId, normalized.id)
+      ? 'removed'
+      : null
+  }
+  return addTrackToPlaylist(playlistId, normalized) ? 'added' : null
+}
+
 function isLikedTrackEntry(value: unknown): value is LikedTrackEntry {
   if (!value || typeof value !== 'object') return false
   const item = value as Partial<LikedTrackEntry>

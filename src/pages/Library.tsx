@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { AddToPlaylistButton } from '../components/AddToPlaylistButton'
 import { showToast } from '../components/AzuriToast'
 import { CoverImage } from '../components/CoverImage'
 import { CreatePlaylistModal } from '../components/CreatePlaylistModal'
@@ -532,42 +533,49 @@ export function Library() {
 
                         return (
                           <li key={track.id}>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void playTrack(track, filteredLiked)
-                              }
-                              className="group flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-2 text-left transition-colors hover:bg-white/5 sm:gap-3 sm:px-2"
-                            >
-                              <span className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
-                                <span className="text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
-                                  {displayNumber}
+                            <div className="group flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-2 transition-colors hover:bg-white/5 sm:gap-3 sm:px-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void playTrack(track, filteredLiked)
+                                }
+                                className="flex min-w-0 flex-1 items-center gap-2 text-left sm:gap-3"
+                              >
+                                <span className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
+                                  <span className="text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
+                                    {displayNumber}
+                                  </span>
+                                  <span className="absolute hidden items-center justify-center text-[#00d4ff] group-hover:flex">
+                                    <Play
+                                      className="h-4 w-4 translate-x-px"
+                                      strokeWidth={ICON_STROKE}
+                                      fill="currentColor"
+                                    />
+                                  </span>
                                 </span>
-                                <span className="absolute hidden items-center justify-center text-[#00d4ff] group-hover:flex">
-                                  <Play
-                                    className="h-4 w-4 translate-x-px"
-                                    strokeWidth={ICON_STROKE}
-                                    fill="currentColor"
-                                  />
-                                </span>
-                              </span>
-                              <CoverImage
-                                src={cover}
-                                className="h-10 w-10 shrink-0 rounded-md"
-                                iconClassName="h-4 w-4"
+                                <CoverImage
+                                  src={cover}
+                                  className="h-10 w-10 shrink-0 rounded-md"
+                                  iconClassName="h-4 w-4"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate text-sm font-medium text-white">
+                                    {track.name}
+                                  </p>
+                                  <p className="truncate text-xs text-[#94A3B8]">
+                                    {label}
+                                  </p>
+                                </div>
+                              </button>
+                              <AddToPlaylistButton
+                                track={track}
+                                hoverReveal
+                                className="shrink-0"
                               />
-                              <div className="min-w-0 flex-1">
-                                <p className="truncate text-sm font-medium text-white">
-                                  {track.name}
-                                </p>
-                                <p className="truncate text-xs text-[#94A3B8]">
-                                  {label}
-                                </p>
-                              </div>
                               <span className="shrink-0 tabular-nums font-mono text-xs text-[#94A3B8]">
                                 {formatDuration(track.duration_ms)}
                               </span>
-                            </button>
+                            </div>
                           </li>
                         )
                       })}

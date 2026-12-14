@@ -379,6 +379,16 @@ export function TrackRow({
 
               <button
                 type="button"
+                className={`${actionBtnClass} opacity-100 sm:opacity-0 sm:group-hover:opacity-100`}
+                onClick={handleAddToPlaylist}
+                aria-label="Adicionar à playlist"
+                title="Adicionar à playlist"
+              >
+                <FolderPlus className="h-4 w-4" strokeWidth={ICON_STROKE} />
+              </button>
+
+              <button
+                type="button"
                 className={`${actionBtnClass} hidden items-center sm:flex ${
                   commentsOpen
                     ? 'text-cyan-400 opacity-100'
@@ -572,13 +582,6 @@ export function TrackRow({
         open={playlistModalOpen}
         track={track}
         onClose={() => setPlaylistModalOpen(false)}
-        onAdded={(playlistName) =>
-          showToast({
-            title: 'Playlist atualizada',
-            subtitle: `Adicionada a "${playlistName}"`,
-            variant: 'success',
-          })
-        }
       />
     </div>
   )

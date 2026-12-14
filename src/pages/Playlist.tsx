@@ -1,19 +1,30 @@
-import { Clock3, Play } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Check, Clock3, Play, Plus, Search, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
+import { showToast } from '../components/AzuriToast'
 import { CoverImage } from '../components/CoverImage'
 import { PlaylistCover } from '../components/PlaylistCover'
 import {
+  addTrackToPlaylist,
+  getLikedTracks,
   getPlaylistById,
+  isTrackInPlaylist,
+  removeTrackFromPlaylist,
   subscribeLibraryUpdates,
+  type LibraryTrack,
 } from '../services/libraryStorage'
 import { recordListeningPlay } from '../services/listeningHistory'
 import {
   getPlaylistDetails,
+  searchTracksByQuery,
   type SpotifyPlaylistDetails,
+  type SpotifyTrack,
 } from '../services/spotify'
 import { getUserProfile } from '../services/userProfileService'
-import { usePlayerStore } from '../store/usePlayerStore'
+import {
+  usePlayerStore,
+  type PlayerTrack,
+} from '../store/usePlayerStore'
 import { formatHandle } from '../utils/userIdentity'
 
 function toSpotifyPlaylistDetails(
@@ -46,7 +57,28 @@ function toSpotifyPlaylistDetails(
   }
 }
 
+function spotifyTrackToPlayerTrack(track: SpotifyTrack): PlayerTrack {
+  return {
+    id: track.id,
+    name: track.name,
+    artists:
+      track.artists.length > 0
+        ? track.artists.map((artist) => ({
+            id: artist.id,
+            name: artist.name,
+          }))
+        : [{ name: track.artistName }],
+    album: {
+      name: track.albumName,
+      release_date: track.albumReleaseDate,
+      images: track.albumCoverUrl ? [{ url: track.albumCoverUrl }] : [],
+    },
+    duration_ms: track.durationMs,
+  }
+}
+
 const ICON_STROKE = 1.5
+const SEARCH_DEBOUNCE_MS = 400
 
 function formatDuration(ms: number) {
   const totalSeconds = Math.floor(ms / 1000)
@@ -100,13 +132,46 @@ function PlaylistSkeleton() {
   )
 }
 
+type SearchHit = {
+  track: PlayerTrack
+  coverUrl?: string
+  source: 'local' | 'catalog'
+}
+
+function searchLocalTracks(query: string): SearchHit[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return []
+
+  const hits: SearchHit[] = []
+  const seen = new Set<string>()
+
+  for (const track of getLikedTracks()) {
+    const blob = `${track.name} ${track.artists.map((a) => a.name).join(' ')}`.toLowerCase()
+    if (!blob.includes(q) || seen.has(track.id)) continue
+    seen.add(track.id)
+    hits.push({
+      track,
+      coverUrl: track.album?.images?.[0]?.url,
+      source: 'local',
+    })
+  }
+
+  return hits
+}
+
 export function Playlist() {
   const { id } = useParams<{ id: string }>()
   const playTrack = usePlayerStore((state) => state.playTrack)
 
   const [playlist, setPlaylist] = useState<SpotifyPlaylistDetails | null>(null)
+  const [isLocal, setIsLocal] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+
+  const [findQuery, setFindQuery] = useState('')
+  const [findResults, setFindResults] = useState<SearchHit[]>([])
+  const [findLoading, setFindLoading] = useState(false)
+  const [justAddedIds, setJustAddedIds] = useState<Set<string>>(() => new Set())
 
   useEffect(() => {
     if (!id) return
@@ -122,6 +187,7 @@ export function Playlist() {
         if (local) {
           if (!cancelled) {
             setPlaylist(toSpotifyPlaylistDetails(local))
+            setIsLocal(true)
             setIsLoading(false)
           }
           return
@@ -129,6 +195,7 @@ export function Playlist() {
 
         const data = await getPlaylistDetails(id!)
         if (!cancelled) {
+          setIsLocal(false)
           if (!data) {
             setPlaylist(null)
             setError('Erro ao carregar playlist')
@@ -151,7 +218,10 @@ export function Playlist() {
 
     const unsubscribe = subscribeLibraryUpdates(() => {
       const local = getPlaylistById(id!)
-      if (local) setPlaylist(toSpotifyPlaylistDetails(local))
+      if (local) {
+        setPlaylist(toSpotifyPlaylistDetails(local))
+        setIsLocal(true)
+      }
     })
 
     return () => {
@@ -160,12 +230,66 @@ export function Playlist() {
     }
   }, [id])
 
+  useEffect(() => {
+    if (!isLocal || !id) {
+      setFindResults([])
+      return
+    }
+
+    const q = findQuery.trim()
+    if (q.length < 2) {
+      setFindResults([])
+      setFindLoading(false)
+      return
+    }
+
+    let cancelled = false
+    setFindLoading(true)
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const localHits = searchLocalTracks(q)
+          const catalog = await searchTracksByQuery(q, 12)
+          if (cancelled) return
+
+          const seen = new Set(localHits.map((hit) => hit.track.id))
+          const catalogHits: SearchHit[] = catalog
+            .filter((track) => !seen.has(track.id))
+            .map((track) => ({
+              track: spotifyTrackToPlayerTrack(track),
+              coverUrl: track.albumCoverUrl,
+              source: 'catalog' as const,
+            }))
+
+          setFindResults([...localHits, ...catalogHits].slice(0, 20))
+        } catch {
+          if (!cancelled) {
+            setFindResults(searchLocalTracks(q))
+          }
+        } finally {
+          if (!cancelled) setFindLoading(false)
+        }
+      })()
+    }, SEARCH_DEBOUNCE_MS)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [findQuery, isLocal, id])
+
   const trackItems = playlist?.tracks?.items ?? []
   const trackCount =
     playlist?.tracks?.total ?? playlist?.tracks?.items?.length ?? 0
   const playlistQueue = trackItems
     .map((item) => item.track)
     .filter((track): track is NonNullable<typeof track> => track != null)
+
+  const playlistTrackIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const track of playlistQueue) ids.add(track.id)
+    return ids
+  }, [playlistQueue])
 
   function playFromPlaylist(
     track: (typeof playlistQueue)[number],
@@ -181,6 +305,44 @@ export function Playlist() {
       })
     }
     void playTrack(track, queue)
+  }
+
+  function handleRemoveTrack(trackId: string, trackName: string) {
+    if (!id || !isLocal) return
+    const removed = removeTrackFromPlaylist(id, trackId)
+    if (!removed) return
+    setJustAddedIds((prev) => {
+      if (!prev.has(trackId)) return prev
+      const next = new Set(prev)
+      next.delete(trackId)
+      return next
+    })
+    showToast({
+      title: `Removida de ${playlist?.name ?? 'playlist'}`,
+      subtitle: trackName,
+      variant: 'success',
+    })
+  }
+
+  function handleAddSearchHit(hit: SearchHit) {
+    if (!id || !isLocal) return
+    const already =
+      isTrackInPlaylist(id, hit.track.id) || playlistTrackIds.has(hit.track.id)
+    if (already) {
+      setJustAddedIds((prev) => new Set(prev).add(hit.track.id))
+      return
+    }
+
+    const track: LibraryTrack = hit.track
+    const added = addTrackToPlaylist(id, track)
+    if (!added) return
+
+    setJustAddedIds((prev) => new Set(prev).add(hit.track.id))
+    showToast({
+      title: `Adicionada a ${playlist?.name ?? 'playlist'}`,
+      subtitle: hit.track.name,
+      variant: 'success',
+    })
   }
 
   return (
@@ -223,11 +385,18 @@ export function Playlist() {
             </div>
           </header>
 
-          <section className="px-2 pb-8 md:px-6">
-            <div className="grid grid-cols-[28px_minmax(0,1fr)_48px] gap-3 border-b border-white/10 px-3 pb-2 text-xs font-medium uppercase tracking-wider text-[#94A3B8] sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
+          <section className="px-2 pb-4 md:px-6">
+            <div
+              className={`grid grid-cols-[28px_minmax(0,1fr)_48px] gap-3 border-b border-white/10 px-3 pb-2 text-xs font-medium uppercase tracking-wider text-[#94A3B8] ${
+                isLocal
+                  ? 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_56px_72px]'
+                  : 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]'
+              }`}
+            >
               <span className="text-center">#</span>
               <span>Título</span>
               <span className="hidden sm:block">Artista</span>
+              {isLocal ? <span className="hidden sm:block" aria-hidden /> : null}
               <span className="flex justify-end">
                 <Clock3 className="size-4" strokeWidth={ICON_STROKE} />
               </span>
@@ -246,20 +415,18 @@ export function Playlist() {
                 return (
                   <li
                     key={`${track.id}-${index}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      playFromPlaylist(track)
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault()
-                        playFromPlaylist(track)
-                      }
-                    }}
-                    className="group grid cursor-pointer grid-cols-[28px_minmax(0,1fr)_48px] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
+                    className={`group grid grid-cols-[28px_minmax(0,1fr)_48px] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 ${
+                      isLocal
+                        ? 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_56px_72px]'
+                        : 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]'
+                    }`}
                   >
-                    <div className="relative flex h-8 items-center justify-center">
+                    <button
+                      type="button"
+                      onClick={() => playFromPlaylist(track)}
+                      className="relative flex h-8 items-center justify-center"
+                      aria-label={`Tocar ${track.name}`}
+                    >
                       <span className="text-sm text-[#94A3B8] group-hover:hidden">
                         {index + 1}
                       </span>
@@ -270,9 +437,13 @@ export function Playlist() {
                           fill="currentColor"
                         />
                       </span>
-                    </div>
+                    </button>
 
-                    <div className="flex min-w-0 items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => playFromPlaylist(track)}
+                      className="flex min-w-0 items-center gap-3 text-left"
+                    >
                       <CoverImage
                         src={coverUrl}
                         alt={track.name}
@@ -287,15 +458,50 @@ export function Playlist() {
                           {artistName}
                         </p>
                       </div>
-                    </div>
+                    </button>
 
                     <p className="hidden truncate text-sm text-[#94A3B8] sm:block">
                       {artistName}
                     </p>
 
-                    <p className="text-right text-sm tabular-nums text-[#94A3B8]">
-                      {formatDuration(track.duration_ms)}
-                    </p>
+                    {isLocal ? (
+                      <div className="hidden justify-end sm:flex">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleRemoveTrack(track.id, track.name)
+                          }
+                          aria-label={`Remover ${track.name} da playlist`}
+                          className="rounded-full p-1.5 text-[#94A3B8] opacity-0 transition-all hover:bg-white/5 hover:text-red-400 group-hover:opacity-100"
+                        >
+                          <Trash2
+                            className="size-4"
+                            strokeWidth={ICON_STROKE}
+                          />
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <div className="flex items-center justify-end gap-1">
+                      {isLocal ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleRemoveTrack(track.id, track.name)
+                          }
+                          aria-label={`Remover ${track.name} da playlist`}
+                          className="rounded-full p-1.5 text-[#94A3B8] transition-colors hover:bg-white/5 hover:text-red-400 sm:hidden"
+                        >
+                          <Trash2
+                            className="size-3.5"
+                            strokeWidth={ICON_STROKE}
+                          />
+                        </button>
+                      ) : null}
+                      <p className="text-right text-sm tabular-nums text-[#94A3B8]">
+                        {formatDuration(track.duration_ms)}
+                      </p>
+                    </div>
                   </li>
                 )
               })}
@@ -303,11 +509,110 @@ export function Playlist() {
 
             {trackItems.length === 0 && (
               <p className="px-3 pt-6 text-sm text-[#94A3B8]">
-                Esta playlist ainda não tem faixas. Use &quot;Adicionar à
-                Playlist&quot; numa faixa para começar.
+                Esta playlist ainda não tem faixas. Busque músicas abaixo ou use
+                &quot;Adicionar à Playlist&quot; numa faixa para começar.
               </p>
             )}
           </section>
+
+          {isLocal && (
+            <section className="border-t border-white/10 px-4 pt-6 pb-10 md:px-8">
+              <h2 className="mb-1 text-xl font-bold text-[#F8FAFC]">
+                Encontrar músicas para esta playlist
+              </h2>
+              <p className="mb-4 text-sm text-[#94A3B8]">
+                Busque nas suas curtidas e no catálogo para adicionar faixas.
+              </p>
+
+              <label className="relative mb-4 block max-w-xl">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[#94A3B8]"
+                  strokeWidth={ICON_STROKE}
+                />
+                <input
+                  type="search"
+                  value={findQuery}
+                  onChange={(event) => setFindQuery(event.target.value)}
+                  placeholder="Buscar músicas..."
+                  className="w-full rounded-full border border-white/10 bg-black/30 py-2.5 pr-4 pl-10 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
+                  aria-label="Buscar músicas para esta playlist"
+                />
+              </label>
+
+              {findLoading && (
+                <p className="text-sm text-[#94A3B8]">Buscando...</p>
+              )}
+
+              {!findLoading && findQuery.trim().length >= 2 && findResults.length === 0 && (
+                <p className="text-sm text-[#94A3B8]">
+                  Nenhuma música encontrada para &quot;{findQuery.trim()}&quot;.
+                </p>
+              )}
+
+              <ul className="max-w-2xl space-y-1">
+                {findResults.map((hit) => {
+                  const artistsLabel =
+                    hit.track.artists?.map((a) => a.name).join(', ') ||
+                    'Artista'
+                  const alreadyIn =
+                    playlistTrackIds.has(hit.track.id) ||
+                    justAddedIds.has(hit.track.id) ||
+                    (id ? isTrackInPlaylist(id, hit.track.id) : false)
+
+                  return (
+                    <li
+                      key={`${hit.source}-${hit.track.id}`}
+                      className="flex items-center gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-white/5"
+                    >
+                      <CoverImage
+                        src={hit.coverUrl}
+                        alt={hit.track.name}
+                        className="size-10 shrink-0 rounded"
+                        iconClassName="size-4"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium text-[#F8FAFC]">
+                          {hit.track.name}
+                        </p>
+                        <p className="truncate text-xs text-[#94A3B8]">
+                          {artistsLabel}
+                          {hit.source === 'local' ? ' · Curtidas' : ''}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={alreadyIn}
+                        onClick={() => handleAddSearchHit(hit)}
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          alreadyIn
+                            ? 'border border-cyan-400/40 bg-cyan-400/10 text-cyan-300'
+                            : 'border border-white/15 text-[#F8FAFC] hover:border-cyan-400/50 hover:text-cyan-300'
+                        }`}
+                      >
+                        {alreadyIn ? (
+                          <>
+                            <Check
+                              className="size-3.5"
+                              strokeWidth={ICON_STROKE}
+                            />
+                            Adicionada
+                          </>
+                        ) : (
+                          <>
+                            <Plus
+                              className="size-3.5"
+                              strokeWidth={ICON_STROKE}
+                            />
+                            Adicionar
+                          </>
+                        )}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
         </>
       )}
     </div>

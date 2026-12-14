@@ -1,14 +1,22 @@
-import { ListMusic, Plus, X } from 'lucide-react'
-import { useEffect, useState, type FormEvent, type MouseEvent } from 'react'
+import { Check, ListMusic, Plus, Search, X } from 'lucide-react'
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+} from 'react'
 import { createPortal } from 'react-dom'
 import {
-  addTrackToPlaylist,
   createPlaylist,
   getPlaylists,
+  isTrackInPlaylist,
   subscribeLibraryUpdates,
+  toggleTrackInPlaylist,
   type LibraryTrack,
   type UserPlaylist,
 } from '../services/libraryStorage'
+import { showToast } from './AzuriToast'
 import { PlaylistCover } from './PlaylistCover'
 
 const ICON_STROKE = 1.5
@@ -18,6 +26,7 @@ type AddToPlaylistModalProps = {
   track: LibraryTrack
   onClose: () => void
   onAdded?: (playlistName: string) => void
+  onRemoved?: (playlistName: string) => void
 }
 
 export function AddToPlaylistModal({
@@ -25,13 +34,18 @@ export function AddToPlaylistModal({
   track,
   onClose,
   onAdded,
+  onRemoved,
 }: AddToPlaylistModalProps) {
   const [playlists, setPlaylists] = useState<UserPlaylist[]>(() => getPlaylists())
+  const [filter, setFilter] = useState('')
+  const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
 
   useEffect(() => {
     if (!open) return
     setPlaylists(getPlaylists())
+    setFilter('')
+    setCreating(false)
     setNewName('')
 
     return subscribeLibraryUpdates(() => {
@@ -56,18 +70,38 @@ export function AddToPlaylistModal({
     }
   }, [open, onClose])
 
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return playlists
+    return playlists.filter((playlist) =>
+      playlist.name.toLowerCase().includes(q),
+    )
+  }, [filter, playlists])
+
   if (!open || typeof document === 'undefined') return null
 
-  function refresh() {
-    setPlaylists(getPlaylists())
-  }
-
-  function handleAdd(playlist: UserPlaylist, event: MouseEvent) {
+  function handleToggle(playlist: UserPlaylist, event: MouseEvent) {
     event.stopPropagation()
-    addTrackToPlaylist(playlist.id, track)
-    onAdded?.(playlist.name)
-    refresh()
-    onClose()
+    const result = toggleTrackInPlaylist(playlist.id, track)
+    if (!result) return
+
+    setPlaylists(getPlaylists())
+
+    if (result === 'added') {
+      showToast({
+        title: `Adicionada a ${playlist.name}`,
+        subtitle: track.name,
+        variant: 'success',
+      })
+      onAdded?.(playlist.name)
+    } else {
+      showToast({
+        title: `Removida de ${playlist.name}`,
+        subtitle: track.name,
+        variant: 'success',
+      })
+      onRemoved?.(playlist.name)
+    }
   }
 
   function handleCreate(event: FormEvent) {
@@ -77,12 +111,22 @@ export function AddToPlaylistModal({
     if (!trimmed) return
 
     const playlist = createPlaylist(trimmed)
-    addTrackToPlaylist(playlist.id, track)
+    toggleTrackInPlaylist(playlist.id, track)
+    setPlaylists(getPlaylists())
+    showToast({
+      title: `Adicionada a ${playlist.name}`,
+      subtitle: track.name,
+      variant: 'success',
+    })
     onAdded?.(playlist.name)
     setNewName('')
-    refresh()
+    setCreating(false)
     onClose()
   }
+
+  const artistsLabel =
+    track.artists?.map((artist) => artist.name).filter(Boolean).join(', ') ||
+    'Artista'
 
   return createPortal(
     <div
@@ -96,7 +140,7 @@ export function AddToPlaylistModal({
       }}
     >
       <div
-        className="flex max-h-[90dvh] w-[calc(100vw-2rem)] max-lg:max-h-[88dvh] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl sm:max-w-sm"
+        className="flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl max-lg:max-h-[88dvh] sm:max-w-sm"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
@@ -112,64 +156,134 @@ export function AddToPlaylistModal({
               event.stopPropagation()
               onClose()
             }}
-            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors max-lg:p-2.5 hover:bg-white/10 hover:text-white"
+            className="shrink-0 rounded-full p-1.5 text-gray-400 transition-colors hover:bg-white/10 hover:text-white max-lg:p-2.5"
             aria-label="Fechar"
           >
             <X className="h-4 w-4" strokeWidth={ICON_STROKE} />
           </button>
         </div>
 
-        <p className="mb-3 shrink-0 truncate text-xs text-gray-400">{track.name}</p>
+        <p className="mb-1 shrink-0 truncate text-sm font-medium text-[#F8FAFC]">
+          {track.name}
+        </p>
+        <p className="mb-4 shrink-0 truncate text-xs text-[#94A3B8]">
+          {artistsLabel}
+        </p>
 
-        <form onSubmit={handleCreate} className="mb-4 flex shrink-0 gap-2">
-          <input
-            type="text"
-            value={newName}
-            onChange={(event) => setNewName(event.target.value)}
-            placeholder="Nova playlist..."
-            className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
+        <label className="relative mb-3 block shrink-0">
+          <Search
+            className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[#94A3B8]"
+            strokeWidth={ICON_STROKE}
           />
+          <input
+            type="search"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder="Filtrar playlists..."
+            className="w-full rounded-xl border border-white/10 bg-black/40 py-2.5 pr-3 pl-10 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
+            aria-label="Filtrar playlists"
+          />
+        </label>
+
+        {creating ? (
+          <form onSubmit={handleCreate} className="mb-3 flex shrink-0 gap-2">
+            <input
+              type="text"
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+              placeholder="Nome da nova playlist..."
+              autoFocus
+              className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none placeholder:text-gray-500 focus:border-cyan-400"
+            />
+            <button
+              type="submit"
+              disabled={!newName.trim()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-cyan-400 px-3 py-2 text-xs font-bold text-black transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Criar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreating(false)
+                setNewName('')
+              }}
+              className="shrink-0 rounded-xl px-2 text-xs text-[#94A3B8] transition-colors hover:text-white"
+            >
+              Cancelar
+            </button>
+          </form>
+        ) : (
           <button
-            type="submit"
-            disabled={!newName.trim()}
-            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-cyan-400 px-3 py-2 text-xs font-bold text-black transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
+            type="button"
+            onClick={() => setCreating(true)}
+            className="mb-3 flex w-full shrink-0 items-center gap-2 rounded-xl border border-dashed border-cyan-400/35 bg-cyan-400/5 px-3 py-2.5 text-left text-sm font-medium text-cyan-300 transition-colors hover:border-cyan-400/60 hover:bg-cyan-400/10"
           >
-            <Plus className="h-3.5 w-3.5" strokeWidth={ICON_STROKE} />
-            Criar
+            <Plus className="size-4 shrink-0" strokeWidth={ICON_STROKE} />
+            + Criar nova playlist
           </button>
-        </form>
+        )}
 
         <ul className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-1 sm:max-h-64">
-          {playlists.map((playlist) => (
-            <li key={playlist.id}>
-              <button
-                type="button"
-                onClick={(event) => handleAdd(playlist, event)}
-                className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/5"
-              >
-                {playlist.coverUrl ? (
-                  <PlaylistCover
-                    coverUrl={playlist.coverUrl}
-                    alt=""
-                    className="h-10 w-10 shrink-0 rounded-md"
-                  />
-                ) : (
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-white/5 text-cyan-400">
-                    <ListMusic className="h-4 w-4" strokeWidth={ICON_STROKE} />
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-white">
-                    {playlist.name}
-                  </p>
-                  <p className="truncate text-xs text-gray-400">
-                    {playlist.tracks.length}{' '}
-                    {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
-                  </p>
-                </div>
-              </button>
+          {filtered.length === 0 ? (
+            <li className="px-2 py-6 text-center text-sm text-[#94A3B8]">
+              {playlists.length === 0
+                ? 'Nenhuma playlist ainda. Crie a primeira acima.'
+                : 'Nenhuma playlist corresponde ao filtro.'}
             </li>
-          ))}
+          ) : (
+            filtered.map((playlist) => {
+              const inPlaylist = isTrackInPlaylist(playlist.id, track.id)
+              return (
+                <li key={playlist.id}>
+                  <button
+                    type="button"
+                    onClick={(event) => handleToggle(playlist, event)}
+                    aria-pressed={inPlaylist}
+                    className={`flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition-colors hover:bg-white/5 ${
+                      inPlaylist ? 'bg-cyan-400/5' : ''
+                    }`}
+                  >
+                    {playlist.coverUrl ? (
+                      <PlaylistCover
+                        coverUrl={playlist.coverUrl}
+                        alt=""
+                        className="h-10 w-10 shrink-0 rounded-md"
+                      />
+                    ) : (
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-white/5 text-cyan-400">
+                        <ListMusic
+                          className="h-4 w-4"
+                          strokeWidth={ICON_STROKE}
+                        />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-white">
+                        {playlist.name}
+                      </p>
+                      <p className="truncate text-xs text-gray-400">
+                        {playlist.tracks.length}{' '}
+                        {playlist.tracks.length === 1 ? 'faixa' : 'faixas'}
+                      </p>
+                    </div>
+                    {inPlaylist ? (
+                      <span
+                        className="flex size-6 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19]"
+                        aria-label="Já na playlist"
+                      >
+                        <Check className="size-3.5" strokeWidth={2.5} />
+                      </span>
+                    ) : (
+                      <span className="flex size-6 shrink-0 items-center justify-center rounded-full border border-white/15 text-[#94A3B8]">
+                        <Plus className="size-3.5" strokeWidth={ICON_STROKE} />
+                      </span>
+                    )}
+                  </button>
+                </li>
+              )
+            })
+          )}
         </ul>
       </div>
     </div>,
