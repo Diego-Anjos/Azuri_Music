@@ -114,6 +114,52 @@ const lyricsMemoryCache = new Map<
 /** Timeout interno do POST /api/lyrics/ai-sync (não herda AbortSignal do React). */
 const AI_SYNC_TIMEOUT_MS = 60_000
 
+/**
+ * Disparado quando /api/lyrics/ai-sync substitui timestamps proporcionais.
+ * LyricsView escuta para recalcular o verso ativo no currentTime atual.
+ */
+export const AI_LYRICS_SYNCED_EVENT = 'azuri:ai-lyrics-synced'
+
+export type AiLyricsSyncedDetail = {
+  trackId: string
+  lyrics: LyricsResult
+}
+
+function notifyAiLyricsSynced(trackId: string, lyrics: LyricsResult) {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent<AiLyricsSyncedDetail>(AI_LYRICS_SYNCED_EVENT, {
+      detail: { trackId, lyrics },
+    }),
+  )
+}
+
+/** Normaliza tempos da IA: ms→s se necessário + monotonia mínima. */
+function normalizeAiSyncedLineTimes(
+  lines: LyricLine[],
+  durationSec?: number,
+): LyricLine[] {
+  if (lines.length === 0) return lines
+  const dur = durationSec && durationSec > 0 ? durationSec : null
+  const minGap = 0.15
+  let prev = -minGap
+  return lines.map((line, idx) => {
+    let time = Number(line.time)
+    if (!Number.isFinite(time) || time < 0) time = prev + minGap
+    if (dur != null && time > dur * 2) time = time / 1000
+    if (time <= prev + minGap) time = prev + minGap
+    if (dur != null && time > dur) time = dur
+    const remaining = lines.length - idx - 1
+    if (dur != null) {
+      const maxAllowed = dur - remaining * minGap
+      if (time > maxAllowed) time = Math.max(prev + minGap, maxAllowed)
+    }
+    time = Number(time.toFixed(2))
+    prev = time
+    return { ...line, time }
+  })
+}
+
 function readMemoryLyrics(trackId: string): LyricsResult | null {
   const entry = lyricsMemoryCache.get(trackId)
   if (!entry) return null
@@ -2505,7 +2551,7 @@ export async function syncLyricsWithGemini(
 
       const syncedLines = data.syncedLines
         .map((line) => ({
-          time: Number(Number(line.time).toFixed(2)),
+          time: Number(line.time),
           text: String(line.text ?? '').trim(),
         }))
         .filter(
@@ -2520,10 +2566,13 @@ export async function syncLyricsWithGemini(
         }
       }
 
-      const aligned = syncedLines.slice(0, lines.length).map((line, index) => ({
-        time: line.time,
-        text: lines[index] ?? line.text,
-      }))
+      const aligned = normalizeAiSyncedLineTimes(
+        syncedLines.slice(0, lines.length).map((line, index) => ({
+          time: line.time,
+          text: lines[index] ?? line.text,
+        })),
+        durationSec,
+      )
 
       if (
         durationSec &&
@@ -2563,6 +2612,8 @@ export async function syncLyricsWithGemini(
         ),
         lyrics,
       )
+      writeMemoryLyrics(track.id, lyrics)
+      notifyAiLyricsSynced(track.id, lyrics)
 
       lyricsDebug('backend.ai-sync', 'hit', {
         lines: aligned.length,

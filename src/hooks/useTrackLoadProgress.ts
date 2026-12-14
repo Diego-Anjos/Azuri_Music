@@ -58,7 +58,9 @@ export function useTrackLoadProgress() {
 
     const usingLocalAudio = Boolean(localAudioUrl)
     const youtubeEmbedActive =
-      !usingLocalAudio && Boolean(youtubeVideoId) && !isVideoMode
+      !usingLocalAudio &&
+      Boolean(youtubeVideoId) &&
+      !(isVideoMode && Boolean(usePlayerStore.getState().currentVideoId))
 
     // Sem fonte ainda (resolve em andamento) — o store anima 15→45
     if (!usingLocalAudio && !youtubeEmbedActive) return

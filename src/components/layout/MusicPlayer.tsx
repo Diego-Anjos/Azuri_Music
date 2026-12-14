@@ -1260,8 +1260,12 @@ function MusicPlayerInner({
     0,
   )
 
+  // Mantém youtube-embed ativo no Clipe + Letra se ainda não há clipe
+  // (continua getCurrentTime); só cede quando o ReactPlayer do clipe assume.
   const youtubeEmbedActive =
-    !usingLocalAudio && Boolean(youtubeVideoId) && !isVideoMode
+    !usingLocalAudio &&
+    Boolean(youtubeVideoId) &&
+    !(isVideoMode && Boolean(currentVideoId))
 
   useYoutubeEmbedPlayback({
     active: youtubeEmbedActive,

@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -55,9 +57,13 @@ const MAX_GEMINI_ATTEMPTS = 2
 const GEMINI_SYNC_TIMEOUT_MS = 8_000
 /** Alinhamento real com áudio (POST /api/lyrics/ai-sync) — cabe no timeout 60s do frontend. */
 const GEMINI_AUDIO_SYNC_TIMEOUT_MS = 35_000
-/** Orçamento rígido: download/preparo de áudio para análise. */
-const AUDIO_CAPTURE_TIMEOUT_MS = 15_000
+/** Orçamento: yt-dlp download (≤25s) + ffmpeg local. */
+const AUDIO_CAPTURE_TIMEOUT_MS = 35_000
 const AUDIO_CACHE_TTL_MS = 30 * 60 * 1000
+/** Download yt-dlp → arquivo em /tmp (sem pipe para ffmpeg). */
+const AI_SYNC_YTDLP_DOWNLOAD_TIMEOUT_MS = 25_000
+/** Gap mínimo na resposta de /api/lyrics/ai-sync. */
+const AI_SYNC_RESPONSE_MIN_GAP_SEC = 0.15
 /**
  * Cadeia de fallback Gemini.
  * gemini-2.0-flash / gemini-2.5-flash-lite → 404 NOT_FOUND — não reintroduzir.
@@ -69,8 +75,10 @@ const GEMINI_MODEL_CHAIN = [
 ] as const
 /** 503/429: espera antes da única retentativa no mesmo modelo, depois próximo. */
 const GEMINI_RETRY_DELAY_MS = 600
-/** yt-dlp: áudio leve para Gemini (mono 16kHz/32k via ffmpeg). */
-const AI_SYNC_YTDLP_FORMAT = 'ba[abr<=64]/ba'
+/** yt-dlp -g / legado. */
+const AI_SYNC_YTDLP_FORMAT = 'ba[abr<=96]/ba'
+/** Download para arquivo temporário (antes do ffmpeg). */
+const AI_SYNC_YTDLP_DOWNLOAD_FORMAT = 'ba[abr<=96]/ba'
 /** Clientes YouTube resilientes (anti-bot / 404 de web). */
 const AI_SYNC_YT_EXTRACTOR_ARGS = 'youtube:player_client=android,ios'
 /** Temp do SO — nunca grava .mp3/.part dentro do projeto. */
@@ -459,6 +467,7 @@ function resolveDirectAudioUrl(videoUrl: string): Promise<string> {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    swallowStreamErrors(child.stdin, child.stdout, child.stderr)
 
     let stdout = ''
     let stderr = ''
@@ -500,6 +509,21 @@ function safeUnlink(path: string) {
   }
 }
 
+/** Evita uncaughtException: write EPIPE em stdin/stdout de child processes. */
+function swallowStreamErrors(
+  ...streams: Array<NodeJS.ReadableStream | NodeJS.WritableStream | null | undefined>
+) {
+  for (const stream of streams) {
+    stream?.on('error', () => {
+      /* ignore EPIPE / ECONNRESET */
+    })
+  }
+}
+
+function isSoundCloudMediaUrl(url: string): boolean {
+  return /soundcloud\.com|sndcdn\.com|soundcloud\.cloud/i.test(url)
+}
+
 function runFfmpegToMonoFile(
   args: string[],
   outPath: string,
@@ -514,7 +538,14 @@ function runFfmpegToMonoFile(
       windowsHide: true,
       stdio: ['ignore', 'ignore', 'pipe'],
     })
+    swallowStreamErrors(ff.stdin, ff.stdout, ff.stderr)
     let err = ''
+    let settled = false
+    const settle = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
     ff.stderr.on('data', (chunk: Buffer) => {
       err += chunk.toString('utf8')
     })
@@ -524,26 +555,32 @@ function runFfmpegToMonoFile(
       } catch {
         /* ignore */
       }
-      reject(new Error('audio.extract aborted'))
+      settle(() => reject(new Error('audio.extract aborted')))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
-    ff.on('error', reject)
+    ff.on('error', (error) => settle(() => reject(error)))
     ff.on('close', (code) => {
       signal?.removeEventListener('abort', onAbort)
       if (code === 0 && existsSync(outPath)) {
-        resolvePromise()
+        settle(() => resolvePromise())
         return
       }
-      reject(
-        new Error(`ffmpeg falhou (code=${code}): ${err.trim().slice(0, 200)}`),
+      settle(() =>
+        reject(
+          new Error(`ffmpeg falhou (code=${code}): ${err.trim().slice(0, 200)}`),
+        ),
       )
     })
   })
 }
 
-function runYtDlpPipedToMonoFile(
+/**
+ * Baixa áudio com yt-dlp para arquivo em /tmp (sem pipe para ffmpeg).
+ * Timeout rígido 25s. Formato leve ba[abr<=96]/ba.
+ */
+function downloadYtDlpToTempFile(
   sourceUrl: string,
-  outPath: string,
+  rawPath: string,
   signal?: AbortSignal,
   options?: { youtube?: boolean },
 ): Promise<void> {
@@ -554,7 +591,8 @@ function runYtDlpPipedToMonoFile(
     }
 
     const isYoutube =
-      options?.youtube === true || /youtube\.com|youtu\.be|ytsearch/i.test(sourceUrl)
+      options?.youtube === true ||
+      /youtube\.com|youtu\.be|ytsearch/i.test(sourceUrl)
 
     const ytdlp = spawn(
       'python',
@@ -562,12 +600,14 @@ function runYtDlpPipedToMonoFile(
         '-m',
         'yt_dlp',
         '-f',
-        AI_SYNC_YTDLP_FORMAT,
+        AI_SYNC_YTDLP_DOWNLOAD_FORMAT,
         '-o',
-        '-',
+        rawPath,
         '--no-playlist',
         '--no-warnings',
         '--no-part',
+        '--socket-timeout',
+        '15',
         '--paths',
         `temp:${AI_SYNC_TMP_DIR}`,
         ...(isYoutube
@@ -582,15 +622,143 @@ function runYtDlpPipedToMonoFile(
       },
     )
 
-    const ff = spawn(
-      ffmpegPath,
+    swallowStreamErrors(ytdlp.stdin, ytdlp.stdout, ytdlp.stderr)
+
+    let stderr = ''
+    let settled = false
+    const settle = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        ytdlp.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      settle(() =>
+        reject(
+          new Error(
+            `yt-dlp download timeout (${AI_SYNC_YTDLP_DOWNLOAD_TIMEOUT_MS}ms)`,
+          ),
+        ),
+      )
+    }, AI_SYNC_YTDLP_DOWNLOAD_TIMEOUT_MS)
+
+    const onAbort = () => {
+      try {
+        ytdlp.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      settle(() => reject(new Error('audio.extract aborted')))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    ytdlp.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+    ytdlp.on('error', (error) => settle(() => reject(error)))
+    ytdlp.on('close', (code) => {
+      // rawPath pode ser template %(ext)s — sucesso = exit 0; caller resolve o arquivo
+      if (code === 0) {
+        const exactOk =
+          !rawPath.includes('%') &&
+          existsSync(rawPath) &&
+          statSyncSafe(rawPath) > MIN_AUDIO_BYTES
+        if (exactOk || rawPath.includes('%(ext)s')) {
+          settle(() => resolvePromise())
+          return
+        }
+      }
+      if (isYoutubeBotBlockMessage(stderr)) {
+        markYoutubeBotBlocked('ai-sync yt-dlp download')
+        settle(() => reject(new YoutubeBotBlockError(stderr.trim())))
+        return
+      }
+      settle(() =>
+        reject(
+          new Error(
+            `yt-dlp download falhou (code=${code}): ${stderr.trim().slice(0, 200) || 'sem arquivo'}`,
+          ),
+        ),
+      )
+    })
+  })
+}
+
+function statSyncSafe(path: string): number {
+  try {
+    return statSync(path).size
+  } catch {
+    return 0
+  }
+}
+
+function findAiSyncRawDownload(id: string): string | null {
+  // Preferência .m4a; aceita qualquer extensão que o yt-dlp gravou
+  const preferred = join(AI_SYNC_TMP_DIR, `aisync-raw-${id}.m4a`)
+  if (existsSync(preferred) && statSyncSafe(preferred) > MIN_AUDIO_BYTES) {
+    return preferred
+  }
+  try {
+    const prefix = `aisync-raw-${id}.`
+    const match = readdirSync(AI_SYNC_TMP_DIR).find(
+      (name) => name.startsWith(prefix) && !name.endsWith('.part'),
+    )
+    if (!match) return null
+    const full = join(AI_SYNC_TMP_DIR, match)
+    return statSyncSafe(full) > MIN_AUDIO_BYTES ? full : null
+  } catch {
+    return null
+  }
+}
+
+function cleanupAiSyncRawDownloads(id: string) {
+  try {
+    const prefix = `aisync-raw-${id}.`
+    for (const name of readdirSync(AI_SYNC_TMP_DIR)) {
+      if (name.startsWith(prefix)) safeUnlink(join(AI_SYNC_TMP_DIR, name))
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * yt-dlp → arquivo raw em /tmp → ffmpeg local mono → outMp3.
+ * Sem pipe stdout→stdin (elimina write EPIPE).
+ */
+async function downloadYtDlpThenConvertMono(
+  sourceUrl: string,
+  outMp3: string,
+  cacheTag: string,
+  signal?: AbortSignal,
+  options?: { youtube?: boolean },
+): Promise<void> {
+  const id = `${cacheTag.replace(/[^\w.-]+/g, '_').slice(0, 40)}-${Date.now()}`
+  // Template com %(ext)s; também tenta .m4a fixo (pedido do fluxo)
+  const rawTemplate = join(AI_SYNC_TMP_DIR, `aisync-raw-${id}.%(ext)s`)
+  let rawPath: string | null = null
+
+  try {
+    await downloadYtDlpToTempFile(sourceUrl, rawTemplate, signal, options)
+    rawPath = findAiSyncRawDownload(id)
+    if (!rawPath) {
+      throw new Error('yt-dlp download sem arquivo em /tmp')
+    }
+    await runFfmpegToMonoFile(
       [
         '-hide_banner',
         '-loglevel',
         'error',
         '-y',
         '-i',
-        'pipe:0',
+        rawPath,
         '-vn',
         '-ac',
         '1',
@@ -600,69 +768,20 @@ function runYtDlpPipedToMonoFile(
         '32k',
         '-f',
         'mp3',
-        outPath,
+        outMp3,
       ],
-      { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] },
+      outMp3,
+      signal,
     )
-
-    let yErr = ''
-    let ffErr = ''
-    ytdlp.stderr.on('data', (chunk: Buffer) => {
-      yErr += chunk.toString('utf8')
-    })
-    ff.stderr.on('data', (chunk: Buffer) => {
-      ffErr += chunk.toString('utf8')
-    })
-    ytdlp.stdout.pipe(ff.stdin!)
-
-    const onAbort = () => {
-      try {
-        ytdlp.kill('SIGKILL')
-      } catch {
-        /* ignore */
-      }
-      try {
-        ff.kill('SIGKILL')
-      } catch {
-        /* ignore */
-      }
-      reject(new Error('audio.extract aborted'))
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-
-    ytdlp.on('error', reject)
-    ff.on('error', reject)
-    ytdlp.on('close', (code) => {
-      if (code !== 0 && code != null && isYoutubeBotBlockMessage(yErr)) {
-        markYoutubeBotBlocked('ai-sync yt-dlp extract')
-        reject(new YoutubeBotBlockError(yErr))
-        return
-      }
-      try {
-        ff.stdin?.end()
-      } catch {
-        /* ignore */
-      }
-    })
-    ff.on('close', (code) => {
-      signal?.removeEventListener('abort', onAbort)
-      if (code === 0 && existsSync(outPath)) {
-        resolvePromise()
-        return
-      }
-      reject(
-        new Error(
-          `yt-dlp|ffmpeg falhou (code=${code}): ${(ffErr || yErr).trim().slice(0, 200)}`,
-        ),
-      )
-    })
-  })
+  } finally {
+    cleanupAiSyncRawDownloads(id)
+  }
 }
 
 /**
  * Extrai MP3 mono ultra-leve (16 kHz / 32 kbps) para o Gemini.
- * Fonte: HTTP direto, página YouTube, ytsearch/scsearch (yt-dlp → ffmpeg).
- * Sempre grava em /tmp (SO) e apaga o arquivo após a leitura.
+ * yt-dlp baixa para /tmp primeiro; ffmpeg converte o arquivo local (sem pipe).
+ * Apaga raw + mp3 no finally.
  */
 async function extractUltraLightMonoMp3(options: {
   sourceUrl: string
@@ -673,10 +792,8 @@ async function extractUltraLightMonoMp3(options: {
   const sourceUrl = options.sourceUrl.trim()
   if (!sourceUrl) return null
 
-  const outPath = join(
-    AI_SYNC_TMP_DIR,
-    `aisync-${options.cacheTag.replace(/[^\w.-]+/g, '_').slice(0, 48)}-${Date.now()}.mp3`,
-  )
+  const tag = options.cacheTag.replace(/[^\w.-]+/g, '_').slice(0, 48)
+  const outPath = join(AI_SYNC_TMP_DIR, `aisync-${tag}-${Date.now()}.mp3`)
 
   console.log(
     `[AI-Sync] Extraindo mono 16kHz/32k (${options.label}) → ${outPath}`,
@@ -689,9 +806,13 @@ async function extractUltraLightMonoMp3(options: {
       ) || /^(yt|sc)search\d*:/i.test(sourceUrl)
 
     if (needsYtDlp) {
-      await runYtDlpPipedToMonoFile(sourceUrl, outPath, options.signal, {
-        youtube: /youtube|ytsearch/i.test(sourceUrl),
-      })
+      await downloadYtDlpThenConvertMono(
+        sourceUrl,
+        outPath,
+        tag,
+        options.signal,
+        { youtube: /youtube|ytsearch/i.test(sourceUrl) },
+      )
     } else {
       await runFfmpegToMonoFile(
         [
@@ -779,6 +900,57 @@ async function captureFromYoutubeSearch(
 }
 
 /**
+ * Preferência: URL/ID SoundCloud já resolvido pelo stream resolver.
+ * Só cai em scsearch1 se não houver candidato válido.
+ */
+function resolvePreferredSoundCloudSource(options: {
+  soundcloudUrl?: string
+  streamUrl?: string
+  audioUrl?: string
+}): string | null {
+  const candidates = [
+    options.soundcloudUrl,
+    options.streamUrl,
+    options.audioUrl,
+  ]
+  for (const raw of candidates) {
+    const url = raw?.trim()
+    if (!url) continue
+    if (isSoundCloudMediaUrl(url)) return url
+    // ID numérico SoundCloud (ex.: 123456789) → permalink via api path do yt-dlp
+    if (/^\d{6,12}$/.test(url)) {
+      return `https://api.soundcloud.com/tracks/${url}`
+    }
+  }
+  return null
+}
+
+/** Extrai mono a partir de URL SoundCloud já conhecida (sem scsearch1). */
+async function captureFromResolvedSoundCloud(
+  soundcloudSource: string,
+  cacheTag: string,
+  signal?: AbortSignal,
+): Promise<CapturedAudio | null> {
+  console.log(
+    `[AI-Sync] Reutilizando SoundCloud já resolvido → ${soundcloudSource.slice(0, 100)}`,
+  )
+  try {
+    return await extractUltraLightMonoMp3({
+      sourceUrl: soundcloudSource,
+      label: 'soundcloud-resolved',
+      cacheTag: `sc-res-${cacheTag}`.slice(0, 48),
+      signal,
+    })
+  } catch (error) {
+    console.warn(
+      '[AI-Sync] SoundCloud resolvido falhou:',
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  }
+}
+
+/**
  * Fallback anti-bot: SoundCloud via yt-dlp scsearch1 → mono em /tmp → apaga após ler.
  */
 async function captureFromSoundCloudSearch(
@@ -786,7 +958,17 @@ async function captureFromSoundCloudSearch(
   artist: string,
   cacheTag: string,
   signal?: AbortSignal,
+  preferredUrl?: string | null,
 ): Promise<CapturedAudio | null> {
+  if (preferredUrl) {
+    const resolved = await captureFromResolvedSoundCloud(
+      preferredUrl,
+      cacheTag,
+      signal,
+    )
+    if (resolved) return resolved
+  }
+
   const query = [artist, title].filter(Boolean).join(' ').trim()
   if (!query) return null
 
@@ -894,6 +1076,8 @@ async function captureAudio(options: {
   trackId?: string
   /** Mesmo vídeo/stream já resolvido no player — evita intro diferente. */
   videoId?: string
+  /** Permalink/API SoundCloud já encontrado pelo resolver de stream. */
+  soundcloudUrl?: string
   /** Só baixa /api/stream quando explicitamente permitido (POST /api/lyrics/ai-sync). */
   allowInternalStream?: boolean
   signal?: AbortSignal
@@ -908,6 +1092,7 @@ async function captureAudio(options: {
 
   const hasAudioUrl = Boolean(options.audioUrl?.trim())
   const hasStreamUrl = Boolean(options.streamUrl?.trim())
+  const preferredSoundCloud = resolvePreferredSoundCloudSource(options)
   const preferUrl =
     resolveAudioFetchUrl(options.streamUrl ?? '') ||
     resolveAudioFetchUrl(options.audioUrl)
@@ -938,9 +1123,22 @@ async function captureAudio(options: {
     )
   }
 
+  // 1b) SoundCloud já resolvido (antes de scsearch1 / YouTube search)
+  if (preferredSoundCloud) {
+    const fromSc = await captureFromResolvedSoundCloud(
+      preferredSoundCloud,
+      cacheTag,
+      options.signal,
+    )
+    if (fromSc) {
+      writeAudioBufferCache(bufferKey, fromSc)
+      return fromSc
+    }
+  }
+
   let youtubeBotFailed = false
 
-  // 2) videoId do player → yt-dlp (android,ios) | ffmpeg mono
+  // 2) videoId do player → yt-dlp (android,ios) → arquivo → ffmpeg mono
   const videoId = options.videoId?.trim()
   if (videoId && /^[\w-]{6,20}$/.test(videoId) && !isYoutubeBotBlocked()) {
     try {
@@ -976,7 +1174,7 @@ async function captureAudio(options: {
     }
   }
 
-  // 3) Sem stream/audioUrl: yt-dlp YouTube (android,ios) → mono em /tmp
+  // 3) Sem stream/audioUrl: yt-dlp YouTube → arquivo em /tmp → ffmpeg
   if (!hasAudioUrl && !hasStreamUrl) {
     if (!isYoutubeBotBlocked() && !youtubeBotFailed) {
       try {
@@ -999,13 +1197,14 @@ async function captureAudio(options: {
       }
     }
 
-    // 3b) Anti-bot YouTube → SoundCloud scsearch1 (temp → Gemini → apaga)
+    // 3b) Anti-bot YouTube → SoundCloud (URL resolvida ou scsearch1)
     if (youtubeBotFailed || isYoutubeBotBlocked()) {
       const fromSc = await captureFromSoundCloudSearch(
         options.title,
         options.artist,
         cacheTag,
         options.signal,
+        preferredSoundCloud,
       )
       if (fromSc) {
         writeAudioBufferCache(bufferKey, fromSc)
@@ -1031,6 +1230,7 @@ async function captureAudio(options: {
       options.artist,
       cacheTag,
       options.signal,
+      preferredSoundCloud,
     )
     if (fromSc) {
       writeAudioBufferCache(bufferKey, fromSc)
@@ -1164,8 +1364,10 @@ export function buildProportionalSyncedLines(
 }
 
 /**
- * Normaliza timestamps Gemini: estritamente crescentes (gap ≥ 0.6s),
- * nunca ultrapassam durationSeconds − 2, última linha 6–12s antes do fim.
+ * Normaliza timestamps da IA para /api/lyrics/ai-sync:
+ * - segundos numéricos (se time > duration*2 → assume ms e divide por 1000)
+ * - monotonia estrita: +0.15s mín. entre linhas
+ * - nenhum time ultrapassa durationSeconds
  */
 export function normalizeAiTimestamps(
   synced: AiSyncedLine[],
@@ -1175,37 +1377,45 @@ export function normalizeAiTimestamps(
 
   const dur =
     durationSec && durationSec > 0 ? durationSec : null
-  const hardCap = dur != null ? Math.max(0, dur - HARD_CAP_TAIL_SEC) : null
+  const minGap = AI_SYNC_RESPONSE_MIN_GAP_SEC
+  // Teto absoluto = durationSeconds (não duration−2)
+  const hardCap = dur != null ? dur : null
   const preferredLast =
     dur != null
       ? Math.min(
           hardCap ?? dur,
           Math.max(
             resolveIntroSeconds(dur, synced.length) +
-              (synced.length - 1) * MIN_GAP_SEC,
+              (synced.length - 1) * minGap,
             dur - resolveOutroLeadSeconds(dur),
           ),
         )
       : null
 
-  let prev = -MIN_GAP_SEC
+  let prev = -minGap
   const next = synced.map((line, idx) => {
     const remaining = synced.length - idx - 1
     let time = Number(line.time)
-    if (!Number.isFinite(time) || time < 0) time = prev + MIN_GAP_SEC
-    if (time <= prev + MIN_GAP_SEC) time = prev + MIN_GAP_SEC + 0.01
+    if (!Number.isFinite(time) || time < 0) time = prev + minGap
+
+    // IA às vezes devolve milissegundos
+    if (dur != null && time > dur * 2) {
+      time = time / 1000
+    }
+
+    if (time <= prev + minGap) time = prev + minGap
 
     if (hardCap != null) {
-      const maxAllowed = hardCap - remaining * MIN_GAP_SEC
-      if (time > maxAllowed) time = Math.max(prev + MIN_GAP_SEC + 0.01, maxAllowed)
+      const maxAllowed = hardCap - remaining * minGap
+      if (time > maxAllowed) time = Math.max(prev + minGap, maxAllowed)
       if (time > hardCap) time = hardCap
     }
 
-    // Última linha: reserva outro instrumental
+    // Última linha: reserva outro instrumental (ainda ≤ durationSeconds)
     if (idx === synced.length - 1 && preferredLast != null) {
       time = Math.min(time, preferredLast)
-      if (time <= prev + MIN_GAP_SEC) {
-        time = Math.min(hardCap ?? preferredLast, prev + MIN_GAP_SEC + 0.01)
+      if (time <= prev + minGap) {
+        time = Math.min(hardCap ?? preferredLast, prev + minGap)
       }
     }
 
@@ -1356,7 +1566,7 @@ function hasTimestampAnomalies(
   for (let i = 1; i < synced.length; i++) {
     const jump = synced[i].time - synced[i - 1].time
     if (jump > MAX_LINE_JUMP_SEC) return true
-    if (jump < MIN_GAP_SEC - 1e-6) return true
+    if (jump < AI_SYNC_RESPONSE_MIN_GAP_SEC - 1e-6) return true
   }
 
   if (durationSec && durationSec > 0) {
@@ -1947,6 +2157,8 @@ export async function trySyncPlainLyricsWithGemini(input: {
   /** videoId já resolvido no player — evita sync em outro upload/intro. */
   videoId?: string
   trackId?: string
+  /** Permalink SoundCloud já resolvido (evita scsearch1). */
+  soundcloudUrl?: string
   force?: boolean
   /**
    * true (POST /api/lyrics/ai-sync): tenta áudio real primeiro
@@ -1970,6 +2182,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
   const trackId = input.trackId?.trim() || undefined
   const videoId = input.videoId?.trim() || undefined
   const streamUrl = input.streamUrl?.trim() || undefined
+  const soundcloudUrl = input.soundcloudUrl?.trim() || undefined
 
   if (!title || !artist || lines.length === 0) {
     return {
@@ -1988,6 +2201,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
     videoId: videoId ?? null,
     hasAudioUrl: Boolean(input.audioUrl?.trim()),
     hasStreamUrl: Boolean(streamUrl),
+    hasSoundcloudUrl: Boolean(soundcloudUrl),
   })
 
   if (!input.force) {
@@ -2035,7 +2249,7 @@ export async function trySyncPlainLyricsWithGemini(input: {
     })
   }
 
-  // Orçamento rígido: mono ultra-leve (ffmpeg) a partir de streamUrl/videoId
+  // Orçamento: yt-dlp→arquivo→ffmpeg a partir de stream/videoId/SoundCloud
   const audio = await captureAudioWithBudget({
     audioUrl: input.audioUrl ?? '',
     streamUrl,
@@ -2043,8 +2257,9 @@ export async function trySyncPlainLyricsWithGemini(input: {
     artist,
     trackId,
     videoId,
+    soundcloudUrl,
     allowInternalStream:
-      requireAudio && !resolvedAudioUrl && !videoId,
+      requireAudio && !resolvedAudioUrl && !videoId && !soundcloudUrl,
   })
 
   if (!audio) {
@@ -2573,6 +2788,13 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
       typeof body.videoId === 'string' ? body.videoId.trim() : undefined
     const trackId =
       typeof body.trackId === 'string' ? body.trackId.trim() : undefined
+    const soundcloudUrlRaw =
+      typeof body.soundcloudUrl === 'string'
+        ? body.soundcloudUrl.trim()
+        : typeof body.soundcloudId === 'string'
+          ? body.soundcloudId.trim()
+          : ''
+    const soundcloudUrl = soundcloudUrlRaw || undefined
     const plainLyrics =
       typeof body.plainLyrics === 'string' ? body.plainLyrics : ''
     const linesFromArray = Array.isArray(body.lines)
@@ -2593,9 +2815,10 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
       lines: lines?.length,
       hasStreamUrl: Boolean(streamUrl),
       videoId: videoId ?? null,
+      hasSoundcloudUrl: Boolean(soundcloudUrl),
     })
     console.log(
-      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'}, hasStream=${Boolean(streamUrl || audioUrl)}, videoId=${videoId ?? 'n/a'})…`,
+      `[AI-Sync] Iniciando sincronização de "${title}" - "${artist}" (lines=${lines.length}, durationSeconds=${durationSeconds ?? 'n/a'}, trackId=${trackId ?? 'n/a'}, hasStream=${Boolean(streamUrl || audioUrl)}, videoId=${videoId ?? 'n/a'}, soundcloud=${soundcloudUrl ? 'yes' : 'n/a'})…`,
     )
 
     const outcome = await trySyncPlainLyricsWithGemini({
@@ -2607,8 +2830,9 @@ export async function handleAiLyricsSync(req: Request, res: Response) {
       streamUrl: streamUrl || undefined,
       videoId,
       trackId,
+      soundcloudUrl,
       force,
-      // Áudio-ancorado: mono ffmpeg + Gemini; cache por trackId/videoId
+      // Áudio-ancorado: download→ffmpeg + Gemini; cache por trackId/videoId
       requireAudio: true,
     })
 

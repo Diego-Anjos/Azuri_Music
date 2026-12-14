@@ -294,6 +294,11 @@ export function isYoutubeEmbedPlaying(): boolean {
   return Boolean(currentVideoId) && !pending && playerState === YT_STATE.PLAYING
 }
 
+/** Estado bruto do YT.Player (−1…5). */
+export function getYoutubeEmbedPlayerState(): number {
+  return playerState
+}
+
 export function getYoutubeEmbedProgress(): {
   currentTime: number
   duration: number

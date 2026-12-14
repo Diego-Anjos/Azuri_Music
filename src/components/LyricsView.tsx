@@ -17,11 +17,15 @@ import {
 import { getPlayerAudioElement } from '../contexts/PlayerContext'
 import {
   YOUTUBE_EMBED_METADATA_EVENT,
+  YT_STATE,
   type YoutubeEmbedMetadataDetail,
+  getYoutubeEmbedPlayerState,
   getYoutubeEmbedProgress,
+  isYoutubeEmbedPlaying,
 } from '../services/youtubeEmbedPlayer'
 import { STREAM_API_URL } from '../lib/apiConfig'
 import {
+  AI_LYRICS_SYNCED_EVENT,
   buildExternalLyricsSearchUrl,
   buildLyricsTrackKey,
   clearLyricsCache,
@@ -39,6 +43,7 @@ import {
   searchLyricsCandidates,
   shouldUpgradeWithGemini,
   syncLyricsWithGemini,
+  type AiLyricsSyncedDetail,
   type LyricLine,
   type LyricsResult,
   type LyricsSearchCandidate,
@@ -590,9 +595,10 @@ type StoreClockSample = {
 }
 
 /**
- * Relógio híbrido: prioriza <audio> nativo; no Clipe/YouTube interpola o
- * currentTime do player (progress × duration) com performance.now().
- * PreferStoreClock (Clipe / Clipe + Letra) sempre segue o vídeo ativo.
+ * Relógio híbrido:
+ * 1) <audio> nativo tocando
+ * 2) iframe youtube-embed em PLAYING → getCurrentTime() ao vivo
+ * 3) Clipe / store (progress × duration) com interpolação performance.now()
  */
 function readHybridClock(store: StoreClockSample): {
   currentTime: number
@@ -611,7 +617,7 @@ function readHybridClock(store: StoreClockSample): {
         ? audioDuration
         : 0
 
-  // Modo padrão: <audio> real quando está tocando
+  // 1) <audio> real (stream local) — não no Clipe + Letra (áudio silenciado)
   if (!store.preferStoreClock && isActiveNativeAudio(audio)) {
     return {
       currentTime: audio.currentTime,
@@ -619,7 +625,21 @@ function readHybridClock(store: StoreClockSample): {
     }
   }
 
-  // Clipe / Clipe + Letra / áudio parado: clock do player store + interpolação
+  // 2) youtube-embed PLAYING: lê getCurrentTime() a cada ciclo (também no Clipe + Letra)
+  if (
+    isYoutubeEmbedPlaying() ||
+    getYoutubeEmbedPlayerState() === YT_STATE.PLAYING
+  ) {
+    const yt = getYoutubeEmbedProgress()
+    if (yt.currentTime > 0 || yt.duration > 0) {
+      return {
+        currentTime: yt.currentTime,
+        duration: yt.duration > 0 ? yt.duration : duration,
+      }
+    }
+  }
+
+  // 3) Clipe (ReactPlayer) / store + interpolação
   let currentTime = store.baseTime
   if (store.isPlaying) {
     currentTime += (performance.now() - store.basePerf) / 1000
@@ -720,10 +740,19 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
   })
   /** Offset automático (LRC / Azuri AI) — sem ajuste manual na UI. */
   const syncOffsetRef = useRef(0)
+  /** Controla o loop rAF sem depender de lyrics.isAiSynced (evita kill no meio da faixa). */
+  const clockLoopRef = useRef<{
+    rafId: number
+    running: boolean
+    lastUiFrame: number
+  }>({ rafId: 0, running: false, lastUiFrame: 0 })
+  const isPlayingRef = useRef(isPlaying)
   const [retryNonce, setRetryNonce] = useState(0)
   /** Re-dispara o efeito de AI-Sync quando o anterior ainda estava em voo. */
   const [aiSyncRetryTick, setAiSyncRetryTick] = useState(0)
   const forceRefreshRef = useRef(false)
+
+  isPlayingRef.current = isPlaying
 
   const coverUrl = currentTrack?.album?.images?.[0]?.url
   const title = currentTrack?.name ?? 'Nenhuma música'
@@ -1029,90 +1058,160 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
     )
   }
 
-  /** Recalcula destaque + rolagem com o currentTime atual (pós ai-sync). */
-  function resyncHighlightToPlayerClock(lines: LyricLine[]) {
-    const { currentTime: raw } = readHybridClock(storeClockRef.current)
-    const now = resolveLyricsClockTime(raw)
-    currentTimeRef.current = raw
-    setClockTime(raw)
-    if (lines.length === 0) {
-      setActiveLineIndex(-1)
-      return
+  /** Atualiza storeClockRef com o progresso mais recente do player. */
+  function refreshStoreClockSample() {
+    const state = usePlayerStore.getState()
+    storeClockRef.current = {
+      baseTime:
+        state.duration > 0 && Number.isFinite(state.progress)
+          ? state.progress * state.duration
+          : storeClockRef.current.baseTime,
+      basePerf: performance.now(),
+      duration: state.duration > 0 ? state.duration : storeClockRef.current.duration,
+      isPlaying: state.isPlaying,
+      preferStoreClock: embedded || state.isVideoMode,
     }
-    const nextActive = findActiveLineIndex(lines, now)
-    lastActiveRef.current = -1
-    setActiveLineIndex(nextActive)
-    // Aguarda o React aplicar os novos time attrs / refs das linhas
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        scrollActiveLineIntoView(nextActive)
-      })
-    })
   }
 
-  // Clock ~60fps via rAF: lê audioRef.current.currentTime (Azuri AI sync)
-  useEffect(() => {
-    let rafId = 0
-    let running = true
-    let lastUiFrame = 0
+  function applyHighlightForLines(lines: LyricLine[], rawTime: number) {
+    const lyricTime = resolveLyricsClockTime(rawTime)
+    currentTimeRef.current = rawTime
+    setClockTime(rawTime)
+    if (tapSyncActiveRef.current) {
+      setActiveLineIndex(
+        Math.min(tapIndexRef.current, Math.max(lines.length - 1, 0)),
+      )
+      return -1
+    }
+    if (lines.length === 0 || !lyricsRef.current?.synced) {
+      setActiveLineIndex(-1)
+      return -1
+    }
+    const nextActive = findActiveLineIndex(lines, lyricTime)
+    setActiveLineIndex(nextActive)
+    return nextActive
+  }
 
+  /**
+   * Reinicia o loop rAF se ele tiver sido encerrado na troca de estado
+   * (ex.: plain-instant-proportional → ai-sync no meio da faixa).
+   */
+  function ensureClockLoopRunning() {
+    const loop = clockLoopRef.current
+    if (loop.running) return
+    if (!isPlayingRef.current && !tapSyncActiveRef.current) return
+
+    loop.running = true
     const tick = (frameTime: number) => {
-      if (!running) return
+      if (!clockLoopRef.current.running) return
       const { currentTime: raw } = readHybridClock(storeClockRef.current)
-      const lyricTime = resolveLyricsClockTime(raw)
       currentTimeRef.current = raw
 
-      // Throttle setState ~60fps (evita excesso se o monitor for 120/144Hz)
-      if (frameTime - lastUiFrame >= 16) {
-        lastUiFrame = frameTime
-        setClockTime(raw)
-
-        const lines = linesRef.current
-        const current = lyricsRef.current
-        if (tapSyncActiveRef.current) {
-          setActiveLineIndex(
-            Math.min(tapIndexRef.current, Math.max(lines.length - 1, 0)),
-          )
-        } else if (current?.synced && lines.length > 0) {
-          setActiveLineIndex(findActiveLineIndex(lines, lyricTime))
-        } else {
-          setActiveLineIndex(-1)
-        }
+      if (frameTime - clockLoopRef.current.lastUiFrame >= 16) {
+        clockLoopRef.current.lastUiFrame = frameTime
+        applyHighlightForLines(linesRef.current, raw)
       }
 
-      if (isPlaying || tapSyncActive) {
-        rafId = requestAnimationFrame(tick)
+      if (isPlayingRef.current || tapSyncActiveRef.current) {
+        clockLoopRef.current.rafId = requestAnimationFrame(tick)
+      } else {
+        clockLoopRef.current.running = false
+        clockLoopRef.current.rafId = 0
+      }
+    }
+    clockLoopRef.current.rafId = requestAnimationFrame(tick)
+  }
+
+  /** Recalcula destaque + rolagem com o currentTime atual (pós ai-sync). */
+  function resyncHighlightToPlayerClock(lines: LyricLine[]) {
+    refreshStoreClockSample()
+    const { currentTime: raw } = readHybridClock(storeClockRef.current)
+    lastActiveRef.current = -1
+    const nextActive = applyHighlightForLines(lines, raw)
+    // Garante que o rAF continue após a troca de payload (não fica congelado)
+    ensureClockLoopRunning()
+    if (nextActive >= 0) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          scrollActiveLineIntoView(nextActive)
+        })
+      })
+    }
+  }
+
+  // Clock ~60fps via rAF — NÃO depende de isAiSynced/lines (evita kill no ai-sync)
+  useEffect(() => {
+    const loop = clockLoopRef.current
+    if (loop.rafId) cancelAnimationFrame(loop.rafId)
+    loop.running = false
+    loop.rafId = 0
+    loop.lastUiFrame = 0
+
+    const tick = (frameTime: number) => {
+      if (!clockLoopRef.current.running) return
+      const { currentTime: raw } = readHybridClock(storeClockRef.current)
+      currentTimeRef.current = raw
+
+      if (frameTime - clockLoopRef.current.lastUiFrame >= 16) {
+        clockLoopRef.current.lastUiFrame = frameTime
+        applyHighlightForLines(linesRef.current, raw)
+      }
+
+      if (isPlayingRef.current || tapSyncActiveRef.current) {
+        clockLoopRef.current.rafId = requestAnimationFrame(tick)
+      } else {
+        clockLoopRef.current.running = false
+        clockLoopRef.current.rafId = 0
       }
     }
 
     // Tick imediato (pause também atualiza uma vez)
     {
+      refreshStoreClockSample()
       const { currentTime: raw } = readHybridClock(storeClockRef.current)
-      const lyricTime = resolveLyricsClockTime(raw)
-      currentTimeRef.current = raw
-      setClockTime(raw)
-      const lines = linesRef.current
-      const current = lyricsRef.current
-      if (tapSyncActiveRef.current) {
-        setActiveLineIndex(
-          Math.min(tapIndexRef.current, Math.max(lines.length - 1, 0)),
-        )
-      } else if (current?.synced && lines.length > 0) {
-        setActiveLineIndex(findActiveLineIndex(lines, lyricTime))
-      } else {
-        setActiveLineIndex(-1)
-      }
+      applyHighlightForLines(linesRef.current, raw)
     }
 
     if (isPlaying || tapSyncActive) {
-      rafId = requestAnimationFrame(tick)
+      loop.running = true
+      loop.rafId = requestAnimationFrame(tick)
     }
 
     return () => {
-      running = false
-      if (rafId) cancelAnimationFrame(rafId)
+      clockLoopRef.current.running = false
+      if (clockLoopRef.current.rafId) {
+        cancelAnimationFrame(clockLoopRef.current.rafId)
+        clockLoopRef.current.rafId = 0
+      }
     }
-  }, [isPlaying, tapSyncActive, lyrics?.isAiSynced, lyrics?.lines?.length, embedded, isVideoMode, syncOffset])
+  }, [isPlaying, tapSyncActive, embedded, isVideoMode, syncOffset])
+
+  // Quando o AI-Sync substitui proportional mid-song → reaplica highlight + reinicia rAF
+  useEffect(() => {
+    const onAiSynced = (event: Event) => {
+      const detail = (event as CustomEvent<AiLyricsSyncedDetail>).detail
+      if (!detail?.lyrics?.lines?.length) return
+      if (detail.trackId !== activeTrackIdRef.current) return
+
+      const merged: LyricsResult = {
+        ...detail.lyrics,
+        isEstimated: false,
+        needsGeminiSync: false,
+        isAiSynced: true,
+      }
+      linesRef.current = merged.lines
+      lyricsRef.current = merged
+      setLyrics(merged)
+      setSyncOffset(0)
+      syncOffsetRef.current = 0
+      setAiSyncStatus('done')
+      setIsAiSyncing(false)
+      resyncHighlightToPlayerClock(merged.lines)
+    }
+
+    window.addEventListener(AI_LYRICS_SYNCED_EVENT, onAiSynced)
+    return () => window.removeEventListener(AI_LYRICS_SYNCED_EVENT, onAiSynced)
+  }, [embedded, isVideoMode])
 
   // Quando o player revela a duração real, recalcula smart sync (sem depender de progress)
   useEffect(() => {

@@ -108,7 +108,13 @@ export function useYoutubeEmbedPlayback({
     if (!active || !videoId) return
     let timer = 0
     let metadataSent = false
+    let cancelled = false
     const tick = () => {
+      if (cancelled) return
+      // Sempre consulta getCurrentTime() enquanto state === PLAYING (1),
+      // inclusive com o painel Clipe + Letra aberto (active permanece true
+      // enquanto o embed for a fonte de áudio).
+      const playing = isYoutubeEmbedPlaying()
       const { currentTime, duration, loadedVideoId } = getYoutubeEmbedProgress()
       // Logo após loadVideoById o player ainda reporta a duração do vídeo anterior
       if (duration > 0 && (!loadedVideoId || loadedVideoId === videoId)) {
@@ -124,16 +130,19 @@ export function useYoutubeEmbedPlayback({
           )
         }
         const next = Math.min(1, Math.max(0, currentTime / duration))
-        if (Math.abs(store.progress - next) * duration >= PROGRESS_MIN_DELTA_SEC) {
+        if (
+          playing ||
+          Math.abs(store.progress - next) * duration >= PROGRESS_MIN_DELTA_SEC
+        ) {
           store.setProgress(next)
         }
       }
-      timer = window.setTimeout(
-        tick,
-        isYoutubeEmbedPlaying() ? PLAYING_POLL_MS : IDLE_POLL_MS,
-      )
+      timer = window.setTimeout(tick, playing ? PLAYING_POLL_MS : IDLE_POLL_MS)
     }
     tick()
-    return () => window.clearTimeout(timer)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [active, videoId])
 }

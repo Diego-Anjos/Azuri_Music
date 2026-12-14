@@ -9520,6 +9520,43 @@ app.get('/api/lyrics/candidate', async (req, res) => {
 
 /** Alinhamento áudio↔letra via Gemini 2.5 Flash (fallback seguro se sem API key). */
 app.post('/api/lyrics/ai-sync', (req, res) => {
+  // Reusa SoundCloud já resolvido pelo /api/stream (evita scsearch1 no ai-sync)
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const hasSc =
+      (typeof body.soundcloudUrl === 'string' && body.soundcloudUrl.trim()) ||
+      (typeof body.soundcloudId === 'string' && body.soundcloudId.trim())
+    if (!hasSc) {
+      const title = typeof body.title === 'string' ? body.title.trim() : ''
+      const artist = typeof body.artist === 'string' ? body.artist.trim() : ''
+      const duration = parseExpectedDuration(
+        body.durationSeconds ?? body.durationSec ?? body.duration,
+      )
+      if (title || artist) {
+        const query = [artist, title].filter(Boolean).join(' ')
+        const tryWinner = (expectedDuration?: number) =>
+          readStreamWinner({
+            query,
+            title: title || undefined,
+            artist: artist || undefined,
+            expectedDuration: expectedDuration || undefined,
+            mode: 'audio',
+          })
+        const winner =
+          tryWinner(duration || undefined) ||
+          (duration > 0 ? tryWinner(undefined) : null)
+        if (winner?.source === 'soundcloud' && winner.candidateUrl) {
+          body.soundcloudUrl = winner.candidateUrl
+          req.body = body
+          console.log(
+            `[AI-Sync] Injetando SoundCloud já resolvido → ${winner.candidateUrl.slice(0, 100)}`,
+          )
+        }
+      }
+    }
+  } catch {
+    /* ignore lookup failures */
+  }
   void handleAiLyricsSync(req, res)
 })
 
