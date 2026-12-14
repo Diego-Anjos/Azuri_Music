@@ -473,6 +473,14 @@ function readMemoryCache(
   return { ...entry.match }
 }
 
+/** Segundos a partir de duration_ms — null se ausente/0 (nunca envia duration=0). */
+function resolveDurationSec(track: YoutubeResolveTrack): number | null {
+  const ms = track.duration_ms
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null
+  const sec = Math.round(ms / 1000)
+  return sec > 0 ? sec : null
+}
+
 function buildResolveSearchParams(
   track: YoutubeResolveTrack,
   options?: Pick<
@@ -493,8 +501,9 @@ function buildResolveSearchParams(
   params.set('query', query)
   if (title) params.set('title', title)
   if (artist) params.set('artist', artist)
-  if (track.duration_ms && track.duration_ms > 0) {
-    params.set('duration', String(Math.round(track.duration_ms / 1000)))
+  const durationSec = resolveDurationSec(track)
+  if (durationSec != null) {
+    params.set('duration', String(durationSec))
   }
   params.set('mode', 'audio')
   params.set('quality', quality)

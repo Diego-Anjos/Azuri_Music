@@ -93,6 +93,12 @@ export async function resolveGuestStream(
   const primary = await resolveTrackStream(resolveTrack, { signal }).catch(() => null)
   if (signal.aborted) return null
 
+  // 404/429: encerra — não monta GET /api/stream?query=… (dobra a espera no Render)
+  if (isStreamResolveTerminalFailure() || isStreamResolveCoolingDown()) {
+    if (urls.length === 0 && !youtubeEmbedVideoId) return null
+    return { urls, youtubeEmbedVideoId }
+  }
+
   const primaryEmbed = embedVideoId(primary)
   if (primaryEmbed) {
     youtubeEmbedVideoId = primaryEmbed
@@ -103,23 +109,8 @@ export async function resolveGuestStream(
     } else {
       urls.push(proxyUrl(SOUNDCLOUD_RECOVERY))
     }
-  } else if (
-    !isStreamResolveCoolingDown() &&
-    !isStreamResolveTerminalFailure()
-  ) {
-    // Só recovery frouxo se o resolve não foi 404/429 (sem bypassCache em cascata).
-    const recovery = await resolveTrackStream(resolveTrack, {
-      signal,
-      ...YOUTUBE_RECOVERY,
-    }).catch(() => null)
-    if (signal.aborted) return null
-
-    const recoveryEmbed = embedVideoId(recovery)
-    if (recoveryEmbed) {
-      youtubeEmbedVideoId = recoveryEmbed
-    } else if (isProxyable(recovery)) {
-      urls.push(proxyUrl(YOUTUBE_RECOVERY), proxyUrl(SOUNDCLOUD_RECOVERY))
-    }
+  } else if (primary == null) {
+    // Resolve vazio sem 404/429: sem recovery em cascata nem proxy
   }
 
   if (urls.length === 0 && !youtubeEmbedVideoId) return null

@@ -479,20 +479,26 @@ function toPlayerTrackFromSearch(track: {
   }
 }
 
+/** Duração em segundos para /api/stream[/resolve] — omite se indisponível (nunca envia 0). */
+function trackDurationSec(track: PlayerTrack): number | undefined {
+  const ms = track.duration_ms
+  if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+    return ms / 1000
+  }
+  return undefined
+}
+
 function trackStreamParams(track: PlayerTrack) {
   const artistName = track.artists?.[0]?.name ?? ''
   const title = track.name ?? ''
   const query = `${title} ${artistName}`.trim()
-  const durationSec =
-    track.duration_ms && track.duration_ms > 0
-      ? track.duration_ms / 1000
-      : undefined
+  const durationSec = trackDurationSec(track)
 
   return {
     query,
     title: title || undefined,
     artist: artistName || undefined,
-    duration: durationSec,
+    ...(durationSec != null ? { duration: durationSec } : {}),
     mode: 'audio' as const,
   }
 }
@@ -559,31 +565,26 @@ async function startPlayback(
     markTrackLoadResolved()
     applyYoutubeEmbedPlayback(resolved, {
       autoplay,
-      durationFallback: track.duration_ms ? track.duration_ms / 1000 : 0,
+      durationFallback: trackDurationSec(track) ?? 0,
     })
     return
   }
 
-  if (!resolved?.videoId && autoplay) {
-    // 404 / 429: encerra a tentativa — sem bypassCache nem resolve=1
-    if (isStreamResolveTerminalFailure()) {
-      if (manualSelection) {
-        pauseUnavailableKeepTrack(track)
-        return
-      }
-      consecutiveAutoSkipFails += 1
-      if (consecutiveAutoSkipFails > MAX_CONSECUTIVE_AUTO_SKIPS) {
-        consecutiveAutoSkipFails = 0
-        pauseUnavailableKeepTrack(track)
-        return
-      }
-      await usePlayerStore.getState().handleNextTrack()
+  // Resolve sem videoId (404/429/vazio): NÃO chama GET /api/stream?query=…
+  // (dobra a espera no Render). Encerra a tentativa desta faixa.
+  if (!resolved?.videoId) {
+    if (!autoplay) {
+      cancelTrackLoad()
+      usePlayerStore.setState({
+        localAudioUrl: null,
+        youtubeVideoId: null,
+        isPlaying: false,
+      })
       return
     }
 
-    // Clique manual: recovery só se já houve fonte tocando (falha de stream)
-    if (manualSelection) {
-      await usePlayerStore.getState().handleStreamLoadFailure({ requestId })
+    if (manualSelection || isStreamResolveTerminalFailure()) {
+      pauseUnavailableKeepTrack(track)
       return
     }
 
@@ -593,8 +594,6 @@ async function startPlayback(
       pauseUnavailableKeepTrack(track)
       return
     }
-
-    // Somente falhas da reprodução contínua da fila
     await usePlayerStore.getState().handleNextTrack()
     return
   }
@@ -666,6 +665,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       const track = state.currentTrack
       if (!track) return
 
+      // 404/429 no /api/stream/resolve: nunca dispara GET /api/stream?query=…
+      if (isStreamResolveTerminalFailure()) {
+        pauseUnavailableKeepTrack(track)
+        return
+      }
+
       const requestId = state.playRequestId
       const trackId = track.id
 
@@ -677,8 +682,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           return
         }
 
-        // 404/429 no resolve ou resolve vazio: sem forceTranscode / bypassCache
-        if (isStreamResolveTerminalFailure() || !state.lastStreamSource) {
+        // Resolve inicial vazio / sem fonte que chegou a tocar: encerra
+        if (!state.lastStreamSource) {
           pauseUnavailableKeepTrack(track)
           return
         }
@@ -851,9 +856,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
                 },
                 {
                   autoplay: true,
-                  durationFallback: track.duration_ms
-                    ? track.duration_ms / 1000
-                    : 0,
+                  durationFallback: trackDurationSec(track) ?? 0,
                 },
               )
               return

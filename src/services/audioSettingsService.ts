@@ -326,7 +326,12 @@ export function buildStreamProxyUrl(
   search.set('query', params.query.trim())
   if (params.title?.trim()) search.set('title', params.title.trim())
   if (params.artist?.trim()) search.set('artist', params.artist.trim())
-  if (params.duration && params.duration > 0) {
+  // Nunca enviar duration=0 — só inclui quando há duração real em segundos
+  if (
+    typeof params.duration === 'number' &&
+    Number.isFinite(params.duration) &&
+    params.duration > 0
+  ) {
     search.set('duration', String(Math.round(params.duration)))
   }
   search.set('mode', params.mode === 'video' ? 'video' : 'audio')

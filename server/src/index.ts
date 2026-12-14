@@ -2121,43 +2121,46 @@ type YoutubeSearchResult = {
   failed: boolean
 }
 
+/** play-dl desativado no fluxo de busca (browseId quebrado) — use youtubei. */
 async function searchYoutubeCandidates(
-  searchQuery: string,
-  options?: { allowDuringBotLock?: boolean },
+  _searchQuery: string,
+  _options?: { allowDuringBotLock?: boolean },
 ): Promise<YoutubeSearchResult> {
-  const results = await safePlayDlYoutubeSearch(searchQuery, 5, options)
-  if (results == null) return { candidates: [], failed: true }
-  return {
-    candidates: results
-      .filter((item) => item?.id)
-      .map((item) => ({
-        id: String(item.id),
-        title: item.title ?? '',
-        url: `https://www.youtube.com/watch?v=${item.id}`,
-        duration: Number(item.durationInSec) || 0,
-        channel: item.channel?.name ?? undefined,
-        source: 'youtube' as const,
-      })),
-    failed: false,
-  }
+  return { candidates: [], failed: true }
 }
 
-/** Orçamento das buscas HTTP no cooldown anti-bot (resposta embed < 1s). */
-const LIGHT_SEARCH_BUDGET_MS = 780
-/** Fallback HTTP youtubei/v1/search — sem processo filho. */
-const YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS = 6_000
-/** Score mínimo para aceitar candidato da busca leve (barra homônimos de outro artista). */
-const LIGHT_MIN_ACCEPT_SCORE = 120
+/** Timeout curto do POST youtubei/v1/search (ANDROID → WEB). */
+const YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS = 4_000
+/** Única chamada yt-dlp flat-playlist quando youtubei zera. */
+const YTDLP_LIGHT_SEARCH_TIMEOUT_MS = 4_500
+/** Score mínimo para aceitar candidato youtubei → youtube-embed imediato. */
+const LIGHT_MIN_ACCEPT_SCORE = 80
 
 const YOUTUBE_INNERTUBE_SEARCH_URL =
   'https://www.youtube.com/youtubei/v1/search?prettyPrint=false'
 
-const YOUTUBE_INNERTUBE_CLIENT = {
+type YoutubeInnertubeClient = {
+  clientName: string
+  clientVersion: string
+  hl: string
+  gl: string
+  androidSdkVersion?: number
+}
+
+const YOUTUBE_INNERTUBE_ANDROID: YoutubeInnertubeClient = {
+  clientName: 'ANDROID',
+  clientVersion: '19.45.38',
+  androidSdkVersion: 34,
+  hl: 'en',
+  gl: 'US',
+}
+
+const YOUTUBE_INNERTUBE_WEB: YoutubeInnertubeClient = {
   clientName: 'WEB',
   clientVersion: '2.20241126.01.00',
   hl: 'en',
   gl: 'US',
-} as const
+}
 
 function parseClockDuration(text: string | undefined): number {
   if (!text) return 0
@@ -2171,6 +2174,24 @@ type YoutubeVideoRenderer = {
   title?: { runs?: Array<{ text?: string }>; simpleText?: string }
   lengthText?: { simpleText?: string }
   ownerText?: { runs?: Array<{ text?: string }> }
+  shortBylineText?: { runs?: Array<{ text?: string }> }
+}
+
+function readRendererTitle(item: YoutubeVideoRenderer): string {
+  return (
+    item.title?.runs?.map((run) => run.text ?? '').join('').trim() ||
+    item.title?.runs?.[0]?.text?.trim() ||
+    item.title?.simpleText?.trim() ||
+    ''
+  )
+}
+
+function readRendererChannel(item: YoutubeVideoRenderer): string | undefined {
+  return (
+    item.ownerText?.runs?.[0]?.text?.trim() ||
+    item.shortBylineText?.runs?.[0]?.text?.trim() ||
+    undefined
+  )
 }
 
 function collectVideoRenderers(
@@ -2184,46 +2205,51 @@ function collectVideoRenderers(
     return
   }
   const record = node as Record<string, unknown>
-  const renderer = record.videoRenderer as YoutubeVideoRenderer | undefined
-  if (renderer?.videoId) {
-    out.push(renderer)
-    return
+  const video = record.videoRenderer as YoutubeVideoRenderer | undefined
+  if (video?.videoId) {
+    out.push(video)
+    if (out.length >= limit) return
+  }
+  const compact = record.compactVideoRenderer as YoutubeVideoRenderer | undefined
+  if (compact?.videoId) {
+    out.push(compact)
+    if (out.length >= limit) return
   }
   for (const value of Object.values(record)) {
     collectVideoRenderers(value, out, limit)
+    if (out.length >= limit) return
   }
 }
 
 function mapVideoRenderersToCandidates(
   renderers: YoutubeVideoRenderer[],
 ): StreamCandidate[] {
-  return renderers
-    .filter((item) => item.videoId && YOUTUBE_EMBED_ID_RE.test(item.videoId))
-    .map((item) => ({
-      id: item.videoId as string,
-      title:
-        item.title?.runs?.[0]?.text?.trim() ||
-        item.title?.runs?.map((run) => run.text ?? '').join('') ||
-        item.title?.simpleText ||
-        '',
+  const seen = new Set<string>()
+  const out: StreamCandidate[] = []
+  for (const item of renderers) {
+    if (!item.videoId || !YOUTUBE_EMBED_ID_RE.test(item.videoId)) continue
+    if (seen.has(item.videoId)) continue
+    seen.add(item.videoId)
+    out.push({
+      id: item.videoId,
+      title: readRendererTitle(item),
       url: `https://www.youtube.com/watch?v=${item.videoId}`,
       duration: parseClockDuration(item.lengthText?.simpleText),
-      channel: item.ownerText?.runs?.[0]?.text ?? undefined,
+      channel: readRendererChannel(item),
       source: 'youtube' as const,
-    }))
+    })
+  }
+  return out
 }
 
-/**
- * Busca YouTube via InnerTube POST /youtubei/v1/search (sem play-dl / yt-dlp).
- * Substitui o GET /results que falhava sem videoRenderer no Render.
- */
-async function searchYoutubeWebLight(
+async function postYoutubeInnertubeSearch(
   searchQuery: string,
-  limit = 6,
-  timeoutMs = YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
-): Promise<StreamCandidate[]> {
+  client: YoutubeInnertubeClient,
+  limit: number,
+  timeoutMs: number,
+): Promise<{ status: number; candidates: StreamCandidate[] }> {
   const trimmed = searchQuery.trim()
-  if (!trimmed) return []
+  if (!trimmed) return { status: 0, candidates: [] }
   try {
     const res = await fetch(YOUTUBE_INNERTUBE_SEARCH_URL, {
       method: 'POST',
@@ -2234,31 +2260,108 @@ async function searchYoutubeWebLight(
         'Accept-Language': 'en-US,en;q=0.9',
       },
       body: JSON.stringify({
-        context: { client: { ...YOUTUBE_INNERTUBE_CLIENT } },
+        context: { client: { ...client } },
         query: trimmed,
       }),
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!res.ok) {
-      console.warn(
-        `[stream] youtubei/v1/search HTTP ${res.status} para "${trimmed}"`,
+      console.log(
+        `[stream.youtubei] status=${res.status} count=0 query="${trimmed}"`,
       )
-      return []
+      return { status: res.status, candidates: [] }
     }
     const json = (await res.json()) as unknown
     const renderers: YoutubeVideoRenderer[] = []
     collectVideoRenderers(json, renderers, limit)
-    return mapVideoRenderersToCandidates(renderers)
+    const candidates = mapVideoRenderersToCandidates(renderers)
+    console.log(
+      `[stream.youtubei] status=${res.status} count=${candidates.length} query="${trimmed}"`,
+    )
+    return { status: res.status, candidates }
   } catch (error) {
     const name = (error as { name?: string })?.name
-    if (name !== 'TimeoutError' && name !== 'AbortError') {
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      console.log(
+        `[stream.youtubei] status=0 count=0 query="${trimmed}" (timeout)`,
+      )
+    } else {
       console.warn(
-        `[stream] busca leve YouTube (youtubei) falhou para "${trimmed}":`,
+        `[stream.youtubei] status=0 count=0 query="${trimmed}":`,
         error instanceof Error ? error.message : error,
       )
     }
-    return []
+    return { status: 0, candidates: [] }
   }
+}
+
+/**
+ * Busca YouTube via InnerTube POST /youtubei/v1/search (sem play-dl / yt-dlp).
+ * ANDROID primeiro (4s); se 0 vídeos, uma tentativa WEB.
+ */
+async function searchYoutubeWebLight(
+  searchQuery: string,
+  limit = 8,
+  timeoutMs = YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+): Promise<StreamCandidate[]> {
+  const trimmed = searchQuery.trim()
+  if (!trimmed) return []
+  const android = await postYoutubeInnertubeSearch(
+    trimmed,
+    YOUTUBE_INNERTUBE_ANDROID,
+    limit,
+    timeoutMs,
+  )
+  if (android.candidates.length > 0) return android.candidates
+  const web = await postYoutubeInnertubeSearch(
+    trimmed,
+    YOUTUBE_INNERTUBE_WEB,
+    limit,
+    timeoutMs,
+  )
+  return web.candidates
+}
+
+/**
+ * Candidato youtubei compatível → youtube-embed imediato.
+ * Aceita score >= 80, ou o melhor artista/título quando duration esperada = 0.
+ */
+function pickYoutubeiEmbedCandidate(
+  candidates: StreamCandidate[],
+  expectedTitle: string,
+  expectedArtist: string,
+  expectedDuration: number,
+): ResolvedStream | null {
+  const youtubeOnly = candidates.filter((c) => c.source === 'youtube')
+  if (youtubeOnly.length === 0) return null
+
+  let ranked = rankStreamCandidates(
+    youtubeOnly,
+    expectedTitle,
+    expectedArtist,
+    expectedDuration,
+    false,
+  )
+  if (ranked.length === 0) {
+    ranked = rankStreamCandidates(
+      youtubeOnly,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+      true,
+    )
+  }
+  const best = ranked.find(
+    (item) =>
+      item.source === 'youtube' && YOUTUBE_EMBED_ID_RE.test(item.videoId),
+  )
+  if (!best) return null
+
+  const durationUnknown = !expectedDuration || expectedDuration <= 0
+  if (best.score >= LIGHT_MIN_ACCEPT_SCORE || durationUnknown) {
+    return buildYoutubeEmbedFallback(ranked)
+  }
+  return null
 }
 
 /** Resolve com fallback após `ms` — nunca rejeita. */
@@ -2315,21 +2418,24 @@ const VIDEO_RESOLVE_HARD_TIMEOUT_MS = 8_000
  * Busca leve de metadados via yt-dlp (--flat-playlist / ytsearch / scsearch).
  * NÃO passa pelo semáforo de tarefas pesadas: load-shed vale só para
  * download/extração de áudio e ffmpeg (mediaPipeLimiter).
+ * Timeout curto: mata o filho para não estourar o hard timeout de 12s.
  */
 function searchYtDlpCandidates(
   searchQuery: string,
   source: 'youtube' | 'soundcloud',
   limit = 5,
+  timeoutMs = YTDLP_LIGHT_SEARCH_TIMEOUT_MS,
 ): Promise<StreamCandidate[]> {
   const trimmed = searchQuery.trim()
   if (!trimmed) return Promise.resolve([])
-  return searchYtDlpCandidatesHeavy(trimmed, source, limit)
+  return searchYtDlpCandidatesHeavy(trimmed, source, limit, timeoutMs)
 }
 
 function searchYtDlpCandidatesHeavy(
   trimmed: string,
   source: 'youtube' | 'soundcloud',
   limit: number,
+  timeoutMs = YTDLP_LIGHT_SEARCH_TIMEOUT_MS,
 ): Promise<StreamCandidate[]> {
   const safeLimit = Math.max(1, Math.min(Math.round(limit) || 5, 20))
   const prefix =
@@ -2348,9 +2454,33 @@ function searchYtDlpCandidatesHeavy(
     ]
 
     const child = spawn('python', args, ytDlpSpawnOptions())
-
+    let settled = false
+    let timedOut = false
     let stdout = ''
     let stderr = ''
+
+    const finish = (results: StreamCandidate[]) => {
+      if (settled) return
+      settled = true
+      clearTimeout(killTimer)
+      resolve(results)
+    }
+
+    const killTimer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              // processo já encerrado
+            }
+            console.warn(
+              `[stream] yt-dlp ${prefix} timeout ${timeoutMs}ms → "${trimmed}"`,
+            )
+            finish([])
+          }, timeoutMs)
+        : undefined
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8')
@@ -2363,9 +2493,13 @@ function searchYtDlpCandidatesHeavy(
         `[stream] yt-dlp ${prefix} spawn falhou para "${trimmed}":`,
         error,
       )
-      resolve([])
+      finish([])
     })
     child.on('close', (code) => {
+      if (timedOut) {
+        finish([])
+        return
+      }
       const lines = stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -2377,7 +2511,7 @@ function searchYtDlpCandidatesHeavy(
             `[stream] yt-dlp ${prefix} vazio para "${trimmed}" (code=${code}): ${stderr.trim().slice(0, 200)}`,
           )
         }
-        resolve([])
+        finish([])
         return
       }
 
@@ -2437,7 +2571,7 @@ function searchYtDlpCandidatesHeavy(
         }
       }
 
-      resolve(results)
+      finish(results)
     })
   })
 }
@@ -2713,7 +2847,6 @@ async function collectStreamCandidatesOnce(
 
   const artistParts = parseStreamArtistParts(expectedArtist)
   const primaryArtist = artistParts.primary
-  const groupOrLastArtist = artistParts.groupOrLast
   const requestedVersionTerms = extractRequestedVersionTerms(expectedTitle)
   // cleanLyricsTitle remove (Karaoke)/(Instrumental) — reinsere se a faixa pedir
   let cleanTitle =
@@ -2734,621 +2867,160 @@ async function collectStreamCandidatesOnce(
       ? `${primaryArtist} ${cleanTitle}`
       : cleanTitle || input.query.trim()
 
-  const primaryArtistBases = artistSearchBases(primaryArtist)
-  const groupArtistBases = artistSearchBases(groupOrLastArtist)
-
-  // Queries limpas: artista principal / grupo / título (+ official audio só se NÃO for karaoke/instrumental)
-  // (sem hífens colados que o YouTube interpreta como negação)
-  const wantsAlternateVersion = requestedVersionTerms.length > 0
-  const searchVariants = [
-    primaryArtist && cleanTitle
-      ? `${primaryArtist} ${cleanTitle}`
-      : null,
-    // "suwako archive" → também "suwako psycho audio"
-    ...primaryArtistBases
-      .filter((base) => base.toLowerCase() !== primaryArtist.toLowerCase())
-      .flatMap((base) =>
-        cleanTitle
-          ? [
-              `${base} ${cleanTitle}`,
-              `${base} ${cleanTitle} audio`,
-              !wantsAlternateVersion
-                ? `${base} ${cleanTitle} Official Audio`
-                : null,
-            ]
-          : [],
-      ),
-    groupOrLastArtist &&
-    cleanTitle &&
-    groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
-      ? `${groupOrLastArtist} ${cleanTitle}`
-      : null,
-    ...groupArtistBases
-      .filter(
-        (base) =>
-          base.toLowerCase() !== primaryArtist.toLowerCase() &&
-          base.toLowerCase() !== groupOrLastArtist.toLowerCase(),
-      )
-      .flatMap((base) =>
-        cleanTitle ? [`${base} ${cleanTitle}`, `${base} ${cleanTitle} audio`] : [],
-      ),
-    // Faixa já karaoke/instrumental: busca a versão pedida, não "official audio" cantado
-    wantsAlternateVersion && cleanTitle
-      ? `${cleanTitle} ${requestedVersionTerms[0]}`
-      : null,
-    wantsAlternateVersion && primaryArtist && cleanTitle
-      ? `${primaryArtist} ${cleanTitle} ${requestedVersionTerms[0]}`
-      : null,
-    !wantsAlternateVersion && cleanTitle
-      ? `${cleanTitle} official audio`
-      : null,
-    !wantsAlternateVersion && primaryArtist && cleanTitle
-      ? `${primaryArtist} ${cleanTitle} Official Audio`
-      : null,
-    !wantsAlternateVersion && primaryArtist && cleanTitle
-      ? `${primaryArtist} ${cleanTitle} Provided to YouTube`
-      : null,
-    primaryArtist && cleanTitle
-      ? `${primaryArtist} ${cleanTitle} Audio`
-      : null,
-    !wantsAlternateVersion && groupOrLastArtist && cleanTitle
-      ? `${groupOrLastArtist} ${cleanTitle} Official Audio`
-      : null,
-  ].filter((item): item is string => Boolean(item))
-
-  const uniqueQueries = [...new Set(searchVariants)]
-  // videoIds vetados pelo cliente nunca entram no pool
+  // play-dl desativado (browseId quebrado). Fluxo leve:
+  // 1) youtubei ANDROID→WEB + SoundCloud em paralelo
+  // 2) yt-dlp ytsearch3 uma única vez só se youtubei zerar (≤4.5s)
   const seenIds = new Set<string>(input.excludeVideoIds ?? [])
   const candidates: StreamCandidate[] = []
+  let youtubeiCount = 0
+  let soundCloudApiCount = 0
+  let ytDlpYoutubeCount = 0
+  let earlyEmbed: ResolvedStream | null = null
 
-  // Cooldown anti-bot: bloqueia só download/extração pesada de áudio.
-  // Mantém busca leve YT (youtubei + flat-playlist) e SoundCloud (API v2 + scsearch5).
-  if (isYoutubeBotBlocked()) {
-    // Artista sempre na query: sem ele o YouTube devolve homônimos ("Ari Lennox - Slide")
-    const uniqueLight = [...new Set([primaryQuery, `${primaryQuery} topic`])]
-
-    const searchLight = async (queries: string[], scQuery: string) => {
-      const metaQueries = queries.slice(0, 2)
-      const batches = await Promise.all([
-        ...queries.map((q) =>
-          searchYoutubeWebLight(q, 6, LIGHT_SEARCH_BUDGET_MS),
-        ),
-        ...metaQueries.map(async (q) => {
-          const result = await withBudget(
-            searchYoutubeCandidates(q, { allowDuringBotLock: true }),
-            LIGHT_SEARCH_BUDGET_MS,
-            { candidates: [] as StreamCandidate[], failed: true },
-          )
-          return result.candidates
-        }),
-        ...metaQueries.map((q) =>
-          withBudget(
-            searchYtDlpCandidates(q, 'youtube', 6),
-            LIGHT_SEARCH_BUDGET_MS,
-            [] as StreamCandidate[],
-          ),
-        ),
-        // SoundCloud permanece ativo sob anti-bot YT
-        withBudget(
-          searchSoundCloudCandidates(scQuery),
-          LIGHT_SEARCH_BUDGET_MS,
-          [] as StreamCandidate[],
-        ),
-        withBudget(
-          searchYtDlpCandidates(scQuery, 'soundcloud', 5),
-          LIGHT_SEARCH_BUDGET_MS,
-          [] as StreamCandidate[],
-        ),
-      ])
-      for (const batch of batches) {
-        pushUniqueCandidates(candidates, seenIds, batch)
-      }
-    }
-
-    const rankLight = (): ResolvedStream[] => {
-      let pool = rankStreamCandidates(
+  const rankAll = (): ResolvedStream[] => {
+    let pool = rankStreamCandidates(
+      candidates,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+      false,
+      true,
+      discardReasons,
+    )
+    if (pool.length === 0 && candidates.length > 0) {
+      pool = rankStreamCandidates(
         candidates,
         expectedTitle,
         expectedArtist,
         expectedDuration,
-        false,
-        false,
+        true,
+        true,
         discardReasons,
       )
-      if (pool.length === 0 && candidates.length > 0) {
-        pool = rankStreamCandidates(
-          candidates,
-          expectedTitle,
-          expectedArtist,
-          expectedDuration,
-          true,
-          false,
-          discardReasons,
-        )
-      }
-      return pool.filter((item) => {
-        if (item.score >= LIGHT_MIN_ACCEPT_SCORE) return true
-        discardReasons.push({
-          soft: false,
-          title: item.title,
-          duration: item.duration,
-          source: item.source,
-          channel: null,
-          reason: `score ${item.score.toFixed(1)} < ${LIGHT_MIN_ACCEPT_SCORE} (busca leve)`,
-        })
-        return false
-      })
     }
+    return pool
+  }
 
-    await searchLight(uniqueLight, primaryQuery)
+  // Paralelo: youtubei (etapa 1) + SoundCloud API — primeiro válido vence o caminho rápido
+  const youtubeiPromise = searchYoutubeWebLight(
+    primaryQuery,
+    8,
+    YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+  )
+  const soundCloudPromise =
+    input.excludeSource === 'soundcloud'
+      ? Promise.resolve([] as StreamCandidate[])
+      : searchSoundCloudCandidates(primaryQuery)
 
-    // Sem resultados, ou sem YouTube embedável (uploader SC ≠ canal YouTube):
-    // tenta só o título limpo antes de desistir
-    let titleOnlyQuery: string | null = null
-    let ranked = rankLight()
-    const hasEmbeddableYoutube = () =>
-      ranked.some(
-        (item) =>
-          item.source === 'youtube' && YOUTUBE_EMBED_ID_RE.test(item.videoId),
-      )
-    if (
-      !hasEmbeddableYoutube() &&
-      primaryArtist &&
-      cleanTitle &&
-      cleanTitle.toLowerCase() !== primaryQuery.toLowerCase()
-    ) {
-      titleOnlyQuery = cleanTitle
-      console.log(
-        `[stream] Busca leve sem YouTube embedável (raw=${candidates.length}) — fallback só título "${cleanTitle}"`,
-      )
-      if (candidates.length === 0) {
-        await searchLight([cleanTitle], cleanTitle)
-      } else {
-        // Já há SC/outros: só reforça YouTube (HTML + play-dl + flat-playlist)
-        const [web, play, flat] = await Promise.all([
-          searchYoutubeWebLight(cleanTitle, 6),
-          withBudget(
-            searchYoutubeCandidates(cleanTitle, { allowDuringBotLock: true }),
-            LIGHT_SEARCH_BUDGET_MS,
-            { candidates: [] as StreamCandidate[], failed: true },
-          ).then((r) => r.candidates),
-          withBudget(
-            searchYtDlpCandidates(cleanTitle, 'youtube', 6),
-            LIGHT_SEARCH_BUDGET_MS,
-            [] as StreamCandidate[],
-          ),
-        ])
-        pushUniqueCandidates(candidates, seenIds, web)
-        pushUniqueCandidates(candidates, seenIds, play)
-        pushUniqueCandidates(candidates, seenIds, flat)
-      }
-      ranked = rankLight()
-    }
+  const [youtubeiBatch, soundCloudBatch] = await Promise.all([
+    youtubeiPromise,
+    soundCloudPromise,
+  ])
+  youtubeiCount = youtubeiBatch.length
+  soundCloudApiCount = soundCloudBatch.length
+  pushUniqueCandidates(candidates, seenIds, youtubeiBatch)
+  pushUniqueCandidates(candidates, seenIds, soundCloudBatch)
 
-    // Ainda sem YouTube embedável (ex.: "mikeeysmind GTA IV"): busca ampla
-    // "${title} ${artist}" com título original e mais resultados antes do 404
-    let broadQuery: string | null = null
-    if (!hasEmbeddableYoutube()) {
-      const candidateBroad = sanitizeYtSearchText(
-        [expectedTitle, expectedArtist].filter(Boolean).join(' '),
-      ).trim()
-      const alreadyTried = [...uniqueLight, titleOnlyQuery]
-        .filter((q): q is string => Boolean(q))
-        .map((q) => q.toLowerCase())
-      if (candidateBroad && !alreadyTried.includes(candidateBroad.toLowerCase())) {
-        broadQuery = candidateBroad
-        console.log(
-          `[stream] Busca leve sem YouTube embedável (raw=${candidates.length}) — busca ampla "${broadQuery}"`,
-        )
-        const [web, play, flat] = await Promise.all([
-          searchYoutubeWebLight(broadQuery, 12),
-          withBudget(
-            searchYoutubeCandidates(broadQuery, { allowDuringBotLock: true }),
-            LIGHT_SEARCH_BUDGET_MS,
-            { candidates: [] as StreamCandidate[], failed: true },
-          ).then((r) => r.candidates),
-          withBudget(
-            searchYtDlpCandidates(broadQuery, 'youtube', 8),
-            LIGHT_SEARCH_BUDGET_MS,
-            [] as StreamCandidate[],
-          ),
-        ])
-        pushUniqueCandidates(candidates, seenIds, web)
-        pushUniqueCandidates(candidates, seenIds, play)
-        pushUniqueCandidates(candidates, seenIds, flat)
-        ranked = rankLight()
-      }
-    }
-
+  earlyEmbed = pickYoutubeiEmbedCandidate(
+    youtubeiBatch,
+    expectedTitle,
+    expectedArtist,
+    expectedDuration,
+  )
+  if (earlyEmbed && input.excludeSource !== 'youtube') {
+    console.log(
+      `[stream] youtubei hit imediato score=${earlyEmbed.score.toFixed(1)} → youtube-embed "${earlyEmbed.title}" (${earlyEmbed.videoId})`,
+    )
     console.log('[stream.debug]', {
-      event: 'light_candidates',
+      event: 'youtubei_early_embed',
       query: primaryQuery,
-      queries: [...uniqueLight, titleOnlyQuery, broadQuery].filter(
-        (q): q is string => Boolean(q),
-      ),
-      minScore: LIGHT_MIN_ACCEPT_SCORE,
-      uniqueTotal: candidates.length,
-      rankedCount: ranked.length,
-      top: ranked.slice(0, 3).map((r) => ({
-        title: r.title,
-        source: r.source,
-        score: Number(r.score.toFixed(1)),
-      })),
+      youtubeiCount,
+      soundCloudApiCount,
+      score: earlyEmbed.score,
+      videoId: earlyEmbed.videoId,
     })
     return {
       primaryQuery,
       expectedDuration,
-      ranked,
+      ranked: [earlyEmbed, ...rankAll().filter((r) => r.videoId !== earlyEmbed!.videoId)],
       rawCount: candidates.length,
       discardReasons,
       candidates,
     }
   }
 
-  let playDlCount = 0
-  let playDlFailed = false
-  let soundCloudApiCount = 0
-  let ytDlpYoutubeCount = 0
-  let ytDlpSoundCloudCount = 0
-  let ytDlpRan = false
-
-  const countIdentityHits = (pool: StreamCandidate[]) =>
-    pool.filter((c) => {
-      if (
-        expectedTitle &&
-        titleFullyPresentInCandidate(expectedTitle, c.title) &&
-        durationWithinSeconds(c.duration, expectedDuration, 12)
-      ) {
-        return true
-      }
-      if (
-        primaryArtist &&
-        expectedTitle &&
-        artistAndTitleAppearInFullTitle(
-          primaryArtist,
-          expectedTitle,
-          c.title,
-        )
-      ) {
-        return true
-      }
-      const channelHit =
-        Boolean(primaryArtist) &&
-        Boolean(c.channel) &&
-        (isArtistMatch(primaryArtist, c.channel as string) ||
-          (groupOrLastArtist
-            ? isArtistMatch(groupOrLastArtist, c.channel as string)
-            : false))
-      const titleHit = expectedTitle
-        ? titleKeywordsPresent(expectedTitle, c.title, 0.55)
-        : true
-      return channelHit && titleHit
-    }).length
-
-  const runYtDlpFallback = async (reason: string) => {
-    const ytDlpJobs: Array<Promise<StreamCandidate[]>> = []
-    if (cleanTitle) {
-      // Paralelo: ytsearch6 | ytsearch5 Topic | scsearch6 (sem aspas rígidas)
-      if (primaryArtist) {
-        ytDlpJobs.push(
-          searchYtDlpCandidates(
-            `${primaryArtist} ${cleanTitle}`,
-            'youtube',
-            6,
-          ),
-          searchYtDlpCandidates(
-            `${primaryArtist} - Topic ${cleanTitle}`,
-            'youtube',
-            5,
-          ),
-          searchYtDlpCandidates(
-            `${primaryArtist} ${cleanTitle}`,
-            'soundcloud',
-            6,
-          ),
-        )
-        const stripped = stripArtistCatalogSuffix(primaryArtist)
-        if (
-          stripped &&
-          stripped.toLowerCase() !== primaryArtist.toLowerCase()
-        ) {
-          ytDlpJobs.push(
-            searchYtDlpCandidates(
-              `${stripped} ${cleanTitle} audio`,
-              'youtube',
-              6,
-            ),
-          )
-        }
-      }
-      if (
-        groupOrLastArtist &&
-        groupOrLastArtist.toLowerCase() !== primaryArtist.toLowerCase()
-      ) {
-        ytDlpJobs.push(
-          searchYtDlpCandidates(
-            `${groupOrLastArtist} ${cleanTitle}`,
-            'youtube',
-            6,
-          ),
-          searchYtDlpCandidates(
-            `${groupOrLastArtist} ${cleanTitle}`,
-            'soundcloud',
-            6,
-          ),
-        )
-      }
-      if (requestedVersionTerms.length > 0) {
-        ytDlpJobs.push(
-          searchYtDlpCandidates(
-            `${cleanTitle} ${requestedVersionTerms[0]}`,
-            'youtube',
-            5,
-          ),
-        )
-      } else if (!primaryArtist) {
-        ytDlpJobs.push(
-          searchYtDlpCandidates(
-            `${cleanTitle} official audio`,
-            'youtube',
-            5,
-          ),
-        )
-      }
-    } else if (primaryQuery) {
-      ytDlpJobs.push(
-        searchYtDlpCandidates(primaryQuery, 'youtube', 6),
-        searchYtDlpCandidates(primaryQuery, 'soundcloud', 6),
-      )
-    }
-
-    if (ytDlpJobs.length === 0) return
-
-    ytDlpRan = true
+  // youtubei zerou → uma única chamada yt-dlp ytsearch3 (timeout 4.5s)
+  if (youtubeiCount === 0 && input.excludeSource !== 'youtube') {
+    const ytDlpQuery =
+      primaryArtist && cleanTitle
+        ? `${primaryArtist} ${cleanTitle}`
+        : primaryQuery
     console.log(
-      `[stream] Fallback yt-dlp (ytsearch6/ytsearch5-Topic/scsearch6) para "${primaryQuery}" (${reason})`,
+      `[stream] youtubei=0 — yt-dlp único ytsearch3:"${ytDlpQuery}" (≤${YTDLP_LIGHT_SEARCH_TIMEOUT_MS}ms)`,
     )
-    const batches = await Promise.all(ytDlpJobs)
-    for (const batch of batches) {
-      for (const item of batch) {
-        if (item.source === 'youtube') ytDlpYoutubeCount += 1
-        else ytDlpSoundCloudCount += 1
-      }
-      pushUniqueCandidates(candidates, seenIds, batch)
-    }
-  }
+    const ytDlpBatch = await searchYtDlpCandidates(
+      ytDlpQuery,
+      'youtube',
+      3,
+      YTDLP_LIGHT_SEARCH_TIMEOUT_MS,
+    )
+    ytDlpYoutubeCount = ytDlpBatch.length
+    pushUniqueCandidates(candidates, seenIds, ytDlpBatch)
 
-  // play-dl/API + yt-dlp (ytsearch6 + scsearch6) em paralelo
-  const playDlSearch = (async () => {
-    for (const q of uniqueQueries) {
-      const [ytResult, sc] = await Promise.all([
-        searchYoutubeCandidates(q),
-        searchSoundCloudCandidates(q),
-      ])
-      if (ytResult.failed) playDlFailed = true
-      playDlCount += ytResult.candidates.length
-      soundCloudApiCount += sc.length
-      pushUniqueCandidates(candidates, seenIds, [
-        ...ytResult.candidates,
-        ...sc,
-      ])
-      if (candidates.length >= 10) break
-    }
-  })()
-
-  const primaryYtDlpSearch = (async () => {
-    if (!primaryArtist || !cleanTitle) return
-    const strippedPrimary = stripArtistCatalogSuffix(primaryArtist)
-    const ytDlpPrimaryJobs: Array<Promise<StreamCandidate[]>> = [
-      searchYtDlpCandidates(
-        `${primaryArtist} ${cleanTitle}`,
-        'youtube',
-        6,
-      ),
-      searchYtDlpCandidates(
-        `${primaryArtist} - Topic ${cleanTitle}`,
-        'youtube',
-        5,
-      ),
-      searchYtDlpCandidates(
-        `${primaryArtist} ${cleanTitle}`,
-        'soundcloud',
-        6,
-      ),
-    ]
-    // Contas "archive/records/official/topic": busca também o nome base
-    if (
-      strippedPrimary &&
-      strippedPrimary.toLowerCase() !== primaryArtist.toLowerCase()
-    ) {
-      ytDlpPrimaryJobs.push(
-        searchYtDlpCandidates(
-          `${strippedPrimary} ${cleanTitle} audio`,
-          'youtube',
-          6,
-        ),
-        searchYtDlpCandidates(
-          `${strippedPrimary} ${cleanTitle}`,
-          'soundcloud',
-          6,
-        ),
+    earlyEmbed = pickYoutubeiEmbedCandidate(
+      ytDlpBatch,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+    )
+    if (earlyEmbed) {
+      console.log(
+        `[stream] yt-dlp flat hit score=${earlyEmbed.score.toFixed(1)} → youtube-embed "${earlyEmbed.title}" (${earlyEmbed.videoId})`,
       )
-    }
-    const batches = await Promise.all(ytDlpPrimaryJobs)
-    ytDlpRan = true
-    for (const batch of batches) {
-      for (const item of batch) {
-        if (item.source === 'youtube') ytDlpYoutubeCount += 1
-        else ytDlpSoundCloudCount += 1
-      }
-      pushUniqueCandidates(candidates, seenIds, batch)
-    }
-  })()
-
-  await Promise.all([playDlSearch, primaryYtDlpSearch])
-
-  const identityHits = countIdentityHits(candidates)
-  // Extra fallback (grupo / versão) se ainda fraco ou preferSoundCloud
-  const needsYtDlpFallback =
-    playDlFailed ||
-    playDlCount < 3 ||
-    identityHits < 1 ||
-    input.preferSource === 'soundcloud'
-
-  if (needsYtDlpFallback) {
-    await runYtDlpFallback(
-      `play-dl failed=${playDlFailed}, count=${playDlCount}, identityHits=${identityHits}, prefer=${input.preferSource ?? 'none'}`,
-    )
-  }
-
-  console.log('[stream.debug]', {
-    event: 'raw_candidates',
-    query: primaryQuery,
-    expectedTitle,
-    expectedArtist,
-    expectedDuration,
-    estimatedDuration: isEstimatedExpectedDuration(expectedDuration),
-    playDlCount,
-    playDlFailed,
-    soundCloudApiCount,
-    ytDlpYoutubeCount,
-    ytDlpSoundCloudCount,
-    identityHits: countIdentityHits(candidates),
-    uniqueTotal: candidates.length,
-    samples: candidates.slice(0, 12).map((c) => ({
-      title: c.title,
-      duration: c.duration,
-      source: c.source,
-      channel: c.channel ?? null,
-    })),
-  })
-
-  let ranked = rankStreamCandidates(
-    candidates,
-    expectedTitle,
-    expectedArtist,
-    expectedDuration,
-    false,
-    true,
-    discardReasons,
-  )
-
-  // Segunda passagem flexível — independentes / prod. / ±35s / reposts
-  if (ranked.length === 0 && candidates.length > 0) {
-    console.warn(
-      `[stream] Filtro estrito zerou candidatos (${candidates.length} brutos) — soft pass para "${primaryQuery}"`,
-    )
-    ranked = rankStreamCandidates(
-      candidates,
-      expectedTitle,
-      expectedArtist,
-      expectedDuration,
-      true,
-      true,
-      discardReasons,
-    )
-  }
-
-  // Último recurso: se ainda vazio e yt-dlp não rodou, força busca rápida
-  if (ranked.length === 0 && !ytDlpRan) {
-    await runYtDlpFallback('ranked vazio após play-dl/SC')
-    console.log('[stream.debug]', {
-      event: 'raw_candidates_after_ytdlp',
-      query: primaryQuery,
-      ytDlpYoutubeCount,
-      ytDlpSoundCloudCount,
-      uniqueTotal: candidates.length,
-      identityHits: countIdentityHits(candidates),
-    })
-    ranked = rankStreamCandidates(
-      candidates,
-      expectedTitle,
-      expectedArtist,
-      expectedDuration,
-      false,
-      true,
-      discardReasons,
-    )
-    if (ranked.length === 0 && candidates.length > 0) {
-      ranked = rankStreamCandidates(
-        candidates,
-        expectedTitle,
-        expectedArtist,
+      return {
+        primaryQuery,
         expectedDuration,
-        true,
-        true,
+        ranked: [
+          earlyEmbed,
+          ...rankAll().filter((r) => r.videoId !== earlyEmbed!.videoId),
+        ],
+        rawCount: candidates.length,
         discardReasons,
-      )
+        candidates,
+      }
     }
   }
 
-  // Artistas com escrita não-latina (ex.: 古石ビジュー): busca só pelo título
+  // Artista não-latino sem hits: reforço youtubei só pelo título (sem play-dl)
   if (
-    ranked.length === 0 &&
+    candidates.length === 0 &&
     expectedTitle &&
     expectedArtist &&
     hasNonLatinScript(expectedArtist)
   ) {
     console.log(
-      `[stream] Fallback título-only (artista não-latino) para "${expectedTitle}"`,
+      `[stream] Fallback título-only (artista não-latino) youtubei → "${expectedTitle}"`,
     )
-    const titleOnlyBatches = await Promise.all([
-      searchYtDlpCandidates(`${expectedTitle} official`, 'youtube', 6),
-      searchYtDlpCandidates(`${expectedTitle} audio`, 'youtube', 6),
-      searchYoutubeCandidates(`${expectedTitle} Official Audio`),
-      searchYoutubeCandidates(`${expectedTitle} Audio`),
-    ])
-    for (const batch of titleOnlyBatches) {
-      const list = Array.isArray(batch)
-        ? batch
-        : (batch as YoutubeSearchResult).candidates
-      for (const item of list) {
-        if (item.source === 'youtube') ytDlpYoutubeCount += 1
-      }
-      pushUniqueCandidates(candidates, seenIds, list)
-    }
-
-    // Validação por duração: soft ranking prioriza match temporal da faixa
-    ranked = rankStreamCandidates(
-      candidates,
+    const titleOnly = await searchYoutubeWebLight(
       expectedTitle,
-      '', // sem exigir artista no canal (nome não-latino raramente aparece)
-      expectedDuration,
-      false,
-      true,
-      discardReasons,
+      8,
+      YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
     )
-    if (ranked.length === 0 && candidates.length > 0) {
-      ranked = rankStreamCandidates(
-        candidates,
-        expectedTitle,
-        '',
-        expectedDuration,
-        true,
-        true,
-        discardReasons,
-      )
-    }
-
-    console.log('[stream.debug]', {
-      event: 'non_latin_title_fallback',
-      query: primaryQuery,
-      expectedTitle,
-      expectedArtist,
-      uniqueTotal: candidates.length,
-      rankedCount: ranked.length,
-      top: ranked.slice(0, 5).map((r) => ({
-        title: r.title,
-        duration: r.duration,
-        source: r.source,
-        score: Number(r.score.toFixed(1)),
-      })),
-    })
+    youtubeiCount += titleOnly.length
+    pushUniqueCandidates(candidates, seenIds, titleOnly)
   }
 
+  let ranked = rankAll()
+
   console.log('[stream.debug]', {
-    event: 'ranked_summary',
+    event: 'light_candidates',
     query: primaryQuery,
+    youtubeiCount,
+    soundCloudApiCount,
+    ytDlpYoutubeCount,
+    playDlDisabled: true,
+    minScore: LIGHT_MIN_ACCEPT_SCORE,
+    uniqueTotal: candidates.length,
     rankedCount: ranked.length,
     top: ranked.slice(0, 5).map((r) => ({
       title: r.title,
@@ -3625,6 +3297,23 @@ async function resolveStreamResultUncached(
     progress,
     rankYoutubeByTitleAndDuration(collected, input),
   )
+
+  // youtubei/ytsearch3 já achou match compatível → embed sem rodadas de extração
+  const earlyEmbedHit = ranked.find(
+    (item) =>
+      item.youtubeEmbed &&
+      item.source === 'youtube' &&
+      YOUTUBE_EMBED_ID_RE.test(item.videoId) &&
+      (item.score >= LIGHT_MIN_ACCEPT_SCORE ||
+        !expectedDuration ||
+        expectedDuration <= 0),
+  )
+  if (earlyEmbedHit && input.excludeSource !== 'youtube') {
+    console.warn(
+      `[stream] Fallback youtube-embed imediato (youtubei/light) score=${earlyEmbedHit.score.toFixed(1)} → "${earlyEmbedHit.title}" (${earlyEmbedHit.videoId})`,
+    )
+    return earlyEmbedHit
+  }
 
   // excludeSource=soundcloud sem YouTube no ranking (ex.: canal ≠ uploader SC):
   // ranking secundário só título + duração para o embed em vez de 404
@@ -3986,8 +3675,8 @@ function buildYoutubeEmbedFallback(
 }
 
 /**
- * raw=0 / play-dl+SC+yt-dlp vazios: POST youtubei/v1/search (videoRenderer),
- * sem spawn de processo. Timeout 6s → youtube-embed em vez de 404.
+ * raw=0 / SC+yt-dlp vazios: POST youtubei/v1/search (ANDROID→WEB),
+ * sem spawn de processo. Timeout 4s → youtube-embed em vez de 404.
  */
 async function resolveYoutubeEmbedViaHttpFallback(
   input: StreamResolveInput,
@@ -4013,7 +3702,7 @@ async function resolveYoutubeEmbedViaHttpFallback(
   if (queries.length === 0) return null
 
   console.warn(
-    `[stream] raw=${collected.rawCount} — fallback youtubei/v1/search (6s) → "${queries[0]}"`,
+    `[stream] raw=${collected.rawCount} — fallback youtubei/v1/search (4s) → "${queries[0]}"`,
   )
 
   const seenIds = new Set<string>()
@@ -7507,6 +7196,8 @@ async function proxySpotifyAlbumRequest(
     res.status(200).json(cached.body)
   }
 
+  const isArtistAlbumsPath = /^\/artists\/[^/]+\/albums$/.test(upstreamPath)
+
   const sendCooldown = () => {
     const stale = readSpotifyCatalogCache(cacheKey)
     if (stale) {
@@ -7514,6 +7205,15 @@ async function proxySpotifyAlbumRequest(
         `[spotify] 429/cooldown — servindo cache ${stale.fresh ? 'fresco' : 'expirado'} → ${cacheKey}`,
       )
       sendCached(stale, stale.fresh ? 'HIT' : 'STALE')
+      return
+    }
+    // /artists/:id/albums: nunca propaga 429 ao browser — lista vazia soft
+    if (isArtistAlbumsPath) {
+      console.warn(
+        `[spotify] 429/cooldown sem cache — soft empty albums → ${cacheKey}`,
+      )
+      res.setHeader('X-Azuri-Cache', 'MISS')
+      res.status(200).json({ items: [], cached: false, rateLimited: true })
       return
     }
     const retryAfter = Math.max(
