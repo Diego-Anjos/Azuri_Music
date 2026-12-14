@@ -14,6 +14,7 @@ import {
 } from '../services/playbackStateService'
 import { searchTracksByQuery } from '../services/spotify'
 import {
+  isStreamResolveCoolingDown,
   resolveAudioStream,
   resolveYoutubeVideoId,
   type ResolvedAudioMatch,
@@ -564,6 +565,12 @@ async function startPlayback(
   }
 
   if (!resolved?.videoId && autoplay) {
+    // HTTP 429: não dispare recovery com bypassCache / resolve=1
+    if (isStreamResolveCoolingDown()) {
+      pauseUnavailableKeepTrack(track)
+      return
+    }
+
     // Clique manual: NUNCA handleNextTrack — recovery SC ou pausa na faixa
     if (manualSelection) {
       await usePlayerStore.getState().handleStreamLoadFailure({ requestId })
@@ -656,6 +663,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (state.manualSelection) {
         // youtube-embed: sem recovery SoundCloud nem proxy /api/stream
         if (track.audioUrl || (state.youtubeVideoId && !state.localAudioUrl)) {
+          pauseUnavailableKeepTrack(track)
+          return
+        }
+
+        // HTTP 429 no resolve: não dispare forceTranscode / bypassCache
+        if (isStreamResolveCoolingDown()) {
           pauseUnavailableKeepTrack(track)
           return
         }

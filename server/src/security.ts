@@ -158,6 +158,24 @@ setInterval(() => {
   }
 }, 60_000).unref()
 
+/**
+ * IP real atrás de proxy (Render/Railway/Nginx): primeiro hop de X-Forwarded-For.
+ * Sem o header, cai em req.ip (respeita trust proxy) e depois no socket.
+ */
+export function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for']
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    const first = forwarded.split(',')[0]?.trim()
+    if (first) return first
+  } else if (Array.isArray(forwarded)) {
+    for (const entry of forwarded) {
+      const first = entry.split(',')[0]?.trim()
+      if (first) return first
+    }
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown'
+}
+
 export function createRateLimiter(options: RateLimiterOptions): express.RequestHandler {
   const buckets = new Map<string, RateBucket>()
   allBuckets.push(buckets)
@@ -173,7 +191,7 @@ export function createRateLimiter(options: RateLimiterOptions): express.RequestH
       baseMax = typeof options.max === 'function' ? options.max() : options.max
     }
 
-    const ip = req.ip || req.socket.remoteAddress || 'unknown'
+    const ip = getClientIp(req)
     const isRange = Boolean(options.rangeMultiplier) && isContinuationRange(req)
     const key = isRange ? `${ip}|range` : ip
     const max = isRange ? baseMax * (options.rangeMultiplier ?? 1) : baseMax
@@ -219,11 +237,11 @@ export const spotifyRateLimiter = createRateLimiter({
   max: () => readPositiveInt(process.env.RATE_LIMIT_SPOTIFY_PER_MIN, 60),
 })
 
-/** Teto global /api/*: impede um cliente em loop de travar os demais. */
+/** Teto global /api/*: 240/min por IP real (excluir avatar no mount). */
 export const apiRateLimiter = createRateLimiter({
   name: 'api',
   windowMs: 60_000,
-  max: () => readPositiveInt(process.env.RATE_LIMIT_API_PER_MIN, 60),
+  max: () => readPositiveInt(process.env.RATE_LIMIT_API_PER_MIN, 240),
 })
 
 /* -------------------------------------------------------------------------- */

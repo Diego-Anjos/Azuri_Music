@@ -1,5 +1,9 @@
 import { STREAM_API_URL } from '../lib/apiConfig'
 import { fetchWithColdStartRetry } from '../lib/apiFetch'
+import {
+  fetchArtistAvatar,
+  peekArtistAvatarCache,
+} from './artistAvatarService'
 
 export interface SpotifyPlaylist {
   id: string
@@ -3001,39 +3005,12 @@ function lookupCachedArtistAvatar(artist: {
   return undefined
 }
 
-/** Avatar via backend (Spotify + Deezer) — evita 429 no client. */
+/** Avatar via backend (Spotify + Deezer) — in-flight + cache compartilhado. */
 async function fetchArtistAvatarFromBackend(artist: {
   id?: string
   name: string
 }): Promise<string | null> {
-  const params = new URLSearchParams()
-  const name = artist.name?.trim()
-  const id = artist.id?.trim()
-  if (name) params.set('name', name)
-  if (id) params.set('id', id)
-  if (![...params.keys()].length) return null
-
-  try {
-    const res = await fetch(`${STREAM_API_URL}/api/artist/avatar?${params.toString()}`)
-    if (!res.ok) return null
-    const data = (await res.json()) as {
-      imageUrl?: string | null
-      url?: string | null
-    }
-    const url = data.imageUrl?.trim() || data.url?.trim() || ''
-    if (!url) return null
-    // Silhueta cinza genérica do Deezer (sem hash de foto)
-    if (
-      /images\/artist\/\//i.test(url) ||
-      /default_artist/i.test(url) ||
-      /\/artist\/\/+/i.test(url)
-    ) {
-      return null
-    }
-    return url
-  } catch {
-    return null
-  }
+  return fetchArtistAvatar(artist)
 }
 
 /** Pontuação de proximidade de nome para escolher o melhor hit da search. */
@@ -3112,22 +3089,38 @@ export async function resolveArtistAvatar(
   const name = artist.name?.trim() || ''
   if (!name && !artist.id) return null
 
+  // Memória local (id/nome) + serviço compartilhado (inclui falha/429 em cooldown)
   const cached = lookupCachedArtistAvatar(artist)
-  if (typeof cached === 'string' && cached) {
-    return usedImageUrls.has(cached) ? null : cached
+  if (cached !== undefined) {
+    if (typeof cached === 'string' && cached) {
+      return usedImageUrls.has(cached) ? null : cached
+    }
+    return null
+  }
+  const sharedCached = peekArtistAvatarCache(artist)
+  if (sharedCached !== undefined) {
+    rememberArtistAvatar(artist, sharedCached)
+    if (typeof sharedCached === 'string' && sharedCached) {
+      return usedImageUrls.has(sharedCached) ? null : sharedCached
+    }
+    return null
   }
 
-  // Preferir backend (Spotify + Deezer, cache 24h) — reduz 429 no browser
+  // Preferir backend (Spotify + Deezer) — in-flight + localStorage
   const fromBackend = await fetchArtistAvatarFromBackend(artist)
+  rememberArtistAvatar(artist, fromBackend)
   if (fromBackend) {
-    rememberArtistAvatar(artist, fromBackend)
     return usedImageUrls.has(fromBackend) ? null : fromBackend
+  }
+  // Backend cacheou falha/429 (10min): não martelar api.spotify.com no mesmo ciclo
+  if (peekArtistAvatarCache(artist) === null) {
+    return null
   }
 
   let resolvedId =
     artist.id?.trim() && isValidSpotifyId(artist.id) ? artist.id.trim() : ''
   /** true quando o Spotify confirmou artista sem images de perfil. */
-  let sawEmptyProfileImages = cached === null
+  let sawEmptyProfileImages = false
 
   if (isSpotifyCoolingDown()) {
     rememberArtistAvatar(artist, null, resolvedId || undefined)

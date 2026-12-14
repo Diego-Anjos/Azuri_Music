@@ -136,13 +136,18 @@ const PORT = Number(process.env.PORT) || 3001
 
 app.disable('x-powered-by')
 // Atrás de proxy reverso (Render, Railway, Nginx…) o IP real vem do X-Forwarded-For.
-if (process.env.TRUST_PROXY?.trim()) {
-  const raw = process.env.TRUST_PROXY.trim()
-  const hops = Number(raw)
-  app.set(
-    'trust proxy',
-    Number.isFinite(hops) ? hops : raw === 'true' ? true : raw,
-  )
+// Sem trust proxy, todos os clientes caem no mesmo IP (127.0.0.1 / IP do proxy).
+{
+  const raw = process.env.TRUST_PROXY?.trim()
+  if (raw) {
+    const hops = Number(raw)
+    app.set(
+      'trust proxy',
+      Number.isFinite(hops) ? hops : raw === 'true' ? true : raw,
+    )
+  } else {
+    app.set('trust proxy', 1)
+  }
 }
 
 const GEMINI_KEY_PLACEHOLDER = /COLE_SUA_CHAVE|sua_chave_aqui|your[_-]?key/i
@@ -181,8 +186,14 @@ app.get('/api/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store')
   res.json({ ok: true })
 })
-// Teto global por IP (60/min) + limites específicos de stream/spotify
-app.use('/api', apiRateLimiter)
+// Teto global por IP real (240/min) — avatares ficam fora do bloqueador estrito
+app.use('/api', (req, res, next) => {
+  if (req.path === '/artist/avatar') {
+    next()
+    return
+  }
+  apiRateLimiter(req, res, next)
+})
 app.use('/api/stream', streamRateLimiter)
 app.use('/api/spotify', spotifyRateLimiter)
 // Respostas repetidas do Spotify saem da memória (evita 429 no upstream)
@@ -2106,8 +2117,9 @@ type YoutubeSearchResult = {
 
 async function searchYoutubeCandidates(
   searchQuery: string,
+  options?: { allowDuringBotLock?: boolean },
 ): Promise<YoutubeSearchResult> {
-  const results = await safePlayDlYoutubeSearch(searchQuery, 5)
+  const results = await safePlayDlYoutubeSearch(searchQuery, 5, options)
   if (results == null) return { candidates: [], failed: true }
   return {
     candidates: results
@@ -2768,15 +2780,32 @@ async function collectStreamCandidatesOnce(
   const seenIds = new Set<string>(input.excludeVideoIds ?? [])
   const candidates: StreamCandidate[] = []
 
-  // Cooldown anti-bot: só HTTP leve (SoundCloud API + HTML do YouTube),
-  // nenhum spawn de yt-dlp (ytsearch/scsearch) nem play-dl
+  // Cooldown anti-bot: bloqueia só download/extração pesada de áudio.
+  // Mantém busca leve de metadados (play-dl + yt-dlp --flat-playlist + HTML)
+  // para achar videoId e devolver youtube-embed em vez de raw=0 / 404.
   if (isYoutubeBotBlocked()) {
     // Artista sempre na query: sem ele o YouTube devolve homônimos ("Ari Lennox - Slide")
     const uniqueLight = [...new Set([primaryQuery, `${primaryQuery} topic`])]
 
     const searchLight = async (queries: string[], scQuery: string) => {
+      const metaQueries = queries.slice(0, 2)
       const batches = await Promise.all([
         ...queries.map((q) => searchYoutubeWebLight(q, 6)),
+        ...metaQueries.map(async (q) => {
+          const result = await withBudget(
+            searchYoutubeCandidates(q, { allowDuringBotLock: true }),
+            LIGHT_SEARCH_BUDGET_MS,
+            { candidates: [] as StreamCandidate[], failed: true },
+          )
+          return result.candidates
+        }),
+        ...metaQueries.map((q) =>
+          withBudget(
+            searchYtDlpCandidates(q, 'youtube', 6),
+            LIGHT_SEARCH_BUDGET_MS,
+            [] as StreamCandidate[],
+          ),
+        ),
         withBudget(
           searchSoundCloudCandidates(scQuery),
           LIGHT_SEARCH_BUDGET_MS,
@@ -2847,11 +2876,23 @@ async function collectStreamCandidatesOnce(
       if (candidates.length === 0) {
         await searchLight([cleanTitle], cleanTitle)
       } else {
-        pushUniqueCandidates(
-          candidates,
-          seenIds,
-          await searchYoutubeWebLight(cleanTitle, 6),
-        )
+        // Já há SC/outros: só reforça YouTube (HTML + play-dl + flat-playlist)
+        const [web, play, flat] = await Promise.all([
+          searchYoutubeWebLight(cleanTitle, 6),
+          withBudget(
+            searchYoutubeCandidates(cleanTitle, { allowDuringBotLock: true }),
+            LIGHT_SEARCH_BUDGET_MS,
+            { candidates: [] as StreamCandidate[], failed: true },
+          ).then((r) => r.candidates),
+          withBudget(
+            searchYtDlpCandidates(cleanTitle, 'youtube', 6),
+            LIGHT_SEARCH_BUDGET_MS,
+            [] as StreamCandidate[],
+          ),
+        ])
+        pushUniqueCandidates(candidates, seenIds, web)
+        pushUniqueCandidates(candidates, seenIds, play)
+        pushUniqueCandidates(candidates, seenIds, flat)
       }
       ranked = rankLight()
     }
@@ -2871,11 +2912,22 @@ async function collectStreamCandidatesOnce(
         console.log(
           `[stream] Busca leve sem YouTube embedável (raw=${candidates.length}) — busca ampla "${broadQuery}"`,
         )
-        pushUniqueCandidates(
-          candidates,
-          seenIds,
-          await searchYoutubeWebLight(broadQuery, 12),
-        )
+        const [web, play, flat] = await Promise.all([
+          searchYoutubeWebLight(broadQuery, 12),
+          withBudget(
+            searchYoutubeCandidates(broadQuery, { allowDuringBotLock: true }),
+            LIGHT_SEARCH_BUDGET_MS,
+            { candidates: [] as StreamCandidate[], failed: true },
+          ).then((r) => r.candidates),
+          withBudget(
+            searchYtDlpCandidates(broadQuery, 'youtube', 8),
+            LIGHT_SEARCH_BUDGET_MS,
+            [] as StreamCandidate[],
+          ),
+        ])
+        pushUniqueCandidates(candidates, seenIds, web)
+        pushUniqueCandidates(candidates, seenIds, play)
+        pushUniqueCandidates(candidates, seenIds, flat)
         ranked = rankLight()
       }
     }
@@ -6500,7 +6552,10 @@ async function searchYoutubeVideoCandidates(
   limit = 5,
 ): Promise<OfficialVideoCandidate[]> {
   try {
-    const results = await safePlayDlYoutubeSearch(searchQuery, limit)
+    // Metadados leves: permitido sob anti-bot (só download pesado é bloqueado)
+    const results = await safePlayDlYoutubeSearch(searchQuery, limit, {
+      allowDuringBotLock: true,
+    })
     if (!results) return []
     return results
       .filter((item) => item?.id)
@@ -7032,14 +7087,17 @@ app.get('/api/artist-meta', handleArtistMetaRequest)
 app.get('/api/artist-banner', handleArtistMetaRequest)
 
 /* -------------------------------------------------------------------------- */
-/*  Avatar de artista: Spotify → Deezer (cache 24h, anti-429)                  */
+/*  Avatar de artista: Spotify → Deezer (LRU 24h, falhas/429 = 10min)          */
 /* -------------------------------------------------------------------------- */
 
 const ARTIST_AVATAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000
-const artistAvatarRouteCache = new Map<
-  string,
-  { at: number; imageUrl: string | null; source: string }
->()
+const ARTIST_AVATAR_FAILURE_TTL_MS = 10 * 60 * 1000
+const ARTIST_AVATAR_CACHE_CONTROL = 'public, max-age=86400'
+type ArtistAvatarCacheEntry = { imageUrl: string | null; source: string }
+const artistAvatarRouteCache = new LRUCache<string, ArtistAvatarCacheEntry>(
+  500,
+  ARTIST_AVATAR_CACHE_TTL_MS,
+)
 
 let serverSpotifyAccessToken: string | null = null
 let serverSpotifyTokenExpiresAt = 0
@@ -7554,18 +7612,26 @@ app.get('/api/artist/avatar', async (req, res) => {
 
     const cacheKey = `${id || ''}|${name.toLowerCase()}`
     const cached = artistAvatarRouteCache.get(cacheKey)
-    if (cached && Date.now() - cached.at < ARTIST_AVATAR_CACHE_TTL_MS) {
-      const cachedUrl = sanitizeArtistAvatarUrl(cached.imageUrl)
-      if (cachedUrl !== cached.imageUrl) {
-        artistAvatarRouteCache.set(cacheKey, {
-          ...cached,
-          imageUrl: cachedUrl,
-          source: cachedUrl ? cached.source : 'none',
-        })
+    if (cached) {
+      const cachedUrl = sanitizeArtistAvatarUrl(cached.value.imageUrl)
+      if (cachedUrl !== cached.value.imageUrl) {
+        artistAvatarRouteCache.set(
+          cacheKey,
+          {
+            imageUrl: cachedUrl,
+            source: cachedUrl ? cached.value.source : 'none',
+          },
+          cachedUrl ? ARTIST_AVATAR_CACHE_TTL_MS : ARTIST_AVATAR_FAILURE_TTL_MS,
+        )
       }
+      res.setHeader(
+        'Cache-Control',
+        cachedUrl ? ARTIST_AVATAR_CACHE_CONTROL : 'public, max-age=600',
+      )
+      res.setHeader('X-Azuri-Cache', 'HIT')
       res.status(200).json({
         imageUrl: cachedUrl,
-        source: cachedUrl ? cached.source : 'none',
+        source: cachedUrl ? cached.value.source : 'none',
         cached: true,
       })
       return
@@ -7590,12 +7656,25 @@ app.get('/api/artist/avatar', async (req, res) => {
     imageUrl = sanitizeArtistAvatarUrl(imageUrl)
     if (!imageUrl) source = source === 'deezer' ? 'none' : source
 
-    artistAvatarRouteCache.set(cacheKey, {
-      at: Date.now(),
-      imageUrl,
-      source: imageUrl ? source : 'none',
-    })
+    // Sucesso: 24h. Falha / 429 Spotify (sem avatar): 10min para não martelar APIs.
+    const ttlMs = imageUrl
+      ? ARTIST_AVATAR_CACHE_TTL_MS
+      : ARTIST_AVATAR_FAILURE_TTL_MS
 
+    artistAvatarRouteCache.set(
+      cacheKey,
+      {
+        imageUrl,
+        source: imageUrl ? source : 'none',
+      },
+      ttlMs,
+    )
+
+    res.setHeader(
+      'Cache-Control',
+      imageUrl ? ARTIST_AVATAR_CACHE_CONTROL : 'public, max-age=600',
+    )
+    res.setHeader('X-Azuri-Cache', 'MISS')
     res.status(200).json({
       imageUrl,
       source: imageUrl ? source : 'none',
@@ -7603,6 +7682,7 @@ app.get('/api/artist/avatar', async (req, res) => {
     })
   } catch (error) {
     console.error('Erro em /api/artist/avatar:', error)
+    res.setHeader('Cache-Control', 'public, max-age=600')
     res.status(200).json({ imageUrl: null, source: 'error' })
   }
 })
@@ -10538,6 +10618,6 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(
     `🎧 Tarefas pesadas: máx. ${HEAVY_TASK_MAX_CONCURRENT} simultâneas + fila ${HEAVY_TASK_MAX_QUEUE} (pipes=${getMediaPipeLimit()})`,
   )
-  console.log('🗜️ compression + rate-limit /api 60/min/IP ativos')
+  console.log('🗜️ compression + rate-limit /api 240/min/IP real (avatar excluído)')
 })
 

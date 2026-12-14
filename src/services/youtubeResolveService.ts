@@ -388,6 +388,40 @@ type MemoryResolveEntry = {
 }
 const resolveMemoryCache = new Map<string, MemoryResolveEntry>()
 
+/** Circuit breaker global: HTTP 429 em /api/stream/resolve. */
+let streamResolveCooldownUntil = 0
+const RESOLVE_COOLDOWN_DEFAULT_MS = 60_000
+const RESOLVE_COOLDOWN_MIN_MS = 5_000
+const RESOLVE_COOLDOWN_MAX_MS = 5 * 60_000
+
+export function isStreamResolveCoolingDown(): boolean {
+  return Date.now() < streamResolveCooldownUntil
+}
+
+export function getStreamResolveCooldownRemainingMs(): number {
+  return Math.max(0, streamResolveCooldownUntil - Date.now())
+}
+
+function tripStreamResolveCooldown(retryAfterHeader: string | null): void {
+  let ms = RESOLVE_COOLDOWN_DEFAULT_MS
+  if (retryAfterHeader?.trim()) {
+    const seconds = Number(retryAfterHeader)
+    if (Number.isFinite(seconds) && seconds > 0) {
+      ms = Math.round(seconds * 1000)
+    } else {
+      const until = Date.parse(retryAfterHeader)
+      if (Number.isFinite(until)) {
+        ms = Math.max(0, until - Date.now())
+      }
+    }
+  }
+  ms = Math.min(Math.max(ms, RESOLVE_COOLDOWN_MIN_MS), RESOLVE_COOLDOWN_MAX_MS)
+  streamResolveCooldownUntil = Date.now() + ms
+  console.warn(
+    `[audio-resolve] HTTP 429 — sem retentativas até ${new Date(streamResolveCooldownUntil).toISOString()} (${Math.ceil(ms / 1000)}s)`,
+  )
+}
+
 function writeMemoryCache(
   track: YoutubeResolveTrack,
   match: ResolvedAudioMatch,
@@ -528,6 +562,11 @@ export async function resolveAudioStream(
     }
   }
 
+  // 429 recente: não dispare /resolve, nem resolve=1, nem bypassCache
+  if (isStreamResolveCoolingDown()) {
+    return null
+  }
+
   // Prefetch de fila = secundário: abortável ao abrir Artista/Álbum
   let prefetchUnregister: (() => void) | null = null
   let resolveOptions = options
@@ -596,6 +635,7 @@ async function fetchResolvedMatch(
 ): Promise<ResolvedAudioMatch | null> {
   try {
     if (options.signal?.aborted) return null
+    if (isStreamResolveCoolingDown()) return null
 
     const response = await fetchWithColdStartRetry(
       `${RESOLVE_URL}?${params.toString()}`,
@@ -603,6 +643,12 @@ async function fetchResolvedMatch(
     )
 
     let data: ResolveResponse | null = null
+
+    if (response.status === 429) {
+      // Não chamar /api/stream?resolve=1 nem bypassCache em cascata
+      tripStreamResolveCooldown(response.headers.get('Retry-After'))
+      return null
+    }
 
     if (response.ok) {
       data = (await response.json()) as ResolveResponse
@@ -614,6 +660,10 @@ async function fetchResolvedMatch(
         `${STREAM_BASE}?${params.toString()}&resolve=1`,
         { headers: { Accept: 'application/json' }, signal: options.signal },
       )
+      if (legacy.status === 429) {
+        tripStreamResolveCooldown(legacy.headers.get('Retry-After'))
+        return null
+      }
       if (legacy.status === 404) return null
       if (!legacy.ok) {
         console.warn(

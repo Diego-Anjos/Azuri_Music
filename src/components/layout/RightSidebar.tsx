@@ -17,11 +17,11 @@ import { Link } from 'react-router-dom'
 import { showToast } from '../AzuriToast'
 import { CoverImage } from '../CoverImage'
 import { useAuth } from '../../contexts/AuthContext'
-import { STREAM_API_URL } from '../../lib/apiConfig'
 import {
   normalizeArtistKey,
   sanitizeArtistDisplayName,
 } from '../../services/artistAffinity'
+import { fetchArtistAvatar } from '../../services/artistAvatarService'
 import { syncFollowedArtistsFromRemote } from '../../services/followedArtistsService'
 import {
   getReleaseArtistNick,
@@ -221,28 +221,12 @@ function pickSuggestedArtistsPool(
   return result
 }
 
-/** Avatar via backend Spotify→Deezer (/api/artist/avatar). */
+/** Avatar via serviço compartilhado (in-flight + cache memória/localStorage). */
 async function fetchSuggestedArtistAvatar(artist: {
   id?: string
   name: string
 }): Promise<string | null> {
-  const params = new URLSearchParams()
-  const name = artist.name?.trim()
-  const id = artist.id?.trim()
-  if (name) params.set('name', name)
-  if (id) params.set('id', id)
-  if (![...params.keys()].length) return null
-
-  try {
-    const res = await fetch(`${STREAM_API_URL}/api/artist/avatar?${params.toString()}`)
-    if (!res.ok) return null
-    const data = (await res.json()) as { imageUrl?: string | null }
-    const url = data.imageUrl?.trim() || ''
-    if (!url || isGenericDeezerArtistImage(url)) return null
-    return url
-  } catch {
-    return null
-  }
+  return fetchArtistAvatar(artist)
 }
 
 async function enrichSuggestedArtistsWithAvatars(

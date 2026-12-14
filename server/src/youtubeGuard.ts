@@ -101,15 +101,25 @@ export type PlayDlYoutubeVideo = {
   description?: string | null
 }
 
+export type PlayDlSearchOptions = {
+  /**
+   * Busca leve de metadados (videoId/título) mesmo com anti-bot ativo.
+   * Download/extração de áudio continua bloqueada pelo caller.
+   */
+  allowDuringBotLock?: boolean
+}
+
 /**
  * play.search (YouTube vídeo) blindado: nunca lança nem gera unhandledRejection.
- * Durante o cooldown anti-bot não toca no play-dl. null = falhou/bloqueado.
+ * Por padrão, durante o cooldown anti-bot não toca no play-dl (null).
+ * Com `allowDuringBotLock`, mantém a pesquisa leve para youtube-embed.
  */
 export async function safePlayDlYoutubeSearch(
   query: string,
   limit: number,
+  options?: PlayDlSearchOptions,
 ): Promise<PlayDlYoutubeVideo[] | null> {
-  if (isYoutubeBotBlocked()) return null
+  if (isYoutubeBotBlocked() && !options?.allowDuringBotLock) return null
   try {
     const results = await play.search(query, {
       limit,
