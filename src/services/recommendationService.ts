@@ -17,7 +17,6 @@ import {
 } from './creatorService'
 import { getFollowingArtists } from './libraryStorage'
 import {
-  computeTasteProfile,
   rememberTrackGenres,
   type TasteArtist,
   type TasteProfile,
@@ -29,10 +28,16 @@ import {
   type SpotifyArtist,
   type SpotifyTrack,
 } from './spotify'
+import {
+  fetchRelatedSuggestedArtists,
+  getWeightedTasteProfile,
+  invalidateTasteProfileCache,
+  type WeightedTasteProfile,
+} from './tasteProfile'
 
 export const HOME_RECS_CACHE_KEY = 'azuri_home_recs_cache'
-/** Cache curto da Home: troca de aba não refaz buscas; mudança de gosto sim. */
-export const HOME_RECS_CACHE_TTL_MS = 10 * 60 * 1000
+/** Alinhado ao Taste Profile (15 min) — troca de aba não refaz buscas. */
+export const HOME_RECS_CACHE_TTL_MS = 15 * 60 * 1000
 /** Cache local de faixas reais por gênero (`azuri_genre_recs_${genre}`). */
 export const GENRE_RECS_CACHE_PREFIX = 'azuri_genre_recs_'
 export const GENRE_RECS_CACHE_TTL_MS = 30 * 60 * 1000
@@ -116,6 +121,8 @@ export type PersonalizedHomeData = {
   suggestedArtists: SuggestedArtist[]
   newTracks: SpotifyTrack[]
   seedGenres: string[]
+  /** Chips "Feito para você": estilos + artistas reais mais ouvidos. */
+  styleChips: string[]
   /** Prateleiras por estilo favorito do perfil. */
   genreShelves: GenreShelf[]
   communityShelf: CommunityShelf | null
@@ -591,6 +598,7 @@ export function clearHomeRecommendationsCache() {
   } catch {
     // ignore
   }
+  invalidateTasteProfileCache()
 }
 
 // ── Montagem da Home ────────────────────────────────────────────────────────
@@ -617,7 +625,13 @@ export async function getHomeRecommendations({
 }: HomeRecommendationsOptions): Promise<PersonalizedHomeData> {
   const now = Date.now()
   const favoriteGenres = uniqueGenres(rawFavorites)
-  const taste = computeTasteProfile({ userId, favoriteGenres, now })
+  if (forceRefresh) invalidateTasteProfileCache(userId)
+  const taste: WeightedTasteProfile = getWeightedTasteProfile({
+    userId,
+    favoriteGenres,
+    now,
+    forceRefresh,
+  })
   const userKey = userId ?? 'guest'
   const cacheKey = `${taste.signature}|${rotationSeed}`
 
@@ -641,13 +655,27 @@ export async function getHomeRecommendations({
     salt: `${userKey}|${rotationSeed}`,
   }
 
-  const seedArtists = taste.isColdStart ? [] : taste.topArtists.slice(0, MAX_SEED_ARTISTS)
-  const vibeGenres = uniqueGenres([
-    ...taste.topGenres.map((g) => g.genre),
-    ...favoriteGenres,
-  ]).slice(0, 2)
+  const seedArtists = taste.isColdStart
+    ? []
+    : taste.topArtists.slice(0, MAX_SEED_ARTISTS)
+  // Cold-start decay: com histórico real, prioriza gêneros/artistas ouvidos (≤15% amplos)
+  const vibeGenres = uniqueGenres(
+    taste.suppressBroadOnboarding
+      ? [
+          ...taste.topGenres.map((g) => g.genre),
+          ...taste.styleChips.filter((c) => !favoriteGenres.includes(c)),
+          ...favoriteGenres,
+        ]
+      : [...taste.topGenres.map((g) => g.genre), ...favoriteGenres],
+  ).slice(0, 2)
   if (vibeGenres.length === 0) vibeGenres.push(...DEFAULT_GENRES)
-  const shelfGenres = (favoriteGenres.length > 0 ? favoriteGenres : vibeGenres).slice(0, 4)
+  const shelfGenres = uniqueGenres(
+    taste.suppressBroadOnboarding
+      ? [...taste.topGenres.map((g) => g.genre), ...favoriteGenres]
+      : favoriteGenres.length > 0
+        ? favoriteGenres
+        : vibeGenres,
+  ).slice(0, 4)
 
   // Lançamentos da comunidade em paralelo às buscas do Spotify
   const releasesPromise = getPublicReleasesCached(60).catch(() => [] as UserRelease[])
@@ -674,14 +702,53 @@ export async function getHomeRecommendations({
 
   const used = new Set<string>()
 
-  // 1) Destaque — catálogo do artista nº 1 (inédito para o usuário) ou estilo nº 1
+  // 1) Destaque — evita faixas das últimas 24h / skipPenalty; rotaciona candidatos
   let featuredRelease: FeaturedRelease | null = null
-  const heroSeed = seedArtists[rotationSeed % Math.max(seedArtists.length, 1)]
-  if (heroSeed) {
-    const [track] = pickTracks(artistPools.get(heroSeed.key) ?? [], used, 1, ctx, {
-      seedArtistKey: heroSeed.key,
+  const heroBlocked = new Set<string>([
+    ...taste.recent24hTrackIds,
+    ...taste.skipPenalizedTrackIds,
+  ])
+  const heroSeed =
+    seedArtists[rotationSeed % Math.max(seedArtists.length, 1)] ?? null
+
+  const pickHeroTrack = (
+    pool: SpotifyTrack[],
+    opts?: { seedArtistKey?: string },
+  ): SpotifyTrack | null => {
+    const freshPool = pool.filter((track) => {
+      const keys = trackIdentityKeys({
+        id: track.id,
+        name: track.name,
+        artistName: track.artistName,
+      })
+      if (keys.some((k) => heroBlocked.has(k) || used.has(k))) return false
+      if (taste.recent24hTrackIds.has(track.id)) return false
+      if (taste.skipPenalizedTrackIds.has(track.id)) return false
+      return true
     })
+    // Rotaciona entre top candidatos sem repetir o mesmo resultado
+    const ranked = pickTracks(freshPool, new Set(used), 6, ctx, {
+      seedArtistKey: opts?.seedArtistKey,
+      maxPerArtist: 2,
+    })
+    if (ranked.length === 0) return null
+    return ranked[rotationSeed % ranked.length] ?? ranked[0]
+  }
+
+  if (heroSeed) {
+    const similarPools = seedArtists
+      .filter((a) => a.key !== heroSeed.key)
+      .flatMap((a) => artistPools.get(a.key) ?? [])
+    const seedPool = [
+      ...(artistPools.get(heroSeed.key) ?? []),
+      ...similarPools,
+    ]
+    const track = pickHeroTrack(seedPool, { seedArtistKey: heroSeed.key })
     if (track) {
+      claimTrackKeys(
+        { id: track.id, name: track.name, artistName: track.artistName },
+        used,
+      )
       featuredRelease = {
         track,
         badgeReason: buildBasedOnBadge(heroSeed.name),
@@ -690,8 +757,12 @@ export async function getHomeRecommendations({
     }
   }
   if (!featuredRelease) {
-    const [track] = pickTracks(genrePool(vibeGenres[0]), used, 1, ctx)
+    const track = pickHeroTrack(genrePool(vibeGenres[0]))
     if (track) {
+      claimTrackKeys(
+        { id: track.id, name: track.name, artistName: track.artistName },
+        used,
+      )
       featuredRelease = {
         track,
         badgeReason: `${HERO_BADGE_PREFIX} • ${vibeGenres[0].toUpperCase()}`,
@@ -795,7 +866,49 @@ export async function getHomeRecommendations({
   ])
   const newTracks = pickTracks(leftovers, used, NEW_TRACKS_LIMIT, ctx)
 
-  const suggestedArtists = buildSuggestedArtists(taste, seedArtists, artistPools, genrePools, vibeGenres)
+  const broadFallbacks = buildSuggestedArtists(
+    taste,
+    seedArtists,
+    artistPools,
+    genrePools,
+    vibeGenres,
+  ).map((artist) => ({
+    id: artist.id,
+    name: artist.name,
+    imageUrl: artist.imageUrl || '',
+    genreTag: 'Descoberta ampla',
+    score: 0.2,
+  }))
+
+  const relatedSuggestions = taste.isColdStart
+    ? []
+    : await fetchRelatedSuggestedArtists({
+        taste,
+        limit: SUGGESTED_ARTISTS_LIMIT,
+        broadFallbacks,
+      })
+
+  const suggestedArtists: SuggestedArtist[] =
+    relatedSuggestions.length > 0
+      ? relatedSuggestions.map((artist) => ({
+          id: artist.id,
+          name: artist.name,
+          imageUrl: artist.imageUrl,
+          genreTag: artist.genreTag,
+        }))
+      : buildSuggestedArtists(
+          taste,
+          seedArtists,
+          artistPools,
+          genrePools,
+          vibeGenres,
+        )
+
+  const styleChips = uniqueGenres([
+    ...taste.styleChips,
+    ...favoriteGenres,
+    ...vibeGenres,
+  ]).slice(0, 10)
 
   const data: PersonalizedHomeData = {
     featuredRelease,
@@ -806,6 +919,7 @@ export async function getHomeRecommendations({
     newTracks:
       newTracks.length > 0 ? newTracks : featuredRelease ? [featuredRelease.track] : [],
     seedGenres: vibeGenres,
+    styleChips,
     genreShelves,
     communityShelf,
     isColdStart: taste.isColdStart,

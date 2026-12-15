@@ -298,6 +298,9 @@ export async function addTrackReaction(
 
   if (!userId) {
     upsertLocalReaction(base)
+    void import('./tasteProfile').then((mod) => {
+      mod.invalidateTasteProfileCache()
+    })
     return base
   }
 
@@ -326,9 +329,15 @@ export async function addTrackReaction(
       id: created.$id,
     }
     upsertLocalReaction(saved)
+    void import('./tasteProfile').then((mod) => {
+      mod.invalidateTasteProfileCache(userId)
+    })
     return saved
   } catch {
     upsertLocalReaction(base)
+    void import('./tasteProfile').then((mod) => {
+      mod.invalidateTasteProfileCache(userId)
+    })
     return base
   }
 }

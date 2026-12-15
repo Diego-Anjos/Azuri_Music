@@ -19,6 +19,25 @@ import {
   resolveListeningUserId,
 } from './listeningHistory'
 
+/** Import dinâmico evita ciclo tasteProfile ↔ listeningHistoryService. */
+function bumpTasteProfileCache(userId?: string | null) {
+  void import('./tasteProfile').then((mod) => {
+    mod.invalidateTasteProfileCache(userId)
+  })
+}
+
+function reportTrackEngagementEnd(input: {
+  trackId: string
+  listenedSeconds: number
+  durationSec: number
+  completed?: boolean
+  userId?: string | null
+}) {
+  void import('./tasteProfile').then((mod) => {
+    mod.noteTrackEngagementEnd(input)
+  })
+}
+
 export const LISTENING_ENTRIES_KEY_PREFIX = 'azuri_listening_entries_'
 export const TASTE_UPDATED_EVENT = 'azuri-taste-updated'
 const TRACK_GENRE_HINTS_KEY = 'azuri_track_genre_hints'
@@ -112,11 +131,23 @@ type ListenSession = {
   key: string
   trackId: string
   seconds: number
+  durationSec: number
   qualified: boolean
   completed: boolean
 }
 
 let activeSession: ListenSession | null = null
+
+function finalizeActiveSession(userId: string | null) {
+  if (!activeSession) return
+  reportTrackEngagementEnd({
+    trackId: activeSession.trackId,
+    listenedSeconds: activeSession.seconds,
+    durationSec: activeSession.durationSec,
+    completed: activeSession.completed,
+    userId,
+  })
+}
 
 function entriesKey(userId: string): string {
   return `${LISTENING_ENTRIES_KEY_PREFIX}${userId}`
@@ -278,6 +309,7 @@ function recordQualifiedListen(userId: string, track: PlayerTrack, genre: string
     // remoto é best-effort
   }
   noteSessionArtistPlay(artistNames)
+  bumpTasteProfileCache(userId)
   emitTasteUpdated(userId)
 }
 
@@ -291,6 +323,7 @@ function recordCompletion(userId: string, trackId: string) {
     weight: entries[index].weight + COMPLETION_BONUS,
   }
   writeEntries(userId, entries)
+  bumpTasteProfileCache(userId)
   emitTasteUpdated(userId)
 }
 
@@ -310,17 +343,25 @@ export function noteListeningTick(
   if (!userId) return
 
   const key = `${track.id}:${sessionKey}`
+  const totalSec =
+    Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : (track.duration_ms ?? 0) / 1000
+
   if (!activeSession || activeSession.key !== key) {
+    finalizeActiveSession(userId)
     activeSession = {
       key,
       trackId: track.id,
       seconds: 0,
+      durationSec: totalSec,
       qualified: false,
       completed: false,
     }
   }
   const session = activeSession
   session.seconds += seconds
+  if (totalSec > 0) session.durationSec = totalSec
 
   if (!session.qualified && session.seconds >= QUALIFIED_LISTEN_SECONDS) {
     session.qualified = true
@@ -328,15 +369,11 @@ export function noteListeningTick(
     recordQualifiedListen(userId, track, genre)
   }
 
-  const totalSec =
-    Number.isFinite(durationSec) && durationSec > 0
-      ? durationSec
-      : (track.duration_ms ?? 0) / 1000
   if (
     session.qualified &&
     !session.completed &&
-    totalSec > 0 &&
-    session.seconds >= totalSec * COMPLETION_RATIO
+    session.durationSec > 0 &&
+    session.seconds >= session.durationSec * COMPLETION_RATIO
   ) {
     session.completed = true
     recordCompletion(userId, track.id)
@@ -599,8 +636,10 @@ export function subscribeTasteSignals(
 
 /** Logout: zera a sessão de escuta e os sinais voláteis do usuário anterior. */
 export function resetListeningSession(): void {
+  finalizeActiveSession(resolveListeningUserId())
   activeSession = null
   clearSessionArtistHits()
+  bumpTasteProfileCache()
   try {
     sessionStorage.removeItem(TRACK_GENRE_HINTS_KEY)
   } catch {

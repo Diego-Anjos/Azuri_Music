@@ -66,6 +66,8 @@ interface MainContentProps {
   newTracks: SpotifyTrack[]
   genreShelves?: GenreShelf[]
   favoriteGenres?: string[]
+  /** Chips dinâmicos (estilos + artistas reais) além dos favoritos do onboarding. */
+  styleChips?: string[]
   /** Título da seção de mixes (ex.: "Na sua Vibe (Trap & Funk)"). */
   mixesTitle?: string
   /** Lançamentos do Azuri Studio recomendados para o usuário. */
@@ -215,6 +217,7 @@ export function MainContent({
   newTracks,
   genreShelves = [],
   favoriteGenres = [],
+  styleChips = [],
   mixesTitle = 'Recomendados para você',
   communityShelf = null,
   isLoading,
@@ -230,15 +233,32 @@ export function MainContent({
   const [activeGenre, setActiveGenre] = useState<string | null>(null)
   const [playlistTrack, setPlaylistTrack] = useState<PlayerTrack | null>(null)
 
-  // Se o gênero ativo sumiu do perfil, volta para "todos"
+  const styleFilterChips = useMemo(() => {
+    const seen = new Set<string>()
+    const chips: string[] = []
+    for (const label of [...favoriteGenres, ...styleChips]) {
+      const trimmed = label?.trim()
+      if (!trimmed) continue
+      const key = trimmed.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      chips.push(trimmed)
+    }
+    return chips
+  }, [favoriteGenres, styleChips])
+
+  // Se o chip ativo sumiu, volta para "todos"
   useEffect(() => {
     if (
       activeGenre &&
-      !favoriteGenres.some((g) => matchesUserGenres(g, [activeGenre]))
+      !styleFilterChips.some(
+        (g) =>
+          g === activeGenre || matchesUserGenres(g, [activeGenre]),
+      )
     ) {
       setActiveGenre(null)
     }
-  }, [favoriteGenres, activeGenre])
+  }, [styleFilterChips, activeGenre])
 
   const spotlightTrack = featuredRelease?.track ?? null
   const artists = suggestedArtists
@@ -313,28 +333,32 @@ export function MainContent({
   const personalizedShortcuts = usePersonalizedShortcuts({
     selectedGenre: activeGenre,
     catalogSeeds,
-    limit: 6,
+    limit: 8,
   })
 
-  const shortcuts = useMemo(
-    () =>
-      mapPersonalizedToShortcutItems({
-        personalized: personalizedShortcuts,
-        libraryPlaylists,
-        artists,
-        recentPlays,
-        activeFilter,
-        catalogSeeds,
-      }),
-    [
-      personalizedShortcuts,
+  const shortcuts = useMemo(() => {
+    const featuredId = featuredRelease?.track?.id
+    // Hero nunca deve repetir um atalho: tira a faixa em destaque e mantém 6 cards
+    const withoutHero = featuredId
+      ? personalizedShortcuts.filter((item) => item.id !== featuredId)
+      : personalizedShortcuts
+    return mapPersonalizedToShortcutItems({
+      personalized: withoutHero.slice(0, 6),
       libraryPlaylists,
       artists,
       recentPlays,
       activeFilter,
       catalogSeeds,
-    ],
-  )
+    })
+  }, [
+    personalizedShortcuts,
+    featuredRelease?.track?.id,
+    libraryPlaylists,
+    artists,
+    recentPlays,
+    activeFilter,
+    catalogSeeds,
+  ])
 
   const hybridRecent = useMemo(
     () =>
@@ -382,7 +406,7 @@ export function MainContent({
   const showCommunity =
     (activeFilter === 'tudo' || activeFilter === 'musicas') &&
     communityPicks.length > 0
-  const hasFavoriteGenres = favoriteGenres.length > 0
+  const hasFavoriteGenres = styleFilterChips.length > 0
 
   async function handlePlayTrack(track: PlayerTrack, queue?: PlayerTrack[]) {
     await playTrack(track, queue)
@@ -514,7 +538,7 @@ export function MainContent({
               >
                 Todos os seus estilos
               </button>
-              {favoriteGenres.map((genre) => {
+              {styleFilterChips.map((genre) => {
                 const isActive = activeGenre === genre
                 return (
                   <button

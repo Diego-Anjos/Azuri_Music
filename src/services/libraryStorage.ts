@@ -418,6 +418,10 @@ export function addTrackToPlaylist(
   next[index] = nextPlaylist
   writePlaylists(next)
 
+  void import('./tasteProfile').then((mod) => {
+    mod.invalidateTasteProfileCache()
+  })
+
   const position = nextPlaylist.tracks.length - 1
   void import('./playlistsService')
     .then((mod) =>
@@ -553,6 +557,9 @@ export function replaceLikedTracks(tracks: LikedTrackEntry[]): void {
   } catch {
     // ignore
   }
+  void import('./tasteProfile').then((mod) => {
+    mod.invalidateTasteProfileCache()
+  })
 }
 
 /**
@@ -589,6 +596,9 @@ export function toggleLikedTrack(
   } catch {
     // ignore
   }
+  void import('./tasteProfile').then((mod) => {
+    mod.invalidateTasteProfileCache()
+  })
 
   void import('./likedTracksService')
     .then((mod) => mod.persistLikedTrackChange(entry, liked))
@@ -724,6 +734,9 @@ export function replaceFollowingArtists(
   } catch {
     // ignore
   }
+  void import('./tasteProfile').then((mod) => {
+    mod.invalidateTasteProfileCache(userId)
+  })
   invalidateFollowedReleasesCacheSafe()
 }
 
@@ -757,6 +770,9 @@ export function toggleFollowArtist(artist: FollowingArtist): boolean {
   } catch {
     // ignore
   }
+  void import('./tasteProfile').then((mod) => {
+    mod.invalidateTasteProfileCache()
+  })
 
   invalidateFollowedReleasesCacheSafe()
 

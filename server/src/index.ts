@@ -81,6 +81,10 @@ import {
 } from './aiLyricsSync.js'
 import { handlePulseInsights } from './pulseInsights.js'
 import {
+  handleRecommendationsFeed,
+  handleRelatedRecommendations,
+} from './relatedRecommendations.js'
+import {
   applyMediaCorsHeaders,
   assertTrustedMediaUrl,
   corsOptions,
@@ -10146,6 +10150,21 @@ app.post('/api/lyrics/ai-sync', (req, res) => {
 /** Leitura inteligente do Meu Pulso via Gemini 2.5 Flash. */
 app.post('/api/pulse/insights', (req, res) => {
   void handlePulseInsights(req, res)
+})
+
+/**
+ * Artistas/faixas relacionadas (Deezer + colaboradores + Gemini).
+ * Cache LRU 24h + coalesce in-flight por artista normalizado.
+ */
+app.get('/api/recommendations/related', (req, res) => {
+  void handleRelatedRecommendations(req, res)
+})
+
+/**
+ * Feed personalizado em lote (máx. 3 seeds em paralelo, reusa LRU do /related).
+ */
+app.post('/api/recommendations/feed', (req, res) => {
+  void handleRecommendationsFeed(req, res)
 })
 
 /** Exclusão permanente de conta — Appwrite Admin SDK (API key + JWT do usuário). */

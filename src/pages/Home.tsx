@@ -10,14 +10,13 @@ import {
   type RecentPlayItem,
   type UserPlaylist,
 } from '../services/libraryStorage'
+import { subscribeTasteSignals } from '../services/listeningHistoryService'
 import {
-  computeTasteProfile,
-  subscribeTasteSignals,
-} from '../services/listeningHistoryService'
-import {
+  clearHomeRecommendationsCache,
   getHomeRecommendations,
   type PersonalizedHomeData,
 } from '../services/recommendationService'
+import { getWeightedTasteProfile } from '../services/tasteProfile'
 
 function formatProfileHandle(handle?: string): string {
   if (!handle) return '@usuario'
@@ -72,7 +71,7 @@ export function Home() {
 
   // Só refaz a Home quando o top de artistas/gêneros muda (não a cada play)
   const tasteSignature = useMemo(
-    () => computeTasteProfile({ userId, favoriteGenres }).signature,
+    () => getWeightedTasteProfile({ userId, favoriteGenres }).signature,
     // tasteTick: novo sinal de escuta/curtida/follow
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [userId, favoriteGenres, tasteTick],
@@ -109,6 +108,7 @@ export function Home() {
   const isRefreshing = Boolean(data) && isFetching
 
   function handleRefresh() {
+    clearHomeRecommendationsCache()
     forceRefreshRef.current = true
     setRotationSeed((n) => n + 1)
   }
@@ -128,6 +128,7 @@ export function Home() {
         genreShelves={data?.genreShelves ?? []}
         communityShelf={data?.communityShelf ?? null}
         favoriteGenres={favoriteGenres}
+        styleChips={data?.styleChips ?? []}
         isLoading={isLoading}
         error={data ? null : error}
         userHandle={formattedHandle}

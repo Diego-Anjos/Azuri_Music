@@ -2,8 +2,12 @@ import type { LikedTrackEntry, UserPlaylist } from '../services/libraryStorage'
 import type { ListeningHistoryItem } from '../services/listeningHistory'
 import { sortListeningHistory } from '../services/listeningHistory'
 import type { SpotifyTrack } from '../services/spotify'
+import { artistCapKeyFromSubtitle } from '../services/tasteProfile'
 import type { PlayerTrack } from '../store/usePlayerStore'
 import { matchesUserGenres, textMatchesUserGenres } from './genreMatch'
+
+/** Teto de diversidade nos atalhos rápidos da Home. */
+const MAX_TRACKS_PER_ARTIST = 2
 
 export type PersonalizedShortcut = {
   id: string
@@ -152,11 +156,25 @@ export function getPersonalizedShortcuts({
 }: GetPersonalizedShortcutsInput): PersonalizedShortcut[] {
   const items: PersonalizedShortcut[] = []
   const seen = new Set<string>()
+  const perArtist = new Map<string, number>()
 
   const pushUnique = (item: PersonalizedShortcut) => {
     if (items.length >= limit) return
     const key = `${item.type}:${item.id}`
     if (seen.has(key)) return
+
+    // Diversidade: no máx. 2 faixas do mesmo artista (playlists livres)
+    if (item.type === 'track') {
+      const artistKey = artistCapKeyFromSubtitle(
+        item.subtitle || item.track?.artists?.[0]?.name || '',
+      )
+      if (artistKey) {
+        const count = perArtist.get(artistKey) ?? 0
+        if (count >= MAX_TRACKS_PER_ARTIST) return
+        perArtist.set(artistKey, count + 1)
+      }
+    }
+
     seen.add(key)
     items.push(item)
   }
@@ -166,20 +184,25 @@ export function getPersonalizedShortcuts({
     ? [genreFilter]
     : favoriteGenres.filter(Boolean)
 
+  const weekAgo = Date.now() - 7 * 86_400_000
   const sortedHistory = sortListeningHistory(history)
+  const weeklyHistory = sortedHistory.filter(
+    (item) => (item.lastPlayedAt ?? 0) >= weekAgo || (item.playCount ?? 0) > 1,
+  )
+  const historyPool =
+    weeklyHistory.length > 0 ? weeklyHistory : sortedHistory
+
   const matchingHistory = genreFilter
-    ? sortedHistory.filter((item) =>
+    ? historyPool.filter((item) =>
         itemMatchesGenre(item.title, item.subtitle, item.genre, genreFilter),
       )
-    : sortedHistory
+    : historyPool
   const otherHistory = genreFilter
     ? sortedHistory.filter(
         (item) =>
           !itemMatchesGenre(item.title, item.subtitle, item.genre, genreFilter),
       )
     : []
-
-  for (const item of matchingHistory) pushUnique(historyToShortcut(item))
 
   // Curtidas recentes
   const likedSorted = [...likedTracks].sort(
@@ -193,17 +216,22 @@ export function getPersonalizedShortcuts({
       })
     : likedSorted
 
-  for (const track of likedMatching) pushUnique(likedToShortcut(track))
-
-  // Playlists do usuário
+  // Playlists do usuário (ordem da biblioteca = mais recentes primeiro)
   const playlistsMatching = genreFilter
     ? userPlaylists.filter((playlist) =>
         itemMatchesGenre(playlist.name, 'Playlist', '', genreFilter),
       )
     : userPlaylists
 
-  for (const playlist of playlistsMatching) {
-    pushUnique(playlistToShortcut(playlist))
+  // Intercala: ouvidos da semana → curtidas → playlists (diversidade de artista)
+  const historyQ = matchingHistory.map(historyToShortcut)
+  const likedQ = likedMatching.map(likedToShortcut)
+  const playlistQ = playlistsMatching.map(playlistToShortcut)
+  const maxLen = Math.max(historyQ.length, likedQ.length, playlistQ.length)
+  for (let i = 0; i < maxLen && items.length < limit; i++) {
+    if (historyQ[i]) pushUnique(historyQ[i])
+    if (likedQ[i]) pushUnique(likedQ[i])
+    if (playlistQ[i]) pushUnique(playlistQ[i])
   }
 
   // Completa com resto do histórico / curtidas / playlists (sem filtro de chip)
