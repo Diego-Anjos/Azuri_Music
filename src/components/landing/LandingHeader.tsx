@@ -65,18 +65,18 @@ export function LandingHeader({
           </nav>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
           <button
             type="button"
             onClick={onLogin}
-            className="shrink-0 whitespace-nowrap px-2 py-2 text-sm text-white transition-colors hover:text-cyan-400 sm:px-3"
+            className="shrink-0 whitespace-nowrap px-1.5 py-2 text-xs text-white transition-colors hover:text-cyan-400 sm:px-3 sm:text-sm"
           >
             Entrar
           </button>
           <button
             type="button"
             onClick={onSignup}
-            className="shrink-0 whitespace-nowrap rounded-full bg-cyan-400 px-4 py-2 text-sm font-bold text-[#080B12] transition-all hover:bg-cyan-300 sm:px-5"
+            className="shrink-0 whitespace-nowrap rounded-full bg-cyan-400 px-3 py-1.5 text-xs font-bold text-[#080B12] transition-all hover:bg-cyan-300 sm:px-5 sm:py-2 sm:text-sm"
           >
             Criar conta
           </button>

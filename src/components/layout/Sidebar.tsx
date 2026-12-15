@@ -297,7 +297,7 @@ export function Sidebar() {
                     aria-haspopup="menu"
                     aria-expanded={menuOpen}
                     onClick={(event) => openMenu(event, playlist)}
-                    className={`mr-1 flex size-8 shrink-0 items-center justify-center rounded-full text-[#94A3B8] transition-opacity hover:bg-white/10 hover:text-[#F8FAFC] ${
+                    className={`mr-1 flex size-10 shrink-0 items-center justify-center rounded-full text-[#94A3B8] transition-opacity hover:bg-white/10 hover:text-[#F8FAFC] ${
                       menuOpen
                         ? 'opacity-100'
                         : 'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100'
@@ -352,7 +352,7 @@ export function Sidebar() {
               }}
             >
               <div
-                className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl"
+                className="max-h-[90dvh] w-[calc(100vw-2rem)] max-w-md overflow-y-auto rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl"
                 onClick={(event) => event.stopPropagation()}
               >
                 <div className="mb-4 flex items-start justify-between gap-3">

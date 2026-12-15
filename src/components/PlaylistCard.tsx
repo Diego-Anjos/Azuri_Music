@@ -24,7 +24,7 @@ export function PlaylistCard({
         />
         <div className="pointer-events-none absolute inset-0 bg-[#00E5FF]/0 transition-colors duration-300 group-hover:bg-[#00E5FF]/10" />
 
-        <div className="pointer-events-none absolute bottom-2 right-2 flex translate-y-2 gap-2 opacity-0 transition-all duration-300 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100">
+        <div className="pointer-events-none absolute bottom-2 right-2 flex translate-y-0 gap-2 opacity-100 transition-all duration-300 sm:translate-y-2 sm:opacity-0 sm:group-hover:pointer-events-auto sm:group-hover:translate-y-0 sm:group-hover:opacity-100 max-sm:pointer-events-auto">
           <button
             type="button"
             aria-label="Adicionar à biblioteca"

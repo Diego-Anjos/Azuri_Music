@@ -86,7 +86,7 @@ export function TrendingTrackRow({
         ) : (
           <span
             className={`absolute inset-0 flex items-center justify-center bg-black/50 text-white transition-opacity ${
-              state.isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+              state.isCurrent ? 'opacity-100' : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100'
             }`}
           >
             <PlayGlyph state={state} className="h-5 w-5" />
@@ -176,7 +176,7 @@ export function GlobalTrackRow({ track, state, onPlay }: GlobalTrackRowProps) {
         ) : (
           <span
             className={`absolute inset-0 flex items-center justify-center bg-black/50 text-white transition-opacity ${
-              state.isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+              state.isCurrent ? 'opacity-100' : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100'
             }`}
           >
             <PlayGlyph state={state} className="h-5 w-5" />

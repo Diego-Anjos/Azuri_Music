@@ -802,7 +802,7 @@ export function Artist() {
                       )}
                       <button
                         type="button"
-                        className="pointer-events-none absolute bottom-2 right-2 flex h-10 w-10 translate-y-4 items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-0 shadow-[0_0_18px_rgba(0,212,255,0.55)] transition-all group-hover:translate-y-0 group-hover:opacity-100"
+                        className="pointer-events-none absolute bottom-2 right-2 flex h-10 w-10 translate-y-0 items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-100 shadow-[0_0_18px_rgba(0,212,255,0.55)] transition-all sm:translate-y-4 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100"
                         aria-label={`Tocar ${album.name}`}
                       >
                         <Play

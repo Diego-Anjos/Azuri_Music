@@ -1999,8 +1999,8 @@ function MusicPlayerInner({
       </div>
 
       {/* ——— Mobile layout ——— */}
-      <div className="relative z-10 flex h-full min-w-0 items-center justify-between gap-1.5 sm:gap-3 md:hidden">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <div className="relative z-10 flex h-full min-w-0 items-center justify-between gap-0.5 min-[360px]:gap-1.5 sm:gap-3 md:hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
             type="button"
             onClick={() => setIsExpanded((prev) => !prev)}
@@ -2021,7 +2021,7 @@ function MusicPlayerInner({
               <div className="h-10 w-10 shrink-0 rounded-lg bg-white/10" />
             )}
           </button>
-          <div className="min-w-0 flex-1 sm:max-w-[260px]">
+          <div className="min-w-0 flex-1 overflow-hidden sm:max-w-[260px]">
             <p className="truncate text-sm font-medium text-[#F8FAFC]">{title}</p>
             <p className="truncate text-xs text-[#94A3B8]">
               {renderArtistLinks({
@@ -2031,7 +2031,7 @@ function MusicPlayerInner({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-0.5 min-[360px]:gap-1.5 sm:gap-3">
           <button
             type="button"
             onClick={() => setIsExpanded((prev) => !prev)}
@@ -2040,7 +2040,7 @@ function MusicPlayerInner({
               isExpanded ? 'Recolher Now Playing' : 'Expandir Now Playing'
             }
             aria-expanded={isExpanded}
-            className={`relative z-[90] shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`relative z-[90] hidden min-[380px]:inline-flex shrink-0 rounded-full p-1.5 min-[360px]:p-2 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
               isExpanded
                 ? 'rotate-180 text-cyan-400'
                 : 'text-[#94A3B8] hover:text-[#F8FAFC]'
@@ -2121,7 +2121,7 @@ function MusicPlayerInner({
             disabled={!currentTrack}
             aria-label="Adicionar faixa atual à playlist"
             title="Adicionar à playlist"
-            className="shrink-0 rounded-full p-1.5 text-[#94A3B8] transition-colors hover:text-[#F8FAFC] disabled:cursor-not-allowed disabled:opacity-40 min-[360px]:p-2"
+            className="hidden min-[360px]:inline-flex shrink-0 rounded-full p-1.5 text-[#94A3B8] transition-colors hover:text-[#F8FAFC] disabled:cursor-not-allowed disabled:opacity-40 min-[360px]:p-2"
           >
             <Plus className="size-5" strokeWidth={ICON_STROKE} />
           </button>
@@ -2135,7 +2135,7 @@ function MusicPlayerInner({
               onClick={handleTogglePlay}
               aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
               disabled={!canPlay}
-              className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
+              className="relative flex h-9 w-9 min-[360px]:h-10 min-[360px]:w-10 shrink-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] transition-transform hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:scale-100"
             >
               {isPlaying ? (
                 <Pause

@@ -542,10 +542,10 @@ export function Library() {
                                 className="flex min-w-0 flex-1 items-center gap-2 text-left sm:gap-3"
                               >
                                 <span className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
-                                  <span className="text-center text-sm tabular-nums text-[#94A3B8] group-hover:hidden">
+                                  <span className="text-center text-sm tabular-nums text-[#94A3B8] max-sm:hidden sm:group-hover:hidden">
                                     {displayNumber}
                                   </span>
-                                  <span className="absolute hidden items-center justify-center text-[#00d4ff] group-hover:flex">
+                                  <span className="absolute flex items-center justify-center text-[#00d4ff] sm:hidden sm:group-hover:flex">
                                     <Play
                                       className="h-4 w-4 translate-x-px"
                                       strokeWidth={ICON_STROKE}

@@ -147,7 +147,7 @@ export function GuestConversionModal({
       onClick={onClose}
     >
       <div
-        className="relative max-h-[92dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-3xl border border-cyan-400/30 bg-[#0D1322]/95 p-5 shadow-[0_0_60px_rgba(0,229,255,0.18)] sm:rounded-3xl sm:p-7"
+        className="relative max-h-[90dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-3xl border border-cyan-400/30 bg-[#0D1322]/95 p-5 shadow-[0_0_60px_rgba(0,229,255,0.18)] sm:w-[calc(100vw-2rem)] sm:rounded-3xl sm:p-7"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-400/70 to-transparent" />

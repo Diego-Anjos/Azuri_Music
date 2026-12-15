@@ -184,7 +184,7 @@ function PlayPillButton({
         event.stopPropagation()
         onClick(event)
       }}
-      className="flex size-10 shrink-0 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100"
+      className="flex size-10 shrink-0 translate-y-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all sm:translate-y-1 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100"
     >
       <Play
         className="size-4 translate-x-px"
@@ -707,7 +707,7 @@ export function MainContent({
                           >
                             {badge.label}
                           </span>
-                          <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                          <span className="absolute bottom-2 right-2 flex size-10 translate-y-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all sm:translate-y-1 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100">
                             <Play
                               className="size-4 translate-x-px"
                               strokeWidth={ICON_STROKE}
@@ -763,7 +763,7 @@ export function MainContent({
                               <span className="absolute bottom-1.5 left-1.5 max-w-[85%] truncate rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19] md:bottom-2 md:left-2 md:max-w-none">
                                 {shelf.genre}
                               </span>
-                              <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                              <span className="absolute bottom-2 right-2 flex size-10 translate-y-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all sm:translate-y-1 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100">
                                 <Play
                                   className="size-4 translate-x-px"
                                   strokeWidth={ICON_STROKE}
@@ -827,7 +827,7 @@ export function MainContent({
                               ) : (
                                 <div className="h-full w-full bg-[#111827]" />
                               )}
-                              <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                              <span className="absolute bottom-2 right-2 flex size-10 translate-y-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all sm:translate-y-1 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100">
                                 <Play
                                   className="size-4 translate-x-px"
                                   strokeWidth={ICON_STROKE}
@@ -891,7 +891,7 @@ export function MainContent({
                         <span className="absolute bottom-1.5 left-1.5 max-w-[85%] truncate rounded-md bg-cyan-400/90 px-2 py-0.5 text-[10px] font-bold text-[#0B0F19] md:bottom-2 md:left-2 md:max-w-none">
                           {pick.genre || 'Azuri Studio'}
                         </span>
-                        <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                        <span className="absolute bottom-2 right-2 flex size-10 translate-y-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all sm:translate-y-1 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100">
                           <Play
                             className="size-4 translate-x-px"
                             strokeWidth={ICON_STROKE}
@@ -977,7 +977,7 @@ export function MainContent({
                             ) : (
                               <div className="h-full w-full bg-[#111827]" />
                             )}
-                            <span className="absolute bottom-2 right-2 flex size-10 translate-y-1 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-0 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                            <span className="absolute bottom-2 right-2 flex size-10 translate-y-0 items-center justify-center rounded-full bg-cyan-400 text-[#0B0F19] opacity-100 shadow-[0_0_15px_rgba(34,211,238,0.5)] transition-all sm:translate-y-1 sm:opacity-0 sm:group-hover:translate-y-0 sm:group-hover:opacity-100">
                               <Play
                                 className="size-4 translate-x-px"
                                 strokeWidth={ICON_STROKE}

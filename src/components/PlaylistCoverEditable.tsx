@@ -79,7 +79,7 @@ export function PlaylistCoverEditable({
         className={`absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/65 text-cyan-200 transition-opacity ${
           alwaysShowHint || uploading
             ? 'opacity-100'
-            : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+            : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100'
         } ${busy && !uploading ? 'cursor-wait' : 'cursor-pointer'} disabled:cursor-wait`}
       >
         {uploading ? (

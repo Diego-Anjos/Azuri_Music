@@ -1821,7 +1821,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
             : 'bg-[#0d1b24]/55 px-4 pt-4 pb-3 shadow-[0_8px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl max-sm:pt-[calc(1rem+env(safe-area-inset-top))] sm:px-8 sm:pt-5 sm:max-lg:pt-[calc(1.25rem+env(safe-area-inset-top))]'
         }`}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
           {coverUrl ? (
             <img
               src={coverUrl}
@@ -1850,7 +1850,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
               title="Ver clipe com letra"
               aria-label="Ver clipe"
               disabled={!currentTrack}
-              className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-2 text-cyan-300 transition-all hover:border-cyan-400/60 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-2 text-cyan-300 transition-all hover:border-cyan-400/60 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40 sm:px-3"
             >
               <Clapperboard className="size-4" strokeWidth={ICON_STROKE} />
               <span className="hidden text-xs font-semibold sm:inline">
@@ -1865,10 +1865,10 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
               onClick={closeLyrics}
               title="Fechar letras (Esc)"
               aria-label="Fechar letras"
-              className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/10 bg-white/10 px-3.5 py-2 text-white transition-all hover:border-cyan-400/50 hover:bg-cyan-500/20 hover:text-cyan-300"
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/10 bg-white/10 px-2.5 py-2 text-white transition-all hover:border-cyan-400/50 hover:bg-cyan-500/20 hover:text-cyan-300 sm:px-3.5"
             >
               <ChevronDown className="size-4" strokeWidth={ICON_STROKE} />
-              <span className="text-xs font-semibold">Fechar</span>
+              <span className="hidden text-xs font-semibold sm:inline">Fechar</span>
             </button>
           )}
         </div>
@@ -1884,7 +1884,7 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
         )}
 
         {showSyncToolbar && (
-          <div className="mt-3 flex min-w-0 items-center justify-between gap-3 border-t border-white/5 pt-3">
+          <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-3 sm:gap-3">
             <div className="min-w-0 flex-1 overflow-hidden">
               {isAiSyncing || aiSyncStatus === 'listening' ? (
                 <span
@@ -1928,10 +1928,11 @@ export function LyricsView({ embedded = false }: LyricsViewProps) {
                 type="button"
                 onClick={handleSwapLyrics}
                 title="Remover esta letra e buscar outra versão"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300 sm:px-3"
               >
                 <RefreshCw className="size-3" strokeWidth={ICON_STROKE} />
-                Trocar letra
+                <span className="max-[360px]:hidden">Trocar letra</span>
+                <span className="min-[360px]:hidden">Trocar</span>
               </button>
             </div>
           </div>

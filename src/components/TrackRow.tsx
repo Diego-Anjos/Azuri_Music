@@ -298,7 +298,7 @@ export function TrackRow({
           ) : (
             <>
               <span
-                className={`absolute font-mono transition-opacity group-hover:opacity-0 ${
+                className={`absolute font-mono transition-opacity max-sm:opacity-0 sm:group-hover:opacity-0 ${
                   isCompact ? 'text-sm' : ''
                 } ${isCurrent ? 'text-[#00d4ff]' : 'text-gray-500'}`}
               >
@@ -306,7 +306,7 @@ export function TrackRow({
               </span>
               <button
                 type="button"
-                className={`relative z-10 flex items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-0 transition-opacity group-hover:opacity-100 ${
+                className={`relative z-10 flex items-center justify-center rounded-full bg-[#00d4ff] text-black opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 ${
                   isCompact ? 'h-7 w-7' : 'h-8 w-8 sm:h-9 sm:w-9'
                 }`}
                 onClick={(event) => {

@@ -140,7 +140,7 @@ export function AddToPlaylistModal({
       }}
     >
       <div
-        className="flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl max-lg:max-h-[88dvh] sm:max-w-sm"
+        className="flex max-h-[90dvh] w-[calc(100vw-2rem)] max-w-md flex-col overflow-hidden overflow-y-auto rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="mb-4 flex shrink-0 items-center justify-between gap-3">

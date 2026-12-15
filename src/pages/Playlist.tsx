@@ -101,8 +101,8 @@ function formatDuration(ms: number) {
 function PlaylistSkeleton() {
   return (
     <div className="animate-pulse">
-      <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center sm:flex-row sm:items-end sm:pt-8 sm:text-left md:px-8">
-        <div className="size-48 shrink-0 rounded-md bg-[#111827] sm:size-56" />
+      <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center md:flex-row md:items-end md:px-8 md:pt-8 md:text-left">
+        <div className="mx-auto size-[180px] shrink-0 rounded-md bg-[#111827] min-[380px]:size-[200px] sm:size-[220px] md:mx-0 md:size-56" />
         <div className="min-w-0 flex-1 space-y-3 pb-1">
           <div className="h-3 w-16 rounded bg-white/10" />
           <div className="h-10 w-2/3 max-w-md rounded bg-white/10" />
@@ -112,7 +112,7 @@ function PlaylistSkeleton() {
       </header>
 
       <section className="px-2 pb-8 md:px-6">
-        <div className="mb-2 grid grid-cols-[28px_minmax(0,1fr)_48px] gap-3 border-b border-white/10 px-3 pb-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
+        <div className="mb-2 grid grid-cols-[28px_minmax(0,1fr)_minmax(4.5rem,auto)] gap-3 border-b border-white/10 px-3 pb-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]">
           <div className="mx-auto h-3 w-4 rounded bg-white/5" />
           <div className="h-3 w-12 rounded bg-white/5" />
           <div className="hidden h-3 w-14 rounded bg-white/5 sm:block" />
@@ -123,7 +123,7 @@ function PlaylistSkeleton() {
           {Array.from({ length: 8 }).map((_, index) => (
             <li
               key={index}
-              className="grid grid-cols-[28px_minmax(0,1fr)_48px] items-center gap-3 px-3 py-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
+              className="grid grid-cols-[28px_minmax(0,1fr)_minmax(4.5rem,auto)] items-center gap-3 px-3 py-2 sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]"
             >
               <div className="mx-auto h-3 w-4 rounded bg-white/5" />
               <div className="flex min-w-0 items-center gap-3">
@@ -400,12 +400,12 @@ export function Playlist() {
 
       {!isLoading && !error && playlist && (
         <>
-          <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center sm:flex-row sm:items-end sm:pt-8 sm:text-left md:px-8">
+          <header className="flex min-w-0 flex-col items-center gap-6 px-4 pb-6 pt-6 text-center md:flex-row md:items-end md:px-8 md:pt-8 md:text-left">
             {isLocal ? (
               <PlaylistCoverEditable
                 coverUrl={playlist.imageUrl || ''}
                 alt={playlist.name}
-                wrapperClassName="size-48 shrink-0 rounded-md shadow-2xl shadow-black/50 sm:size-56"
+                wrapperClassName="mx-auto size-[180px] shrink-0 rounded-md shadow-2xl shadow-black/50 min-[380px]:size-[200px] sm:size-[220px] md:mx-0 md:size-56"
                 className="rounded-md"
                 uploading={coverUploading}
                 onFileSelected={(file) => {
@@ -416,7 +416,7 @@ export function Playlist() {
                 }}
               />
             ) : playlist.imageUrl ? (
-              <div className="size-48 shrink-0 overflow-hidden rounded-md shadow-2xl shadow-black/50 sm:size-56">
+              <div className="mx-auto size-[180px] shrink-0 overflow-hidden rounded-md shadow-2xl shadow-black/50 min-[380px]:size-[200px] sm:size-[220px] md:mx-0 md:size-56">
                 <CoverImage
                   src={playlist.imageUrl}
                   alt={playlist.name}
@@ -424,7 +424,7 @@ export function Playlist() {
                 />
               </div>
             ) : (
-              <div className="size-48 shrink-0 rounded-md bg-[#111827] sm:size-56" />
+              <div className="mx-auto size-[180px] shrink-0 rounded-md bg-[#111827] min-[380px]:size-[200px] sm:size-[220px] md:mx-0 md:size-56" />
             )}
 
             <div className="min-w-0 flex-1">
@@ -448,7 +448,7 @@ export function Playlist() {
 
           <section className="px-2 pb-4 md:px-6">
             <div
-              className={`grid grid-cols-[28px_minmax(0,1fr)_48px] gap-3 border-b border-white/10 px-3 pb-2 text-xs font-medium uppercase tracking-wider text-[#94A3B8] ${
+              className={`grid grid-cols-[28px_minmax(0,1fr)_minmax(4.5rem,auto)] gap-3 border-b border-white/10 px-3 pb-2 text-xs font-medium uppercase tracking-wider text-[#94A3B8] ${
                 isLocal
                   ? 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_56px_72px]'
                   : 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]'
@@ -476,7 +476,7 @@ export function Playlist() {
                 return (
                   <li
                     key={`${track.id}-${index}`}
-                    className={`group grid grid-cols-[28px_minmax(0,1fr)_48px] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 ${
+                    className={`group grid grid-cols-[28px_minmax(0,1fr)_minmax(4.5rem,auto)] items-center gap-3 rounded-md px-3 py-2 transition-colors hover:bg-white/5 ${
                       isLocal
                         ? 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_56px_72px]'
                         : 'sm:grid-cols-[40px_minmax(0,2fr)_minmax(0,1fr)_72px]'
@@ -488,10 +488,10 @@ export function Playlist() {
                       className="relative flex h-8 items-center justify-center"
                       aria-label={`Tocar ${track.name}`}
                     >
-                      <span className="text-sm text-[#94A3B8] group-hover:hidden">
+                      <span className="text-sm text-[#94A3B8] max-sm:hidden sm:group-hover:hidden">
                         {index + 1}
                       </span>
-                      <span className="absolute inset-0 hidden items-center justify-center text-[#F8FAFC] group-hover:flex">
+                      <span className="absolute inset-0 flex items-center justify-center text-[#F8FAFC] sm:hidden sm:group-hover:flex">
                         <Play
                           className="size-4 translate-x-px"
                           strokeWidth={ICON_STROKE}
@@ -585,7 +585,7 @@ export function Playlist() {
                 Busque nas suas curtidas e no catálogo para adicionar faixas.
               </p>
 
-              <label className="relative mb-4 block max-w-xl">
+              <label className="relative mb-4 block w-full max-w-xl">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[#94A3B8]"
                   strokeWidth={ICON_STROKE}
@@ -644,7 +644,7 @@ export function Playlist() {
                         type="button"
                         disabled={alreadyIn}
                         onClick={() => handleAddSearchHit(hit)}
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition-colors max-[360px]:px-2 ${
                           alreadyIn
                             ? 'border border-cyan-400/40 bg-cyan-400/10 text-cyan-300'
                             : 'border border-white/15 text-[#F8FAFC] hover:border-cyan-400/50 hover:text-cyan-300'
@@ -656,7 +656,7 @@ export function Playlist() {
                               className="size-3.5"
                               strokeWidth={ICON_STROKE}
                             />
-                            Adicionada
+                            <span className="max-[360px]:hidden">Adicionada</span>
                           </>
                         ) : (
                           <>
@@ -664,7 +664,7 @@ export function Playlist() {
                               className="size-3.5"
                               strokeWidth={ICON_STROKE}
                             />
-                            Adicionar
+                            <span className="max-[360px]:hidden">Adicionar</span>
                           </>
                         )}
                       </button>

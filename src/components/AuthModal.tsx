@@ -431,8 +431,16 @@ export function AuthModal({
     setStepError('')
     setFieldErrors({})
     setAvailability({ handle: 'idle', email: 'idle', cpf: 'idle' })
+    setShowPassword(false)
+    setShowConfirmPassword(false)
     if (mode === 'login') setStep(1)
   }, [mode])
+
+  useEffect(() => {
+    if (isOpen) return
+    setShowPassword(false)
+    setShowConfirmPassword(false)
+  }, [isOpen])
 
   useEffect(() => {
     return () => {
@@ -926,18 +934,32 @@ export function AuthModal({
               <span className="mb-1.5 block text-xs font-medium text-gray-400">
                 Senha
               </span>
-              <input
-                ref={loginPasswordRef}
-                type="password"
-                value={loginPassword}
-                onChange={(e) => {
-                  setLoginPassword(e.target.value)
-                  if (stepError) setStepError('')
-                }}
-                autoComplete="current-password"
-                className={`${INPUT_BASE} border border-white/10`}
-                placeholder="••••••••"
-              />
+              <div className="relative">
+                <input
+                  ref={loginPasswordRef}
+                  type={showPassword ? 'text' : 'password'}
+                  value={loginPassword}
+                  onChange={(e) => {
+                    setLoginPassword(e.target.value)
+                    if (stepError) setStepError('')
+                  }}
+                  autoComplete="current-password"
+                  className={`${INPUT_BASE} border border-white/10 pr-11 [&::-ms-reveal]:hidden [&::-ms-clear]:hidden`}
+                  placeholder="••••••••"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 transition-colors hover:text-cyan-400"
+                >
+                  {showPassword ? (
+                    <EyeOff size={18} strokeWidth={ICON_STROKE} />
+                  ) : (
+                    <Eye size={18} strokeWidth={ICON_STROKE} />
+                  )}
+                </button>
+              </div>
             </label>
 
             {stepError && (
@@ -1305,28 +1327,21 @@ export function AuthModal({
                             clearError('password')
                           }}
                           autoComplete="new-password"
-                          className={`${inputCls('password', fieldErrors)} pr-10`}
+                          className={`${inputCls('password', fieldErrors)} pr-11 [&::-ms-reveal]:hidden [&::-ms-clear]:hidden`}
                           placeholder="Mínimo 8 caracteres"
                         />
                         <button
                           type="button"
-                          tabIndex={-1}
                           onClick={() => setShowPassword((v) => !v)}
                           aria-label={
                             showPassword ? 'Ocultar senha' : 'Mostrar senha'
                           }
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 transition-colors hover:text-gray-300"
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 transition-colors hover:text-cyan-400"
                         >
                           {showPassword ? (
-                            <EyeOff
-                              className="h-4 w-4"
-                              strokeWidth={ICON_STROKE}
-                            />
+                            <EyeOff size={18} strokeWidth={ICON_STROKE} />
                           ) : (
-                            <Eye
-                              className="h-4 w-4"
-                              strokeWidth={ICON_STROKE}
-                            />
+                            <Eye size={18} strokeWidth={ICON_STROKE} />
                           )}
                         </button>
                       </div>
@@ -1372,30 +1387,23 @@ export function AuthModal({
                             clearError('confirmPassword')
                           }}
                           autoComplete="new-password"
-                          className={`${inputCls('confirmPassword', fieldErrors)} pr-10`}
+                          className={`${inputCls('confirmPassword', fieldErrors)} pr-11 [&::-ms-reveal]:hidden [&::-ms-clear]:hidden`}
                           placeholder="Repita a senha"
                         />
                         <button
                           type="button"
-                          tabIndex={-1}
                           onClick={() => setShowConfirmPassword((v) => !v)}
                           aria-label={
                             showConfirmPassword
-                              ? 'Ocultar confirmação'
-                              : 'Mostrar confirmação'
+                              ? 'Ocultar senha'
+                              : 'Mostrar senha'
                           }
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 transition-colors hover:text-gray-300"
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 transition-colors hover:text-cyan-400"
                         >
                           {showConfirmPassword ? (
-                            <EyeOff
-                              className="h-4 w-4"
-                              strokeWidth={ICON_STROKE}
-                            />
+                            <EyeOff size={18} strokeWidth={ICON_STROKE} />
                           ) : (
-                            <Eye
-                              className="h-4 w-4"
-                              strokeWidth={ICON_STROKE}
-                            />
+                            <Eye size={18} strokeWidth={ICON_STROKE} />
                           )}
                         </button>
                       </div>

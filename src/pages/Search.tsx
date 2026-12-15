@@ -553,10 +553,10 @@ function TracksSection({
                 aria-label={`Reproduzir ${track.name}`}
               >
                 <span className="relative flex w-8 shrink-0 items-center justify-center sm:w-9">
-                  <span className="text-center text-sm text-[#94A3B8] group-hover:hidden">
+                  <span className="text-center text-sm text-[#94A3B8] max-sm:hidden sm:group-hover:hidden">
                     {index + 1}
                   </span>
-                  <span className="absolute hidden items-center justify-center text-[#F8FAFC] group-hover:flex">
+                  <span className="absolute flex items-center justify-center text-[#F8FAFC] sm:hidden sm:group-hover:flex">
                     <Play
                       className="size-4 translate-x-px"
                       strokeWidth={ICON_STROKE}

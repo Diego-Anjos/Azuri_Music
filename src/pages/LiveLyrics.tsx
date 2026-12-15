@@ -169,14 +169,14 @@ export function LiveLyrics() {
             </label>
 
             <div className="mt-4 flex min-w-0 flex-col items-center gap-2.5 sm:flex-row sm:flex-wrap sm:justify-center">
-              <span className="text-xs font-medium text-[#94A3B8]">Teste com 1 clique:</span>
-              <div className="flex w-full min-w-0 flex-wrap justify-center gap-2 sm:w-auto">
+              <span className="shrink-0 text-xs font-medium text-[#94A3B8]">Teste com 1 clique:</span>
+              <div className="no-scrollbar flex w-full min-w-0 gap-2 overflow-x-auto whitespace-nowrap sm:w-auto sm:flex-wrap sm:overflow-visible sm:whitespace-normal sm:justify-center">
                 {QUICK_PICKS.map((pick) => (
                   <button
                     key={pick.label}
                     type="button"
                     onClick={() => pickSuggestion(`${pick.label} ${pick.artist}`)}
-                    className="max-w-full truncate rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-[#F8FAFC] transition-all hover:border-cyan-400/60 hover:text-cyan-300 hover:shadow-[0_0_14px_rgba(34,211,238,0.2)]"
+                    className="shrink-0 truncate rounded-full border border-white/10 bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-[#F8FAFC] transition-all hover:border-cyan-400/60 hover:text-cyan-300 hover:shadow-[0_0_14px_rgba(34,211,238,0.2)]"
                   >
                     {pick.label} <span className="text-[#94A3B8]">· {pick.artist}</span>
                   </button>

@@ -278,7 +278,7 @@ function StageChrome({
         )}
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-2">
-            <p className="truncate text-sm font-semibold text-white">{title}</p>
+            <p className="min-w-0 truncate text-sm font-semibold text-white">{title}</p>
             {currentVideoId && !compact && (
               <span
                 className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${
@@ -341,10 +341,11 @@ function StageChrome({
               type="button"
               onClick={() => setSwapOpen((open) => !open)}
               title="Trocar clipe"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-[11px] font-medium whitespace-nowrap text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#94A3B8] transition-colors hover:border-cyan-400/40 hover:text-cyan-300 sm:px-3"
             >
               <RefreshCw className="size-3" strokeWidth={ICON_STROKE} />
-              Trocar clipe
+              <span className="max-[360px]:hidden">Trocar clipe</span>
+              <span className="min-[360px]:hidden">Trocar</span>
             </button>
 
             {swapOpen && (
@@ -850,7 +851,7 @@ export function VideoStageView() {
           </div>
 
           {isSplit && (
-            <div className="min-h-[320px] overflow-hidden rounded-2xl border border-cyan-400/25 bg-[#070d14]/90 shadow-[0_0_40px_rgba(34,211,238,0.1)] backdrop-blur-xl lg:col-span-5 lg:min-h-0">
+            <div className="min-h-[min(280px,42dvh)] overflow-hidden overflow-y-auto rounded-2xl border border-cyan-400/25 bg-[#070d14]/90 shadow-[0_0_40px_rgba(34,211,238,0.1)] backdrop-blur-xl lg:col-span-5 lg:min-h-0">
               <LyricsView embedded />
             </div>
           )}
