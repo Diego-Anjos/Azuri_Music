@@ -2,7 +2,11 @@ import { Cloud, CloudOff, HardDrive, Loader2, RotateCcw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { showToast } from '../components/AzuriToast'
 import { useAuth } from '../contexts/AuthContext'
-import { unlockAudioContext } from '../services/audioEngine'
+import {
+  ensureInitialized,
+  unlockAudioContext,
+} from '../services/audioEngine'
+import { getPlaybackAudioElement } from '../services/playbackGuard'
 import {
   EQ_BAND_META,
   EQ_PRESET_OPTIONS,
@@ -168,6 +172,9 @@ function EqSlider({
 
 export function Settings() {
   const isEqActive = usePlayerStore((s) => s.isEqActive)
+  const youtubeEmbedActive = usePlayerStore(
+    (s) => Boolean(s.youtubeVideoId) && !s.localAudioUrl,
+  )
   const { user } = useAuth()
   const userId = user?.$id ?? ''
   const userIdRef = useRef(userId)
@@ -179,6 +186,12 @@ export function Settings() {
   const [isRestoring, setIsRestoring] = useState(false)
   const saveSeqRef = useRef(0)
   const debounceRef = useRef<number | null>(null)
+
+  /** 1º gesto nas Configurações: AudioContext + resume + grafo EQ. */
+  function wakeEqEngine() {
+    unlockAudioContext()
+    void ensureInitialized(getPlaybackAudioElement())
+  }
 
   useEffect(() => {
     userIdRef.current = userId
@@ -251,26 +264,27 @@ export function Settings() {
   }
 
   function handlePreset(preset: EqPreset) {
-    unlockAudioContext()
+    wakeEqEngine()
     const next = setEqPreset(preset)
     applyLocal(next)
     saveNow(next)
   }
 
   function handleBand(band: keyof EqBands, value: number) {
-    unlockAudioContext()
+    wakeEqEngine()
     applyLocal(setEqBand(band, value))
     saveDebounced()
   }
 
   function handleBassBoost(enabled: boolean) {
-    unlockAudioContext()
+    wakeEqEngine()
     const next = setBassBoost(enabled)
     applyLocal(next)
     saveNow(next)
   }
 
   function handleNormalize(enabled: boolean) {
+    wakeEqEngine()
     const next = setNormalizeVolume(enabled)
     applyLocal(next)
     saveNow(next)
@@ -289,7 +303,7 @@ export function Settings() {
 
   async function handleReset() {
     if (isRestoring) return
-    unlockAudioContext()
+    wakeEqEngine()
     cancelPendingSave()
     // localStorage + evento → audioEngine zera bandas e desliga Bass Boost na hora
     applyLocal(applyUserSettingsLocally(DEFAULT_USER_SETTINGS, userIdRef.current))
@@ -386,12 +400,12 @@ export function Settings() {
               </p>
             </div>
             {isEqActive ? (
-              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300">
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300">
                 <span
                   className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.9)]"
                   aria-hidden
                 />
-                Processamento Ativo (Web Audio)
+                ● EQ Ativo em Tempo Real
               </span>
             ) : (
               <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200/90">
@@ -399,8 +413,9 @@ export function Settings() {
                   className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
                   aria-hidden
                 />
-                Modo Externo (Abra ou toque uma faixa via stream direto para
-                ativar o EQ)
+                {youtubeEmbedActive
+                  ? '● Modo Externo (Player do YouTube não permite EQ no navegador)'
+                  : '● Modo Externo (toque uma faixa via stream direto para ativar o EQ)'}
               </span>
             )}
           </div>

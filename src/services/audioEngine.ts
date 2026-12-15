@@ -127,6 +127,7 @@ export async function unlockAudioEngineAsync(
   ensureAudioGestureListeners()
 
   const el = audio ?? getPlaybackAudioElement()
+  ensureAudioCrossOrigin(el)
   const existing = getExistingGraph(el)
   const audioCtx = existing?.context ?? ensureSharedAudioContext()
   if (!audioCtx) return null
@@ -137,7 +138,10 @@ export async function unlockAudioEngineAsync(
     console.warn('[Azuri EQ] resume() do AudioContext falhou:', error)
   }
 
-  if (existing) return existing
+  if (existing) {
+    applySettingsToGraph(existing, getAudioSettings())
+    return existing
+  }
   if (audioCtx.state !== 'running' || !el) return null
   return getOrCreateGraph(el)
 }
@@ -185,31 +189,133 @@ export function ensureAudioGestureListeners(): void {
   })
 }
 
-function applyEqGains(filters: FilterBank, gains: EqBands) {
-  filters.subBass.gain.value = gains.subBass
-  filters.bass.gain.value = gains.bass
-  filters.mid.gain.value = gains.mid
-  filters.presence.gain.value = gains.presence
-  filters.treble.gain.value = gains.treble
+/** Ramp suave (~30ms) — sliders/toggles sem clique audível nem pause/play. */
+const EQ_GAIN_TIME_CONSTANT = 0.03
+const EQ_GAIN_MIN_DB = -12
+const EQ_GAIN_MAX_DB = 12
+
+function clampEqDb(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(EQ_GAIN_MAX_DB, Math.max(EQ_GAIN_MIN_DB, value))
+}
+
+/** Aplica ganho em dB com setTargetAtTime (fallback .value). */
+function setFilterGainDb(
+  param: AudioParam,
+  db: number,
+  ctx: AudioContext,
+) {
+  const finalGainDb = clampEqDb(db)
+  try {
+    param.setTargetAtTime(finalGainDb, ctx.currentTime, EQ_GAIN_TIME_CONSTANT)
+  } catch {
+    param.value = finalGainDb
+  }
+}
+
+function setAudioParamTarget(
+  param: AudioParam,
+  value: number,
+  ctx: AudioContext,
+  timeConstant = EQ_GAIN_TIME_CONSTANT,
+) {
+  try {
+    param.setTargetAtTime(value, ctx.currentTime, timeConstant)
+  } catch {
+    param.value = value
+  }
+}
+
+function applyEqGains(
+  filters: FilterBank,
+  gains: EqBands,
+  ctx: AudioContext,
+) {
+  setFilterGainDb(filters.subBass.gain, gains.subBass, ctx)
+  setFilterGainDb(filters.bass.gain, gains.bass, ctx)
+  setFilterGainDb(filters.mid.gain, gains.mid, ctx)
+  setFilterGainDb(filters.presence.gain, gains.presence, ctx)
+  setFilterGainDb(filters.treble.gain, gains.treble, ctx)
+}
+
+/**
+ * Compressor/limiter de saída: normalização suave ou brickwall leve.
+ * Com Bass Boost + sub alto, aperta o threshold para evitar clipping.
+ */
+function applyCompressorSettings(
+  compressor: DynamicsCompressorNode,
+  settings: AudioSettings,
+  ctx: AudioContext,
+) {
+  const gains = getEffectiveEqGains(settings)
+  const heavyLowEnd =
+    settings.bassBoost || gains.subBass >= 6 || gains.bass >= 6
+
+  if (settings.normalizeVolume) {
+    setAudioParamTarget(compressor.threshold, heavyLowEnd ? -22 : -18, ctx)
+    setAudioParamTarget(compressor.knee, 12, ctx)
+    setAudioParamTarget(compressor.ratio, heavyLowEnd ? 10 : 8, ctx)
+    setAudioParamTarget(compressor.attack, 0.003, ctx, 0.01)
+    setAudioParamTarget(compressor.release, 0.22, ctx, 0.01)
+  } else {
+    // Limiter suave permanente (não “bypass”) — protege Bass Boost
+    setAudioParamTarget(compressor.threshold, heavyLowEnd ? -10 : -6, ctx)
+    setAudioParamTarget(compressor.knee, heavyLowEnd ? 8 : 6, ctx)
+    setAudioParamTarget(compressor.ratio, heavyLowEnd ? 12 : 6, ctx)
+    setAudioParamTarget(compressor.attack, 0.002, ctx, 0.01)
+    setAudioParamTarget(compressor.release, 0.15, ctx, 0.01)
+  }
 }
 
 export function applySettingsToGraph(graph: AudioGraph, settings: AudioSettings) {
-  applyEqGains(graph.filters, getEffectiveEqGains(settings))
+  applyEqGains(graph.filters, getEffectiveEqGains(settings), graph.context)
+  applyCompressorSettings(graph.compressor, settings, graph.context)
+}
 
-  const { compressor } = graph
-  if (settings.normalizeVolume) {
-    compressor.threshold.value = -18
-    compressor.knee.value = 12
-    compressor.ratio.value = 8
-    compressor.attack.value = 0.003
-    compressor.release.value = 0.2
-  } else {
-    compressor.threshold.value = -3
-    compressor.knee.value = 0
-    compressor.ratio.value = 20
-    compressor.attack.value = 0.001
-    compressor.release.value = 0.1
+/**
+ * crossOrigin=anonymous ANTES de qualquer src (proxy /api/stream* ou Appwrite).
+ * Sem isso createMediaElementSource / EQ falham silenciosamente.
+ */
+export function ensureAudioCrossOrigin(audio: HTMLAudioElement | null | undefined) {
+  if (!audio) return
+  if (audio.crossOrigin !== 'anonymous') {
+    audio.crossOrigin = 'anonymous'
   }
+}
+
+/** Atribui src só depois de garantir CORS no elemento. */
+export function assignAudioElementSrc(
+  audio: HTMLAudioElement,
+  url: string,
+) {
+  ensureAudioCrossOrigin(audio)
+  const current = audio.getAttribute('src') || ''
+  if (current !== url && audio.currentSrc !== url) {
+    audio.src = url
+  }
+}
+
+/**
+ * Garante AudioContext + grafo no <audio> (1º play ou slider/toggle nas Configurações).
+ * resume() se suspended — sem isso os BiquadFilterNode não processam.
+ */
+export async function ensureInitialized(
+  audio?: HTMLAudioElement | null,
+): Promise<AudioGraph | null> {
+  const el = audio ?? getPlaybackAudioElement()
+  ensureAudioCrossOrigin(el)
+  const graph = await unlockAudioEngineAsync(el)
+  if (graph?.context.state === 'suspended') {
+    try {
+      await graph.context.resume()
+    } catch (error) {
+      console.warn('[Azuri EQ] resume() após ensureInitialized falhou:', error)
+    }
+  }
+  if (graph) {
+    applySettingsToGraph(graph, getAudioSettings())
+  }
+  return graph
 }
 
 function createEqFilter(

@@ -14,6 +14,7 @@ import {
 } from '../services/playbackStateService'
 import { searchTracksByQuery } from '../services/spotify'
 import {
+  absolutizeStreamProxyUrl,
   isStreamResolveTerminalFailure,
   resolveAudioStream,
   resolveYoutubeVideoId,
@@ -26,7 +27,11 @@ import {
   type OfficialVideoAlternative,
   type VideoKind,
 } from '../services/videoService'
-import { unlockAudioEngine } from '../services/audioEngine'
+import {
+  ensureAudioCrossOrigin,
+  ensureInitialized,
+  unlockAudioEngine,
+} from '../services/audioEngine'
 import {
   beginPlayRequest,
   getPlaybackAudioElement,
@@ -46,7 +51,10 @@ import { showToast } from './useToastStore'
  * (antes de fetch /api/stream/resolve).
  */
 function unlockEngineOnPlayGesture() {
-  unlockAudioEngine(getPlaybackAudioElement())
+  const audio = getPlaybackAudioElement()
+  ensureAudioCrossOrigin(audio)
+  unlockAudioEngine(audio)
+  void ensureInitialized(audio)
   preinitYoutubeEmbedPlayer()
 }
 
@@ -55,6 +63,13 @@ let startingTrackId: string | null = null
 
 /** videoIds restantes do fallback youtube-embed da faixa atual. */
 let youtubeEmbedAlternatives: string[] = []
+
+/**
+ * fallbackVideoId do último /resolve mode:proxy (SoundCloud direto).
+ * Se o proxy CORS falhar, cai no youtube-embed sem novo resolve.
+ */
+let proxyFallbackVideoId: string | null = null
+let proxyFallbackTrackId: string | null = null
 
 /** YT.Player: 100 (removido/privado), 101/150 (incorporação bloqueada pelo dono). */
 const YOUTUBE_EMBED_BLOCKED_CODES = new Set([100, 101, 150])
@@ -561,6 +576,8 @@ async function startPlayback(
 
   // youtube-embed: videoId direto ao YT.Player — sem recovery nem proxy /api/stream
   if (resolved?.mode === 'youtube-embed') {
+    proxyFallbackVideoId = null
+    proxyFallbackTrackId = null
     consecutiveAutoSkipFails = 0
     markTrackLoadResolved()
     applyYoutubeEmbedPlayback(resolved, {
@@ -573,6 +590,8 @@ async function startPlayback(
   // Resolve sem videoId (404/429/vazio): NÃO chama GET /api/stream?query=…
   // (dobra a espera no Render). Encerra a tentativa desta faixa.
   if (!resolved?.videoId) {
+    proxyFallbackVideoId = null
+    proxyFallbackTrackId = null
     if (!autoplay) {
       cancelTrackLoad()
       usePlayerStore.setState({
@@ -603,9 +622,14 @@ async function startPlayback(
       ? resolved.source
       : null
 
+  proxyFallbackVideoId = resolved.fallbackVideoId?.trim() || null
+  proxyFallbackTrackId = proxyFallbackVideoId ? track.id : null
+
   // Streams externos via proxy CORS → permite EQ / Web Audio
-  // Em restore (autoplay:false) ainda prepara a URL para o play seguinte
-  const proxyUrl = buildStreamProxyUrl(trackStreamParams(track))
+  // Prefere streamUrl do /resolve (mode:proxy → /api/stream/proxy)
+  const proxyUrl =
+    absolutizeStreamProxyUrl(resolved.streamUrl) ||
+    buildStreamProxyUrl(trackStreamParams(track))
   if (!isPlayRequestCurrent(requestId)) return
 
   consecutiveAutoSkipFails = 0
@@ -673,6 +697,28 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
       const requestId = state.playRequestId
       const trackId = track.id
+
+      // Erro de rede/codec no <audio> com fallbackVideoId → youtube-embed imediato
+      // (mode:proxy SoundCloud / stream CORS). Sem pausar nem nextTrack.
+      if (
+        state.localAudioUrl &&
+        proxyFallbackTrackId === trackId &&
+        proxyFallbackVideoId
+      ) {
+        const embedId = proxyFallbackVideoId
+        proxyFallbackVideoId = null
+        proxyFallbackTrackId = null
+        applyYoutubeEmbedPlayback(
+          {
+            videoId: embedId,
+            source: 'youtube',
+            mode: 'youtube-embed',
+            alternatives: [],
+          },
+          { autoplay: true },
+        )
+        return
+      }
 
       // Seleção manual: recovery em etapas; sem nextTrack
       if (state.manualSelection) {
@@ -1169,6 +1215,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const { requestId } = beginPlayRequest()
     resetNativeAudioElement()
     youtubeEmbedFailed = null
+    proxyFallbackVideoId = null
+    proxyFallbackTrackId = null
 
     // Nova música fora do modal de vídeo → desativa modo vídeo e devolve áudio ao <audio>
     // Clique explícito → manualSelection (bloqueia auto-skip em falha de stream)

@@ -28,6 +28,10 @@ type ResolveResponse = {
   mode?: string
   /** Pode vir como `youtube-embed://<videoId>` no fallback embed. */
   url?: string
+  /** mode === 'proxy' | 'audio': URL CORS do proxy de áudio. */
+  streamUrl?: string
+  /** mode === 'proxy': videoId youtubei para cair no iframe se o proxy falhar. */
+  fallbackVideoId?: string
   /** mode === 'youtube-embed': outros videoIds rankeados (embed bloqueado). */
   alternatives?: string[]
 }
@@ -373,11 +377,27 @@ export type ResolvedAudioMatch = {
   duration?: number
   source?: 'youtube' | 'soundcloud' | string
   /**
-   * 'youtube-embed': servidor sob anti-bot do YouTube — tocar o videoId via
-   * YouTube IFrame API no cliente (não há /api/stream utilizável).
+   * 'proxy': stream direto CORS (/api/stream/proxy) — Equalizador Web Audio.
+   * 'youtube-embed': servidor sob anti-bot — tocar via YouTube IFrame API.
+   * 'audio': proxy legado /api/stream.
    */
-  mode?: 'audio' | 'youtube-embed'
+  mode?: 'audio' | 'proxy' | 'youtube-embed'
+  /** URL absoluta do proxy quando mode === 'proxy' | 'audio'. */
+  streamUrl?: string
+  /** videoId youtubei para fallback iframe se o proxy falhar. */
+  fallbackVideoId?: string
   alternatives?: string[]
+}
+
+/** Monta URL absoluta a partir de streamUrl relativo ou absoluto do /resolve. */
+export function absolutizeStreamProxyUrl(
+  streamUrl: string | null | undefined,
+): string | null {
+  const raw = typeof streamUrl === 'string' ? streamUrl.trim() : ''
+  if (!raw) return null
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (raw.startsWith('/')) return `${STREAM_API_URL}${raw}`
+  return null
 }
 
 /** Cache em memória — prefetch da fila / resolve recente (troca instantânea). */
@@ -761,21 +781,33 @@ async function fetchResolvedMatch(
       }
     }
 
+    const isProxyMode = data.mode === 'proxy'
+    const streamUrl = absolutizeStreamProxyUrl(data.streamUrl) ?? undefined
+    const fallbackVideoId =
+      typeof data.fallbackVideoId === 'string' &&
+      YOUTUBE_VIDEO_ID_RE.test(data.fallbackVideoId.trim())
+        ? data.fallbackVideoId.trim()
+        : undefined
     const audioMatch: ResolvedAudioMatch = {
       videoId: data.videoId,
       title: data.title,
       duration: data.duration,
       source: data.source,
-      mode: 'audio',
+      mode: isProxyMode ? 'proxy' : 'audio',
+      ...(streamUrl ? { streamUrl } : {}),
+      ...(fallbackVideoId ? { fallbackVideoId } : {}),
     }
     // Prefetch e play: memória sempre; disco também (Next sem rede)
     writeMemoryCache(track, audioMatch)
-    writeCache(track, {
-      videoId: data.videoId,
-      title: data.title,
-      duration: data.duration,
-      source: data.source,
-    })
+    // Disco só para mode audio estável (proxy+fallbackVideoId é estado fresco)
+    if (!isProxyMode) {
+      writeCache(track, {
+        videoId: data.videoId,
+        title: data.title,
+        duration: data.duration,
+        source: data.source,
+      })
+    }
 
     return audioMatch
   } catch (error) {

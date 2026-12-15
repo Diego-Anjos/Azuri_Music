@@ -11,13 +11,14 @@ import {
 } from 'react'
 import {
   applySettingsToGraph,
+  ensureAudioCrossOrigin,
   ensureAudioGestureListeners,
+  ensureInitialized,
   ensureMasterGain,
   getExistingGraph,
   hasAudioUserGesture,
   tryResumeExistingAudioContext,
   unlockAudioEngine,
-  unlockAudioEngineAsync,
   type AudioGraph,
 } from '../services/audioEngine'
 import {
@@ -318,7 +319,8 @@ export function PlayerProvider({
   const resumeAudioContext = useCallback(async () => {
     const audio = audioRef.current
     try {
-      const created = await unlockAudioEngineAsync(audio)
+      ensureAudioCrossOrigin(audio)
+      const created = await ensureInitialized(audio)
       graphRef.current = created
       syncEqFlag(Boolean(created))
 
@@ -330,7 +332,7 @@ export function PlayerProvider({
         if (active.gain) active.gain.gain.value = 1
       }
     } catch (error) {
-      console.warn('[Azuri] unlockAudioEngine falhou:', error)
+      console.warn('[Azuri] ensureInitialized falhou:', error)
       syncEqFlag(false)
     }
   }, [audioRef, syncEqFlag])
@@ -596,7 +598,9 @@ export function PlayerProvider({
           try {
             // Unlock síncrono em paralelo — não await resume() antes do play()
             if (hasAudioUserGesture()) {
+              ensureAudioCrossOrigin(audio)
               unlockAudioEngine(audio)
+              void ensureInitialized(audio)
             }
             await audio.play()
           } catch (error) {
@@ -729,11 +733,8 @@ export function PlayerProvider({
       registerPlayerAudioElement(audio)
 
       try {
-        if (audio.crossOrigin !== 'anonymous') {
-          if (/^https?:\/\//i.test(streamUrl)) {
-            audio.crossOrigin = 'anonymous'
-          }
-        }
+        // Sempre anonymous para /api/stream* e Appwrite (Studio) — antes do grafo
+        ensureAudioCrossOrigin(audio)
 
         // Lazy: só usa grafo se já foi criado sob gesto do usuário
         const graph = getExistingGraph(audio)
@@ -762,13 +763,25 @@ export function PlayerProvider({
     }
 
     const unsubscribe = subscribeAudioSettings(() => {
-      const graph = graphRef.current ?? getExistingGraph(audioRef.current)
-      if (!graph) return
-      try {
-        applySettingsToGraph(graph, getAudioSettings())
-      } catch {
-        // ignore
+      const audio = audioRef.current
+      const existing = graphRef.current ?? getExistingGraph(audio)
+      if (existing) {
+        graphRef.current = existing
+        try {
+          applySettingsToGraph(existing, getAudioSettings())
+          syncEqFlag(true)
+        } catch {
+          // ignore
+        }
+        return
       }
+      // Slider/toggle nas Configurações sem grafo ainda — cria sob gesto
+      if (!hasAudioUserGesture() || !audio) return
+      void ensureInitialized(audio).then((created) => {
+        if (!created) return
+        graphRef.current = created
+        syncEqFlag(true)
+      })
     })
 
     return () => {

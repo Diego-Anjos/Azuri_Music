@@ -796,6 +796,11 @@ function guessMimeFromUrl(url: string): string {
   return 'audio/webm'
 }
 
+/**
+ * CORS obrigatório para <audio crossorigin> + Web Audio API
+ * (createMediaElementSource / AnalyserNode). Sem ACAO + CORP=cross-origin
+ * o navegador bloqueia o Equalizador.
+ */
 function setStreamCorsHeaders(res: express.Response) {
   applyMediaCorsHeaders(res)
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS')
@@ -805,7 +810,7 @@ function setStreamCorsHeaders(res: express.Response) {
   )
   res.setHeader(
     'Access-Control-Expose-Headers',
-    'Accept-Ranges, Content-Length, Content-Range, Content-Type',
+    'Content-Length, Content-Range, Accept-Ranges, Content-Type',
   )
   res.setHeader('Accept-Ranges', 'bytes')
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
@@ -824,6 +829,9 @@ type StreamCandidate = {
   source: 'youtube' | 'soundcloud'
   /** SoundCloud API: false = só HLS (exige transcode); undefined = desconhecido. */
   progressive?: boolean
+  /** URL do transcoding progressive (api-v2) — resolve CDN MP3/AAC sem yt-dlp. */
+  progressiveUrl?: string
+  trackAuthorization?: string
 }
 
 type ResolvedStream = {
@@ -834,6 +842,14 @@ type ResolvedStream = {
   source: 'youtube' | 'soundcloud'
   score: number
   progressive?: boolean
+  progressiveUrl?: string
+  trackAuthorization?: string
+  /**
+   * Fast-path SoundCloud progressive → mode: 'proxy' + CORS para Equalizador.
+   * `fallbackVideoId` = melhor youtubei para o cliente cair no iframe se o proxy falhar.
+   */
+  streamProxy?: boolean
+  fallbackVideoId?: string
   /**
    * Fallback anti-bot: yt-dlp bloqueado no servidor → o cliente toca via
    * YouTube IFrame API. `alternatives` = outros videoIds rankeados (embed bloqueado).
@@ -871,6 +887,13 @@ const STREAM_RESOLVE_CACHE_TTL_MS = MEMORY_CACHE_TTL_MS
 const STREAM_WINNER_CACHE_TTL_MS = MEMORY_CACHE_TTL_MS
 /** Score mínimo para considerar candidato "confiável" (adiar HLS só se houver outro). */
 const RELIABLE_STREAM_SCORE = 160
+/**
+ * Fast-path SoundCloud: busca API v2 + youtubei em paralelo; se SC progressivo
+ * com score >= isto e duração ok → mode:proxy (EQ); senão youtube-embed.
+ */
+const SOUNDCLOUD_DIRECT_MIN_SCORE = 180
+/** Orçamento total da resolução paralela SC + youtubei (ms). */
+const SOUNDCLOUD_FAST_PATH_BUDGET_MS = 3_500
 const STREAM_AUDIO_CACHE_PREFIX = 'azuri_stream_audio_'
 const streamResolveCache = new LRUCache<string, ResolvedStream>(
   500,
@@ -2633,8 +2656,12 @@ async function searchSoundCloudCandidates(
         permalink_url?: string
         policy?: string
         streamable?: boolean
+        track_authorization?: string
         media?: {
-          transcodings?: Array<{ format?: { protocol?: string } }>
+          transcodings?: Array<{
+            url?: string
+            format?: { protocol?: string; mime_type?: string }
+          }>
         }
         user?: { username?: string }
       }> | null
@@ -2643,6 +2670,19 @@ async function searchSoundCloudCandidates(
       .filter((track) => isPlayableSoundCloudTrack(track))
       .map((track) => {
         const transcodings = track.media?.transcodings ?? []
+        const progressiveTc = transcodings.find((t) => {
+          if (t?.format?.protocol !== 'progressive' || !t.url) return false
+          const mime = String(t.format?.mime_type ?? '').toLowerCase()
+          // Prefer MP3/AAC; aceita progressive sem mime conhecido
+          return (
+            !mime ||
+            mime.includes('mpeg') ||
+            mime.includes('mp3') ||
+            mime.includes('aac') ||
+            mime.includes('mp4') ||
+            mime.includes('m4a')
+          )
+        })
         return {
           id: `sc-${track.id ?? track.permalink_url}`,
           title: track.title ?? '',
@@ -2654,14 +2694,79 @@ async function searchSoundCloudCandidates(
           channel: track.user?.username,
           source: 'soundcloud' as const,
           progressive:
-            transcodings.length > 0
-              ? transcodings.some((t) => t?.format?.protocol === 'progressive')
-              : undefined,
+            transcodings.length > 0 ? Boolean(progressiveTc) : undefined,
+          ...(progressiveTc?.url
+            ? { progressiveUrl: progressiveTc.url }
+            : {}),
+          ...(track.track_authorization
+            ? { trackAuthorization: track.track_authorization }
+            : {}),
         }
       })
   } catch (error) {
     console.warn(`[stream] SoundCloud search falhou para "${searchQuery}":`, error)
     return []
+  }
+}
+
+/**
+ * Melhor SoundCloud progressivo com score alto + duração na tolerância.
+ * Exige progressive===true (API listou MP3/AAC HTTP).
+ */
+function pickSoundCloudDirectCandidate(
+  candidates: StreamCandidate[],
+  expectedTitle: string,
+  expectedArtist: string,
+  expectedDuration: number,
+): ResolvedStream | null {
+  const scOnly = candidates.filter(
+    (c) =>
+      c.source === 'soundcloud' &&
+      c.progressive === true &&
+      Boolean(c.progressiveUrl) &&
+      !(c.duration > 0 && c.duration <= 35),
+  )
+  if (scOnly.length === 0) return null
+
+  let ranked = rankStreamCandidates(
+    scOnly,
+    expectedTitle,
+    expectedArtist,
+    expectedDuration,
+    false,
+  )
+  if (ranked.length === 0) {
+    ranked = rankStreamCandidates(
+      scOnly,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+      true,
+    )
+  }
+
+  const best = ranked.find((item) => {
+    if (item.score < SOUNDCLOUD_DIRECT_MIN_SCORE) return false
+    if (
+      expectedDuration > 0 &&
+      !isEstimatedExpectedDuration(expectedDuration) &&
+      item.duration > 0 &&
+      !durationWithinStrictTolerance(item.duration, expectedDuration)
+    ) {
+      return false
+    }
+    return true
+  })
+  if (!best) return null
+
+  const raw = scOnly.find((c) => c.id === best.videoId)
+  return {
+    ...best,
+    progressive: true,
+    ...(raw?.progressiveUrl ? { progressiveUrl: raw.progressiveUrl } : {}),
+    ...(raw?.trackAuthorization
+      ? { trackAuthorization: raw.trackAuthorization }
+      : {}),
   }
 }
 
@@ -2678,6 +2783,12 @@ function toResolvedStream(
     score,
     ...(candidate.progressive !== undefined
       ? { progressive: candidate.progressive }
+      : {}),
+    ...(candidate.progressiveUrl
+      ? { progressiveUrl: candidate.progressiveUrl }
+      : {}),
+    ...(candidate.trackAuthorization
+      ? { trackAuthorization: candidate.trackAuthorization }
       : {}),
   }
 }
@@ -2909,17 +3020,26 @@ async function collectStreamCandidatesOnce(
     return pool
   }
 
-  // Paralelo: youtubei (etapa 1) + SoundCloud API — primeiro válido vence o caminho rápido
-  const youtubeiPromise = searchYoutubeWebLight(
-    primaryQuery,
-    8,
-    YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS,
+  // Paralelo (≤3.5s): SoundCloud API v2 + youtubei WEB — prioridade ao stream direto SC
+  const youtubeiPromise = withBudget(
+    searchYoutubeWebLight(
+      primaryQuery,
+      8,
+      Math.min(YOUTUBE_HTTP_FALLBACK_TIMEOUT_MS, SOUNDCLOUD_FAST_PATH_BUDGET_MS),
+    ),
+    SOUNDCLOUD_FAST_PATH_BUDGET_MS,
+    [] as StreamCandidate[],
   )
   const soundCloudPromise =
     input.excludeSource === 'soundcloud'
       ? Promise.resolve([] as StreamCandidate[])
-      : searchSoundCloudCandidates(primaryQuery)
+      : withBudget(
+          searchSoundCloudCandidates(primaryQuery),
+          SOUNDCLOUD_FAST_PATH_BUDGET_MS,
+          [] as StreamCandidate[],
+        )
 
+  const fastPathStarted = Date.now()
   const [youtubeiBatch, soundCloudBatch] = await Promise.all([
     youtubeiPromise,
     soundCloudPromise,
@@ -2935,6 +3055,69 @@ async function collectStreamCandidatesOnce(
     expectedArtist,
     expectedDuration,
   )
+  const fallbackVideoId =
+    earlyEmbed && YOUTUBE_EMBED_ID_RE.test(earlyEmbed.videoId)
+      ? earlyEmbed.videoId
+      : undefined
+
+  // Prioridade: SC progressivo (score≥180, duração ok) → mode:proxy + EQ
+  if (input.excludeSource !== 'soundcloud') {
+    const scDirect = pickSoundCloudDirectCandidate(
+      soundCloudBatch,
+      expectedTitle,
+      expectedArtist,
+      expectedDuration,
+    )
+    if (scDirect?.progressiveUrl) {
+      const remainingMs = Math.max(
+        200,
+        SOUNDCLOUD_FAST_PATH_BUDGET_MS - (Date.now() - fastPathStarted),
+      )
+      const cdnUrl = await withBudget(
+        resolveSoundCloudProgressiveHttp(
+          scDirect.progressiveUrl,
+          scDirect.trackAuthorization,
+          scDirect.url,
+        ),
+        remainingMs,
+        null,
+      )
+      if (cdnUrl) {
+        const proxyWinner: ResolvedStream = {
+          ...scDirect,
+          streamProxy: true,
+          ...(fallbackVideoId ? { fallbackVideoId } : {}),
+        }
+        console.log(
+          `[stream] SoundCloud progressive score=${proxyWinner.score.toFixed(1)} → mode:proxy "${proxyWinner.title}"` +
+            (fallbackVideoId ? ` (fallbackVideoId=${fallbackVideoId})` : ''),
+        )
+        console.log('[stream.debug]', {
+          event: 'soundcloud_direct_proxy',
+          query: primaryQuery,
+          youtubeiCount,
+          soundCloudApiCount,
+          score: proxyWinner.score,
+          videoId: proxyWinner.videoId,
+          fallbackVideoId: fallbackVideoId ?? null,
+          budgetMs: SOUNDCLOUD_FAST_PATH_BUDGET_MS,
+        })
+        return {
+          primaryQuery,
+          expectedDuration,
+          ranked: [
+            proxyWinner,
+            ...rankAll().filter((r) => r.videoId !== proxyWinner.videoId),
+          ],
+          rawCount: candidates.length,
+          discardReasons,
+          candidates,
+        }
+      }
+    }
+  }
+
+  // SC ausente / timeout / sem progressive → youtube-embed imediato (como hoje)
   if (earlyEmbed && input.excludeSource !== 'youtube') {
     console.log(
       `[stream] youtubei hit imediato score=${earlyEmbed.score.toFixed(1)} → youtube-embed "${earlyEmbed.title}" (${earlyEmbed.videoId})`,
@@ -2946,6 +3129,10 @@ async function collectStreamCandidatesOnce(
       soundCloudApiCount,
       score: earlyEmbed.score,
       videoId: earlyEmbed.videoId,
+      soundCloudSkipped:
+        soundCloudApiCount === 0
+          ? 'empty_or_timeout'
+          : 'no_progressive_match',
     })
     return {
       primaryQuery,
@@ -3305,6 +3492,25 @@ async function resolveStreamResultUncached(
     progress,
     rankYoutubeByTitleAndDuration(collected, input),
   )
+
+  // Fast-path SoundCloud progressive (já validado no collect ≤3.5s)
+  const proxyHit = ranked.find(
+    (item) =>
+      item.streamProxy &&
+      item.source === 'soundcloud' &&
+      item.progressive === true,
+  )
+  if (proxyHit && input.excludeSource !== 'soundcloud') {
+    rememberStreamWinner(input, proxyHit, false)
+    streamResolveCache.set(streamCacheKey(input), proxyHit)
+    console.log(
+      `[stream] mode:proxy imediato score=${proxyHit.score.toFixed(1)} → "${proxyHit.title}"` +
+        (proxyHit.fallbackVideoId
+          ? ` (fallbackVideoId=${proxyHit.fallbackVideoId})`
+          : ''),
+    )
+    return proxyHit
+  }
 
   // youtubei/ytsearch3 já achou match compatível → embed sem rodadas de extração
   const earlyEmbedHit = ranked.find(
@@ -3886,6 +4092,26 @@ function buildStreamResolveResponse(
       alternatives: resolved.youtubeEmbed.alternatives,
     }
   }
+  // SoundCloud progressive fast-path → proxy CORS (Web Audio / Equalizador)
+  if (resolved.streamProxy) {
+    const proxyInput: StreamResolveInput = {
+      ...input,
+      preferSource: input.preferSource ?? 'soundcloud',
+    }
+    return {
+      videoId: resolved.videoId,
+      title: resolved.title,
+      duration: resolved.duration,
+      source: resolved.source,
+      score: resolved.score,
+      quality,
+      mode: 'proxy' as const,
+      streamUrl: buildCorsStreamProxyPath(proxyInput, quality),
+      ...(resolved.fallbackVideoId
+        ? { fallbackVideoId: resolved.fallbackVideoId }
+        : {}),
+    }
+  }
   return {
     videoId: resolved.videoId,
     title: resolved.title,
@@ -4410,6 +4636,42 @@ const SOUNDCLOUD_EXTRACT_TIMEOUT_MS = 8000
 const SOUNDCLOUD_STREAM_URL_TTL_MS = 60 * 1000
 const soundCloudStreamUrlCache = new Map<string, { at: number; url: string }>()
 const soundCloudStreamUrlInFlight = new Map<string, Promise<string>>()
+
+/**
+ * Resolve CDN progressivo (MP3/AAC) via api-v2 sem yt-dlp.
+ * Aquece soundCloudStreamUrlCache para o /api/stream[/proxy] seguinte.
+ */
+async function resolveSoundCloudProgressiveHttp(
+  progressiveUrl: string,
+  trackAuthorization?: string,
+  webpageUrl?: string,
+): Promise<string | null> {
+  try {
+    const clientId = await getSoundCloudClientId()
+    if (!clientId) return null
+    const url = new URL(progressiveUrl)
+    url.searchParams.set('client_id', clientId)
+    if (trackAuthorization) {
+      url.searchParams.set('track_authorization', trackAuthorization)
+    }
+    const res = await fetch(url.toString(), { headers: SC_HEADERS })
+    if (!res.ok) return null
+    const data = (await res.json()) as { url?: string }
+    const cdnUrl = typeof data.url === 'string' ? data.url.trim() : ''
+    if (!cdnUrl || !isPlayableHttpAudioUrl(cdnUrl)) return null
+    assertTrustedMediaUrl(cdnUrl, 'soundcloud progressive')
+    if (webpageUrl) {
+      soundCloudStreamUrlCache.set(webpageUrl, { at: Date.now(), url: cdnUrl })
+    }
+    return cdnUrl
+  } catch (error) {
+    console.warn(
+      '[stream] SoundCloud progressive resolve falhou:',
+      error instanceof Error ? error.message : error,
+    )
+    return null
+  }
+}
 
 /**
  * URL direta do stream SoundCloud (`yt-dlp -g`): MP3 progressivo se houver,
@@ -5800,10 +6062,10 @@ async function proxyAudioFromUrl(
   }
 }
 
-function buildStreamProxyPath(
+function buildStreamQueryParams(
   input: StreamResolveInput,
   quality: StreamQuality,
-): string {
+): URLSearchParams {
   const params = new URLSearchParams()
   params.set('query', input.query)
   if (input.title) params.set('title', input.title)
@@ -5817,7 +6079,22 @@ function buildStreamProxyPath(
   if (input.excludeSource) params.set('excludeSource', input.excludeSource)
   if (input.bypassCache) params.set('bypassCache', '1')
   if (input.forceTranscode) params.set('forceTranscode', '1')
-  return `/api/stream?${params.toString()}`
+  return params
+}
+
+function buildStreamProxyPath(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+): string {
+  return `/api/stream?${buildStreamQueryParams(input, quality).toString()}`
+}
+
+/** Alias CORS explícito para Web Audio API (Equalizador). */
+function buildCorsStreamProxyPath(
+  input: StreamResolveInput,
+  quality: StreamQuality,
+): string {
+  return `/api/stream/proxy?${buildStreamQueryParams(input, quality).toString()}`
 }
 
 type StreamResolveResponseCacheEntry = {
@@ -6064,7 +6341,19 @@ async function handleStreamRequest(
 app.get('/api/stream', handleStreamRequest)
 app.head('/api/stream', handleStreamRequest)
 
+/**
+ * Alias explícito de proxy CORS (mode: 'proxy' no /resolve).
+ * Mesmo handler de /api/stream — Equalizador / createMediaElementSource.
+ */
+app.get('/api/stream/proxy', handleStreamRequest)
+app.head('/api/stream/proxy', handleStreamRequest)
+
 app.options('/api/stream', (_req, res) => {
+  setStreamCorsHeaders(res)
+  res.status(204).end()
+})
+
+app.options('/api/stream/proxy', (_req, res) => {
   setStreamCorsHeaders(res)
   res.status(204).end()
 })

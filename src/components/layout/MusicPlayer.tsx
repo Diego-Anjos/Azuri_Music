@@ -56,6 +56,9 @@ import {
 } from '../../services/audioSettingsService'
 import { formatReleaseDateForDisplay } from '../../services/metadataEnricher'
 import {
+  assignAudioElementSrc,
+  ensureAudioCrossOrigin,
+  ensureInitialized,
   getExistingGraph,
   getOrCreateAnalyser,
   hasAudioUserGesture,
@@ -682,6 +685,8 @@ function MusicPlayerInner({
   }, [])
 
   const prepareAudioOutput = useCallback((audio: HTMLAudioElement) => {
+    // Sempre antes de play/src — MediaElementSource / EQ precisam de CORS
+    ensureAudioCrossOrigin(audio)
     const state = usePlayerStore.getState()
     const vol = clampVolume(state.volume)
     const intentionalMute = state.isMuted || vol <= 0
@@ -1376,11 +1381,10 @@ function MusicPlayerInner({
     const useHlsJs = needsHlsJs(audio, localAudioUrl)
     if (!useHlsJs) {
       destroyHls(audio)
-      // Garante src da URL resolvida (mode: audio) se o React ainda não aplicou
-      const attrSrc = audio.getAttribute('src') || ''
-      if (attrSrc !== localAudioUrl && audio.currentSrc !== localAudioUrl) {
-        audio.src = localAudioUrl
-      }
+      // crossOrigin ANTES do src — Web Audio / EQ exigem CORS (proxy + Appwrite)
+      assignAudioElementSrc(audio, localAudioUrl)
+    } else {
+      ensureAudioCrossOrigin(audio)
     }
 
     let cancelled = false
@@ -1850,8 +1854,11 @@ function MusicPlayerInner({
   }
 
   function handleTogglePlay() {
-    // Gesture: unlock síncrono (sem await) para não perder o token do browser
-    unlockAudioEngine(audioRef.current)
+    // Gesture: unlock síncrono + ensureInitialized (resume se suspended)
+    const audio = audioRef.current
+    ensureAudioCrossOrigin(audio)
+    unlockAudioEngine(audio)
+    void ensureInitialized(audio)
     togglePlay()
   }
 

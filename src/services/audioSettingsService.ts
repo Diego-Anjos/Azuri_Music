@@ -360,7 +360,9 @@ export function buildStreamProxyUrl(
 
 export function isStreamProxyUrl(url: string | null | undefined): boolean {
   if (!url) return false
-  return /\/api\/stream\?/.test(url) && !/resolve=1|format=json/.test(url)
+  return (
+    /\/api\/stream(\/proxy)?\?/.test(url) && !/resolve=1|format=json/.test(url)
+  )
 }
 
 export function getQualityBadgeLabel(settings: AudioSettings): string {

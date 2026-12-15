@@ -32,6 +32,8 @@ export function resetNativeAudioElement(audio?: HTMLAudioElement | null) {
     el.pause()
     el.removeAttribute('src')
     el.load()
+    // Mantém CORS pronto para o próximo /api/stream* ou Appwrite Storage
+    el.crossOrigin = 'anonymous'
   } catch {
     // ignore
   }
