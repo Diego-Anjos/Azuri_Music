@@ -463,6 +463,15 @@ export function Search() {
                 A complementar resultados...
               </p>
             )}
+            <TracksSection
+              tracks={results.tracks}
+              onPlay={(track) => {
+                const queue = withStudioAudio(results.tracks.map(toPlayerTrack))
+                const selected =
+                  queue.find((item) => item.id === track.id) ?? track
+                return playTrack(selected, queue)
+              }}
+            />
             <ArtistsSection artists={results.artists} />
             <CommunityReleasesSection
               results={communityResults}
@@ -472,15 +481,6 @@ export function Search() {
                 )
                 const selected = queue[index]
                 if (selected) void playTrack(selected, queue)
-              }}
-            />
-            <TracksSection
-              tracks={results.tracks}
-              onPlay={(track) => {
-                const queue = withStudioAudio(results.tracks.map(toPlayerTrack))
-                const selected =
-                  queue.find((item) => item.id === track.id) ?? track
-                return playTrack(selected, queue)
               }}
             />
             <PlaylistsSection playlists={results.playlists} />

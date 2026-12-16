@@ -97,6 +97,7 @@ import {
   sanitizeSearchText,
   securityHeaders,
   apiRateLimiter,
+  loginNickRateLimiter,
   spotifyRateLimiter,
   streamRateLimiter,
 } from './security.js'
@@ -10570,6 +10571,20 @@ function cleanHandleForAvailability(raw: string): string {
     .toLowerCase()
 }
 
+/** Nick de login: remove espaços, `@` inicial opcional e normaliza para minúsculas. */
+function normalizeLoginNick(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/\s+/g, '')
+    .replace(/^@+/, '')
+    .toLowerCase()
+}
+
+const LOGIN_NICK_INVALID_ERROR = 'E-mail, @nick ou senha inválidos.'
+/** E-mail sintético só para igualar o custo do login quando o nick não existe. */
+const LOGIN_NICK_DUMMY_EMAIL = 'login-nick-dummy@invalid.azuri.local'
+const LOGIN_NICK_TOKEN_EXPIRE_SEC = 60
+const LOGIN_NICK_TOKEN_LENGTH = 64
+
 function normalizeCpfDigits(raw: string): string {
   return String(raw || '').replace(/\D/g, '').slice(0, 11)
 }
@@ -10715,6 +10730,147 @@ app.post('/api/auth/check-availability', async (req, res) => {
     console.error('[check-availability] Falha:', error)
     // Não derruba o fluxo de cadastro — frontend / Etapa 4 validam de novo.
     res.status(200).json({ available, messages, soft: true, error: 'check_failed' })
+  }
+})
+
+/**
+ * Login por @nick sem expor o e-mail na resposta.
+ * Body: { identifier, password } → { userId, secret } ou 401 genérico.
+ */
+app.post('/api/auth/login-nick', loginNickRateLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+
+  const failAuth = () => {
+    res.status(401).json({ error: LOGIN_NICK_INVALID_ERROR })
+  }
+
+  const { endpoint, projectId, apiKey, databaseId, knownTableIds } =
+    resolveAppwriteServerConfig()
+  const profilesTableId = knownTableIds[0]
+
+  if (!apiKey || !projectId || !endpoint || !profilesTableId) {
+    res.status(503).json({ error: 'Login por @nick indisponível no momento.' })
+    return
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {}
+  const identifier =
+    typeof body.identifier === 'string' ? body.identifier.slice(0, 80) : ''
+  const password =
+    typeof body.password === 'string' ? body.password.slice(0, 256) : ''
+  const nick = normalizeLoginNick(identifier)
+
+  if (!nick || !password) {
+    failAuth()
+    return
+  }
+
+  const appwriteEndpoint = endpoint.replace(/\/+$/, '')
+
+  async function verifyEmailPassword(
+    email: string,
+    candidatePassword: string,
+  ): Promise<{ ok: boolean; sessionId: string }> {
+    try {
+      const response = await fetch(`${appwriteEndpoint}/account/sessions/email`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Appwrite-Project': projectId,
+        },
+        body: JSON.stringify({ email, password: candidatePassword }),
+      })
+      if (!response.ok) return { ok: false, sessionId: '' }
+      const payload = (await response.json().catch(() => null)) as
+        | { $id?: unknown }
+        | null
+      const sessionId =
+        payload && typeof payload.$id === 'string' ? payload.$id.trim() : ''
+      return { ok: true, sessionId }
+    } catch {
+      return { ok: false, sessionId: '' }
+    }
+  }
+
+  try {
+    const { Client, Query, TablesDB, Users } = await import('node-appwrite')
+    const client = new Client()
+      .setEndpoint(endpoint)
+      .setProject(projectId)
+      .setKey(apiKey)
+    const tablesDB = new TablesDB(client)
+    const users = new Users(client)
+
+    let userId = ''
+    try {
+      const listed = await tablesDB.listRows({
+        databaseId,
+        tableId: profilesTableId,
+        queries: [Query.equal('username', nick), Query.limit(1)],
+      })
+      const row = (listed.rows?.[0] ?? null) as Record<string, unknown> | null
+      if (row) {
+        userId = String(row.user_id || row.$id || '').trim()
+      }
+    } catch (error) {
+      console.warn(
+        '[login-nick] Query profiles.username falhou:',
+        error instanceof Error ? error.message : error,
+      )
+      res.status(500).json({ error: 'Não foi possível concluir o login. Tente novamente.' })
+      return
+    }
+
+    let email = ''
+    if (userId) {
+      try {
+        const accountUser = await users.get({ userId })
+        email = String(accountUser.email || '').trim()
+      } catch (error) {
+        console.warn(
+          '[login-nick] users.get falhou:',
+          error instanceof Error ? error.message : error,
+        )
+      }
+    }
+
+    // Sempre valida senha no Appwrite (e-mail real ou dummy) para não vazar existência.
+    const verified = await verifyEmailPassword(
+      email || LOGIN_NICK_DUMMY_EMAIL,
+      password,
+    )
+
+    if (!userId || !email || !verified.ok) {
+      failAuth()
+      return
+    }
+
+    if (verified.sessionId) {
+      try {
+        await users.deleteSession({ userId, sessionId: verified.sessionId })
+      } catch {
+        // Sessão temporária: falha na limpeza não bloqueia o login.
+      }
+    }
+
+    const token = await users.createToken({
+      userId,
+      length: LOGIN_NICK_TOKEN_LENGTH,
+      expire: LOGIN_NICK_TOKEN_EXPIRE_SEC,
+    })
+    const secret = String(token.secret || '').trim()
+    if (!secret) {
+      res.status(500).json({ error: 'Não foi possível concluir o login. Tente novamente.' })
+      return
+    }
+
+    res.status(200).json({ userId, secret })
+  } catch (error) {
+    console.error(
+      '[login-nick] Falha:',
+      error instanceof Error ? error.message : error,
+    )
+    res.status(500).json({ error: 'Não foi possível concluir o login. Tente novamente.' })
   }
 })
 

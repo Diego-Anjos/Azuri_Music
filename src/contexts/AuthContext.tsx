@@ -70,8 +70,11 @@ import { invalidateFollowedArtistsNewReleasesCache } from '../services/spotify'
 import {
   getPasswordError,
   normalizeEmail,
+  RATE_LIMIT_MESSAGE,
   safeInternalPath,
 } from '../utils/authSecurity'
+import { STREAM_API_URL } from '../lib/apiConfig'
+import { fetchWithColdStartRetry } from '../lib/apiFetch'
 import { resetListeningSession } from '../services/listeningHistoryService'
 import { clearHomeRecommendationsCache } from '../services/recommendationService'
 import {
@@ -240,7 +243,7 @@ type AuthContextValue = {
   isLoadingAuth: boolean
   /** `redirectTo` só é aceito se for um caminho interno (anti open-redirect). */
   login: (
-    email: string,
+    identifier: string,
     password: string,
     options?: { redirectTo?: string },
   ) => Promise<void>
@@ -370,6 +373,61 @@ async function clearCurrentSessionQuietly() {
   } catch {
     // Sem sessão residual — ok.
   }
+}
+
+/** E-mail estrito: nicknames como "@think._.mind" começam com "@" e não passam aqui. */
+const LOGIN_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const LOGIN_NICK_INVALID_ERROR = 'E-mail, @nick ou senha inválidos.'
+
+function loginAuthError(message: string, status: number): Error {
+  const error = new Error(message) as Error & { status: number; code: number }
+  error.status = status
+  error.code = status
+  return error
+}
+
+async function loginWithNickSession(identifier: string, password: string) {
+  let response: Response
+  try {
+    response = await fetchWithColdStartRetry(
+      `${STREAM_API_URL}/api/auth/login-nick`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, password }),
+      },
+    )
+  } catch {
+    throw new Error('Não foi possível conectar ao servidor do Azuri Music')
+  }
+
+  const payload = (await response.json().catch(() => null)) as
+    | { userId?: unknown; secret?: unknown; error?: unknown }
+    | null
+
+  if (response.status === 401) {
+    const message =
+      typeof payload?.error === 'string' && payload.error.trim()
+        ? payload.error.trim()
+        : LOGIN_NICK_INVALID_ERROR
+    throw loginAuthError(message, 401)
+  }
+  if (response.status === 429) {
+    throw loginAuthError(RATE_LIMIT_MESSAGE, 429)
+  }
+  if (!response.ok) {
+    throw new Error('Não foi possível concluir o login. Tente novamente.')
+  }
+
+  const userId =
+    typeof payload?.userId === 'string' ? payload.userId.trim() : ''
+  const secret =
+    typeof payload?.secret === 'string' ? payload.secret.trim() : ''
+  if (!userId || !secret) {
+    throw new Error('Não foi possível validar a sessão. Tente novamente.')
+  }
+
+  await account.createSession({ userId, secret })
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -545,10 +603,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const login = useCallback(
-    (email: string, password: string, options?: { redirectTo?: string }) =>
+    (identifier: string, password: string, options?: { redirectTo?: string }) =>
       runExclusiveAuthAction(async () => {
-        const normalizedEmail = normalizeEmail(email)
-        if (!normalizedEmail) throw new Error('Informe seu e-mail')
+        const trimmedIdentifier = String(identifier ?? '').trim()
+        if (!trimmedIdentifier) throw new Error('Informe seu e-mail ou @nick')
         const passwordError = getPasswordError(password)
         if (passwordError) throw new Error(passwordError)
 
@@ -557,7 +615,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await clearCurrentSessionQuietly()
         resetUserScopedState()
 
-        await account.createEmailPasswordSession(normalizedEmail, password)
+        if (LOGIN_EMAIL_RE.test(trimmedIdentifier)) {
+          await account.createEmailPasswordSession(
+            normalizeEmail(trimmedIdentifier),
+            password,
+          )
+        } else {
+          await loginWithNickSession(trimmedIdentifier, password)
+        }
 
         clearAppwriteSessionCache()
         const current = await getCurrentAccount({ force: true })

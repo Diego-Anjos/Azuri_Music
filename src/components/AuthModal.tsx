@@ -343,7 +343,7 @@ export function AuthModal({
   const loginPasswordRef = useRef<HTMLInputElement | null>(null)
 
   // ── Login state ──────────────────────────────────────────────────────────
-  const [loginEmail, setLoginEmail] = useState('')
+  const [loginIdentifier, setLoginIdentifier] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
 
   // ── Signup state ─────────────────────────────────────────────────────────
@@ -607,13 +607,9 @@ export function AuthModal({
   async function handleLoginSubmit(event: FormEvent) {
     event.preventDefault()
     if (submitLockRef.current) return
-    const normalizedLoginEmail = normalizeEmail(loginEmail)
-    if (!normalizedLoginEmail || !loginPassword) {
-      setStepError('Informe e-mail e senha.')
-      return
-    }
-    if (!isValidEmail(normalizedLoginEmail)) {
-      setStepError('E-mail inválido (usuario@dominio.com)')
+    const trimmedIdentifier = loginIdentifier.trim()
+    if (!trimmedIdentifier || !loginPassword) {
+      setStepError('Informe e-mail ou @nick e senha.')
       return
     }
     const passwordError = getPasswordError(loginPassword)
@@ -625,11 +621,13 @@ export function AuthModal({
     setIsSubmitting(true)
     setStepError('')
     try {
-      await login(normalizedLoginEmail, loginPassword)
+      await login(trimmedIdentifier, loginPassword)
       onSuccess()
     } catch (error) {
-      // Mantém modal aberto na aba Entrar, preserva e-mail e foca a senha.
-      setStepError(getAppwriteErrorMessage(error, 'E-mail ou senha inválidos'))
+      // Mantém modal aberto na aba Entrar, preserva o identificador e foca a senha.
+      setStepError(
+        getAppwriteErrorMessage(error, 'E-mail, @nick ou senha inválidos'),
+      )
       requestAnimationFrame(() => {
         loginPasswordRef.current?.focus()
         loginPasswordRef.current?.select()
@@ -915,18 +913,20 @@ export function AuthModal({
           >
             <label className="block">
               <span className="mb-1.5 block text-xs font-medium text-gray-400">
-                E-mail
+                E-mail ou @nick
               </span>
               <input
-                type="email"
-                value={loginEmail}
+                type="text"
+                value={loginIdentifier}
                 onChange={(e) => {
-                  setLoginEmail(e.target.value)
+                  setLoginIdentifier(e.target.value)
                   if (stepError) setStepError('')
                 }}
-                autoComplete="email"
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
                 className={`${INPUT_BASE} border border-white/10`}
-                placeholder="voce@email.com"
+                placeholder="voce@email.com ou @seunick"
               />
             </label>
 

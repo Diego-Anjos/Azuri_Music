@@ -244,6 +244,13 @@ export const apiRateLimiter = createRateLimiter({
   max: () => readPositiveInt(process.env.RATE_LIMIT_API_PER_MIN, 240),
 })
 
+/** Login por @nick: 10 tentativas / 15 min por IP real (força bruta). */
+export const loginNickRateLimiter = createRateLimiter({
+  name: 'login-nick',
+  windowMs: 15 * 60_000,
+  max: () => readPositiveInt(process.env.RATE_LIMIT_LOGIN_NICK_PER_15MIN, 10),
+})
+
 /* -------------------------------------------------------------------------- */
 /*  Sanitização de entrada                                                     */
 /* -------------------------------------------------------------------------- */
